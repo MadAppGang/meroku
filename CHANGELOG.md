@@ -1,5 +1,25 @@
 # Changelog
 
+## v6.15.0
+
+### Added
+- `log_retention_days` (top level of the env YAML) sets the CloudWatch retention of every log
+  group meroku creates in the environment: backend, services, scheduled tasks, event tasks, the
+  CI Lambda, the ADOT collector, pgAdmin, the API Gateway group and GitHub runners.
+- Per-workload overrides: `workload.backend_log_retention_days`,
+  `services[].log_retention_days`, `scheduled_tasks[].log_retention_days` and
+  `event_processor_tasks[].log_retention_days`. For each log group the override wins, then the
+  env value, then the group's built-in value.
+- Allowed values are the periods CloudWatch Logs accepts (1, 3, 5, 7, 14, 30, 60, 90, 120, 150,
+  180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653). `meroku generate` refuses
+  any other value, `0`, a non-integer and `workload.log_retention_days`, naming the key. The
+  module variables repeat the check. See `ai_docs/LOG_RETENTION.md`.
+
+### Changed
+- Envs that set none of the keys render the same Terraform as before and plan no change: 7 days,
+  pgAdmin 1 day, API Gateway 30 days. No schema migration.
+- README no longer says every log is kept 30 days.
+
 ## v6.14.0
 
 ### Added
