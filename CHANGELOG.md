@@ -1,5 +1,25 @@
 # Changelog
 
+## v6.14.0
+
+### Added
+- `pubsub_appsync.iam_auth_enabled` (default `false`) adds an `AWS_IAM` additional
+  authentication provider to the AppSync pub/sub API, beside the optional API key. Callers
+  that sign with SigV4 (an ECS task role, a Lambda) reach a field only when it carries
+  `@aws_iam` in the custom schema and their role has `appsync:GraphQL` on it; users keep
+  authenticating with `auth_mode`. A non-boolean value is refused at generate.
+- Warning `appsync_iam_bundled_schema`: IAM is on with the bundled schema, which marks no
+  field `@aws_iam`, so every SigV4 request is refused.
+- `modules/appsync/README.md`: how to build the API and field ARN for a grant from the
+  `api_id` output, examples for IAM publishers with OIDC or Lambda-authorized subscribers,
+  the OIDC issuer check that starts with the first additional provider, the Cognito
+  `@aws_auth` incompatibility, and why a subscription field must not carry `@aws_iam`.
+- CI runs the `modules/appsync` module test.
+
+### Changed
+- Envs without `iam_auth_enabled`, or with `false`, render the same Terraform as before and
+  plan no change.
+
 ## v6.13.0
 
 ### Added
