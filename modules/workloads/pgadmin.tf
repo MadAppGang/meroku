@@ -162,7 +162,7 @@ resource "aws_cloudwatch_log_group" "pgadmin" {
   count = var.pgadmin_enabled ? 1 : 0
   name  = "${var.project}-pgadmin_${var.env}"
 
-  retention_in_days = 1
+  retention_in_days = coalesce(var.log_retention_days, 1)
 
   tags = {
     Name        = "pgadmin-service-${var.env}"

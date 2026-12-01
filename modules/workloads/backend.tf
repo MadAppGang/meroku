@@ -666,7 +666,7 @@ resource "aws_security_group" "backend" {
 resource "aws_cloudwatch_log_group" "backend" {
   name = "${var.project}_backend_${var.env}"
 
-  retention_in_days = 7
+  retention_in_days = coalesce(var.backend_log_retention_days, var.log_retention_days, 7)
 
   tags = {
     Name        = local.backend_name

@@ -225,7 +225,7 @@ resource "aws_iam_role_policy_attachment" "lambda_basic_esecution" {
 # so this name and aws_lambda_function.lambda_deploy.function_name move together.
 resource "aws_cloudwatch_log_group" "lambda_deploy" {
   name              = "/aws/lambda/${var.project}_ci_lambda_${var.env}"
-  retention_in_days = 7
+  retention_in_days = coalesce(var.log_retention_days, 7)
 
   tags = {
     Name        = "/aws/lambda/${var.project}_ci_lambda_${var.env}"

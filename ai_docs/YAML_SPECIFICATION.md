@@ -91,6 +91,9 @@ workload:
                                              #   task role, no sidecar. Turns on X-Ray Transaction
                                              #   Search for the whole account and region unless
                                              #   xray.transaction_search is false
+  backend_log_retention_days: <int>          # Optional. No schema migration. CloudWatch log retention
+                                             #   of the backend log group only; overrides the top-level
+                                             #   log_retention_days. See ai_docs/LOG_RETENTION.md
 
   # Notifications
   setup_fcnsns: <boolean>                    # Setup Firebase Cloud Messaging/SNS for push notifications
@@ -253,6 +256,9 @@ scheduled_tasks: <list>
                                              #   as workload.policy (ai_docs/WORKLOAD_IAM.md)
     events:                                  # Optional; a task may only produce
       produces: <list>                       # Same shape as services[].events.produces
+    log_retention_days: <int>                # Optional. No schema migration. This task's log group
+                                             #   only; overrides the top-level log_retention_days.
+                                             #   See ai_docs/LOG_RETENTION.md
 
 # Schedule expression examples:
 # - "rate(5 minutes)"      - Every 5 minutes
@@ -284,6 +290,9 @@ event_processor_tasks: <list>
                                              #   as workload.policy (ai_docs/WORKLOAD_IAM.md)
     events:                                  # Optional; a task may only produce
       produces: <list>                       # Same shape as services[].events.produces
+    log_retention_days: <int>                # Optional. No schema migration. This task's log group
+                                             #   only; overrides the top-level log_retention_days.
+                                             #   See ai_docs/LOG_RETENTION.md
 
 # ===================================
 # EVENT BUS
@@ -329,6 +338,20 @@ xray:
                                              #   xray_indexing_unused otherwise). One rule per account
                                              #   and region: siblings in the same account should set
                                              #   the same value (warning xray_indexing_conflict)
+
+# ===================================
+# LOG RETENTION
+# ===================================
+# Optional. No schema migration. Full guide: ai_docs/LOG_RETENTION.md
+# Allowed values (days): 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545,
+# 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653. Anything else, 0 included, is
+# refused at meroku generate. Per-workload overrides: workload.backend_log_retention_days,
+# services[].log_retention_days, scheduled_tasks[].log_retention_days,
+# event_processor_tasks[].log_retention_days.
+
+log_retention_days: <int>                    # Retention of every CloudWatch log group meroku creates
+                                             #   in this env. Absent: each log group keeps its built-in
+                                             #   value (7 days; pgAdmin 1; API Gateway 30)
 
 # ===================================
 # GRAPHQL API CONFIGURATION
@@ -435,6 +458,11 @@ services: <list>
           any: <boolean>
           own_source_only: <boolean>         # Default true: only the workload's own EVENT_SOURCE
           bus: <project|default>             # Optional; absent follows event_bus.enabled
+
+    # Logs
+    log_retention_days: <int>                # Optional. No schema migration. This service's log
+                                             #   group only; overrides the top-level log_retention_days.
+                                             #   See ai_docs/LOG_RETENTION.md
 
 # ===================================
 # GITHUB ACTIONS RUNNERS (CodeBuild)

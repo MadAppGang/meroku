@@ -500,6 +500,12 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 		return err
 	}
 
+	// A log retention period CloudWatch Logs does not accept, or a value that
+	// is not a whole number, would render as written and fail at plan.
+	if err := validateLogRetentionMap(envMap); err != nil {
+		return err
+	}
+
 	// A VPC range outside the rules (public, reserved, wrong size, host bits
 	// set) is refused before anything is built from it. Existing deployed
 	// environments opt out with allow_vpc_cidr_override: true.

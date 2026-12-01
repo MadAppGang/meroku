@@ -65,7 +65,7 @@ resource "aws_cloudwatch_log_group" "api_gateway_logs" {
   count = local.api_gateway_enabled ? 1 : 0
 
   name              = "/aws/api_gateway/${aws_apigatewayv2_api.api_gateway[0].name}"
-  retention_in_days = 30
+  retention_in_days = coalesce(var.log_retention_days, 30)
 
   tags = {
     Name        = "/aws/api_gateway/${aws_apigatewayv2_api.api_gateway[0].name}"

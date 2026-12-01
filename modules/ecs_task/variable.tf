@@ -277,3 +277,25 @@ data "aws_iam_policy_document" "trusted_ecr_policy" {
     ]
   }
 }
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention in days for every log group of the environment. null falls back to 7 for this task's log group."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.log_retention_days)
+    error_message = "log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
+  }
+}
+
+variable "task_log_retention_days" {
+  description = "CloudWatch log retention in days for this task's log group. null falls back to log_retention_days, then to 7."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.task_log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.task_log_retention_days)
+    error_message = "task_log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
+  }
+}

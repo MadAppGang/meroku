@@ -976,7 +976,11 @@ For detailed migration information, refer to:
 - Use appropriate instance sizes for ECS tasks
 - Enable auto-scaling where appropriate
 - CloudWatch log retention: 7 days for backend, services, scheduled tasks, the CI Lambda and X-Ray;
-  1 day for pgAdmin; 30 days for the domain log group (`modules/workloads/domain.tf`)
+  1 day for pgAdmin; 30 days for the domain log group (`modules/workloads/domain.tf`). The
+  top-level `log_retention_days` sets every log group of the env; `workload.backend_log_retention_days`,
+  `services[].log_retention_days`, `scheduled_tasks[].log_retention_days` and
+  `event_processor_tasks[].log_retention_days` override it for one workload. Values are the periods
+  CloudWatch accepts (0 refused). [Log Retention](./ai_docs/LOG_RETENTION.md)
 
 ## Releases
 

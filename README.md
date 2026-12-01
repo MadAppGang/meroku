@@ -216,7 +216,7 @@ The infrastructure includes:
 - **Storage**: S3 buckets with encryption and versioning
 - **Authentication**: Cognito user pools and identity pools
 - **DNS**: Route53 hosted zones with cross-account delegation
-- **Monitoring**: CloudWatch logs and metrics (30-day retention)
+- **Monitoring**: CloudWatch logs and metrics (7-day log retention by default; set `log_retention_days` to change it)
 - **CI/CD**: GitHub Actions with OIDC authentication
 
 ## Common Commands
@@ -364,7 +364,7 @@ aws events put-events \
 This infrastructure is designed for cost efficiency:
 
 - **No VPC Endpoints**: Saves ~$27/month per endpoint (uses Internet Gateway instead)
-- **Smart Log Retention**: CloudWatch logs retained for 30 days
+- **Short Log Retention**: CloudWatch logs are kept 7 days (pgAdmin 1 day, API Gateway 30 days) unless `log_retention_days` sets another period; see [Log Retention](./ai_docs/LOG_RETENTION.md)
 - **Right-Sized Resources**: Sensible defaults for CPU/memory
 - **Auto-Scaling**: Scale down during low traffic
 - **Spot Instance Support**: (Optional) Use Fargate Spot for cost savings
