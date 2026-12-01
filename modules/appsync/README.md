@@ -102,6 +102,10 @@ sign requests with SigV4. Unlike an API key, it is attributable and grants
 nothing on its own: a caller gets through only when its role has
 `appsync:GraphQL` on the field **and** the field is marked `@aws_iam`.
 
+**A subscription field must not carry `@aws_iam` unless every IAM principal in
+the account allowed `appsync:GraphQL` on it may receive every frame.** An IAM
+identity is a role, not an end user, so no resolver can bind it to a customer.
+
 **The bundled schema marks no field `@aws_iam`**, so with it every SigV4 request
 is refused (meroku raises the `appsync_iam_bundled_schema` warning). Supply a
 custom schema that marks the fields IAM callers may use with `@aws_iam`, and the
@@ -184,6 +188,121 @@ Customer-scoped events need a subscription resolver (`pubsub_appsync.resolvers:
 true`) that checks the caller's identity is entitled to the requested customer
 and rejects the subscription otherwise; see
 [AppSync real-time data](https://docs.aws.amazon.com/appsync/latest/devguide/aws-appsync-real-time-data.html).
+
+#### Example: IAM publishers, Lambda-authorized subscribers
+
+The same split on a `lambda` API with no API key, with subscriptions bound to the
+caller. `custom/appsync/schema.graphql`:
+
+```graphql
+type Channel @aws_iam @aws_lambda {
+	customerId: String
+	data: AWSJSON
+}
+
+type CustomerUpdate @aws_iam @aws_lambda {
+	customerId: String
+	updateType: CustomerUpdateType
+}
+
+enum CustomerUpdateType {
+	PRODUCT_TRADE
+	BANK_TRANSACTION
+	ALL
+	WEALTH
+	KYC_UPDATE
+	TRANSACTIONS
+}
+
+type Mutation {
+	publish(customerId: String!, data: AWSJSON!): Channel
+		@aws_iam
+	publishCustomerUpdate(customerId: String!, updateType: CustomerUpdateType!): CustomerUpdate
+		@aws_iam
+}
+
+type Query {
+	getChannel: Channel
+		@aws_lambda
+	getCustomerUpdate: CustomerUpdate
+		@aws_lambda
+}
+
+type Subscription {
+	subscribeToCustomerUpdates(customerId: String!): CustomerUpdate
+		@aws_subscribe(mutations: ["publishCustomerUpdate"])
+		@aws_lambda
+	subscribe(customerId: String!): Channel
+		@aws_subscribe(mutations: ["publish"])
+		@aws_lambda
+}
+```
+
+`custom/appsync/vtl_templates.yaml` (`pubsub_appsync.resolvers: true`). It
+replaces the bundled file whole, so it carries both mutation resolvers as
+bundled and gives each subscription a resolver that admits a subscriber only to
+its own `customerId`:
+
+```yaml
+Mutation:
+  publish:
+    request: |-
+      {
+        "version": "2017-02-28",
+        "payload": {
+          "customerId": "$context.arguments.customerId",
+          "data": $util.toJson($context.arguments.data)
+        }
+      }
+    response: |-
+      $util.toJson($context.result)
+  publishCustomerUpdate:
+    request: |-
+      {
+        "version": "2017-02-28",
+        "payload": {
+          "customerId": "$context.arguments.customerId",
+          "updateType": "$context.arguments.updateType"
+        }
+      }
+    response: |-
+      $util.toJson($context.result)
+
+Subscription:
+  subscribeToCustomerUpdates:
+    request: |-
+      #if($context.identity.resolverContext.sub == $context.arguments.customerId)
+      {
+        "version": "2018-05-29",
+        "payload": {}
+      }
+      #else
+      $util.unauthorized()
+      #end
+    response: |-
+      $util.toJson($context.result)
+  subscribe:
+    request: |-
+      #if($context.identity.resolverContext.sub == $context.arguments.customerId)
+      {
+        "version": "2018-05-29",
+        "payload": {}
+      }
+      #else
+      $util.unauthorized()
+      #end
+    response: |-
+      $util.toJson($context.result)
+```
+
+Each top-level key is a GraphQL type and each entry under it a field, attached to
+the `None` data source; a field with no entry gets no resolver. In `lambda` mode
+the bundled authorizer verifies the JWT and passes its `sub` to resolvers as
+`$context.identity.resolverContext.sub`, so the comparison is against a subject
+the module verified. AppSync also gives resolvers a verified
+`$context.identity.sub` in `oidc` and `cognito` modes, but no bundled resolver
+reads it; there, a customer-scoped subscription needs a resolver you write
+against that field. This setup assumes a customer's ID is the token's `sub`.
 
 #### Building the API ARN for a grant
 
