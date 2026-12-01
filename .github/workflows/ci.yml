@@ -383,6 +383,14 @@ jobs:
           terraform test
         working-directory: modules/postgres
 
+      # AppSync authorization providers, under mock_provider: API key, IAM and
+      # both together. Validated with the naming consumers below.
+      - name: Test the appsync module
+        run: |
+          terraform init -backend=false -input=false
+          terraform test
+        working-directory: modules/appsync
+
       # Every module that consumes modules/naming. Validation was scoped to
       # modules/workloads when it was the only module with a module block; a
       # naming.tf that references a request key nothing declares is a plan-time

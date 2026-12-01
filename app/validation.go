@@ -448,6 +448,23 @@ func validateAppSyncConfig(env *Env) error {
 	})
 }
 
+// yamlValueKind names the YAML kind of a decoded value without echoing it,
+// for errors that must not repeat whatever was pasted under a key.
+func yamlValueKind(value interface{}) string {
+	switch value.(type) {
+	case string:
+		return "a string"
+	case int, int64, uint64, float64:
+		return "a number"
+	case map[string]interface{}, map[interface{}]interface{}:
+		return "a map"
+	case []interface{}:
+		return "a list"
+	default:
+		return "a non-boolean value"
+	}
+}
+
 // yamlSubMap pulls a nested section out of the raw template map.
 //
 // YAML gives map[interface{}]interface{}; convertToJSONCompatible gives
@@ -792,6 +809,18 @@ func validateAppSyncConfigMap(envMap map[string]interface{}) error {
 	cognitoEnabled := false
 	if cognito, ok := yamlSubMap(envMap, "cognito"); ok {
 		cognitoEnabled, _ = cognito["enabled"].(bool)
+	}
+
+	// The template tests this key with {{#if}}, which treats the string
+	// "false" as true. Anything but a real bool would render the opposite of
+	// what was written, so refuse it whether or not AppSync is enabled. The
+	// error names the type only: the value itself may be anything pasted
+	// under the key, and this message reaches the API as configError.
+	if raw, present := appsync["iam_auth_enabled"]; present && raw != nil {
+		if _, ok := raw.(bool); !ok {
+			return fmt.Errorf("pubsub_appsync.iam_auth_enabled must be a boolean, got %s.\n\n"+
+				"Write true or false without quotes.", yamlValueKind(raw))
+		}
 	}
 
 	return validateAppSyncAuthFull(appSyncAuthInput{

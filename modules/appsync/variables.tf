@@ -162,11 +162,17 @@ variable "oidc_issuer" {
     not asserted, so a token minted by this same issuer but carrying a different
     `iss` is not rejected on that basis.
 
-    Do not "fix" this by attaching a second authorization type to trip the
-    multi-mode path — adding an API key to gain a stricter issuer check would
-    trade a narrow gap for an unauthenticated bypass, which is the mistake this
-    module already made once. If your threat model needs `iss` asserted, use
+    Do not "fix" this by attaching an API key to trip the multi-mode path —
+    adding an API key to gain a stricter issuer check would trade a narrow gap
+    for an unauthenticated bypass, which is the mistake this module already
+    made once. If your threat model needs `iss` asserted, use
     auth_mode = "lambda": that authorizer enforces jwt_issuer directly.
+
+    Attaching AWS_IAM (iam_auth_enabled) for SigV4 callers also moves the API
+    into the multi-mode path, so `iss` starts being compared with this value,
+    unless an API key is already attached, in which case the comparison is
+    already on. AWS_IAM brings no bypass with it: it grants nothing until a
+    role is given appsync:GraphQL on a field marked @aws_iam.
   EOT
   type        = string
   default     = ""
@@ -339,13 +345,42 @@ variable "api_key_enabled" {
 
     Defaults to false, and that default is the point. An API key is an
     unattributable bearer credential that BYPASSES auth_mode entirely: a caller
-    holding it reaches every resolver without presenting a JWT, so none of the
-    issuer, audience or signature checks configured above apply to it. This
+    holding it reaches every field the schema marks @aws_api_key without
+    presenting a JWT, so none of the issuer, audience or signature checks
+    configured above apply to it. In the bundled schema that is
+    publishCustomerUpdate and the CustomerUpdate type; fields with no directive
+    accept only auth_mode. This
     module used to create one unconditionally and export it, which made the
     authorizer decorative.
 
     Enable it only for an API that is genuinely public, or for the length of a
     migration, and shorten api_key_expiration_days when you do.
+  EOT
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "iam_auth_enabled" {
+  description = <<-EOT
+    Whether to attach an AWS_IAM additional authentication provider.
+
+    A caller signs requests with SigV4 and is authorized by IAM policy, not
+    by auth_mode. Its role needs appsync:GraphQL on the field:
+    arn:<partition>:appsync:<region>:<account>:apis/<api_id>/types/<Type>/fields/<field>
+    Adding it as the first additional type changes access for existing
+    callers: fields that carry directives then accept only the modes they name.
+    Unlike an API key it is attributable and grants nothing on its own.
+
+    With any additional provider attached, AppSync applies auth_mode only to
+    fields that carry no auth directive, and AWS_IAM only to fields marked
+    @aws_iam. The bundled schema marks none, so this needs a custom schema
+    (schema_file) whose fields name @aws_iam and, where users must still
+    reach them, the auth_mode directive (@aws_oidc, @aws_cognito_user_pools
+    or @aws_lambda). AppSync does not accept @aws_auth on an API with
+    additional modes. A Cognito schema that restricts fields with @aws_auth
+    needs its own verified migration before this is turned on; see the
+    module README.
   EOT
   type        = bool
   default     = false

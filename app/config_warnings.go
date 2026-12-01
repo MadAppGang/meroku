@@ -93,6 +93,7 @@ const (
 	warnCodeScheduledTaskDLQArn          = "scheduled_task_dlq_arn"
 	warnCodeXRayIndexingConflict         = "xray_indexing_conflict"
 	warnCodeXRayIndexingUnused           = "xray_indexing_unused"
+	warnCodeAppSyncIAMBundledSchema      = "appsync_iam_bundled_schema"
 )
 
 // ConfigWarningReport is what GET /api/config-warnings returns and the TUI
@@ -259,9 +260,10 @@ func webWarningInputs(env string) warningInputs {
 
 // envLevelWarnings are the warnings computed from the raw env map before
 // preprocessing: region drift, VPC range overlap with a sibling, an X-Ray
-// indexing percentage a sibling in the same account sets differently, and an
-// X-Ray indexing percentage that renders into nothing. Reads only the map and
-// the inputs; prints nothing.
+// indexing percentage a sibling in the same account sets differently, an
+// X-Ray indexing percentage that renders into nothing, and an AppSync AWS_IAM
+// provider on the bundled schema. Reads only the map and the inputs; prints
+// nothing.
 func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigWarning {
 	var out []ConfigWarning
 
@@ -297,6 +299,9 @@ func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigW
 	}
 
 	if w, ok := xrayIndexingUnusedWarning(envMap); ok {
+		out = append(out, w)
+	}
+	if w, ok := appsyncIAMBundledSchemaWarning(envMap); ok {
 		out = append(out, w)
 	}
 	return out

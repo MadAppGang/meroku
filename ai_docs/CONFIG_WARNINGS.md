@@ -106,6 +106,7 @@ union lists the `event_*` codes the events UI keys on.
 | `vpc_cidr_overlap` | `env` | `app/vpc_cidr_service.go` | Yes |
 | `xray_indexing_conflict` | `env` | `app/xray_transaction_search.go` | Yes |
 | `xray_indexing_unused` | `env` | `app/xray_transaction_search.go` | Yes |
+| `appsync_iam_bundled_schema` | `env` | `app/appsync_iam.go` (code constant in `app/config_warnings.go`) | Yes |
 | `service_no_health_check` | `service` | `app/network_access.go` | Yes |
 | `policy_wildcard_action` | `backend`, `service`, `scheduled_task`, `event_task` | `app/workload_policy.go` | Yes |
 | `own_backend_bucket_env` | `service`, `scheduled_task`, `event_task` | `app/workload_env_reserved.go` | Yes |
@@ -139,7 +140,7 @@ all pools share one canvas node.
 flowchart TD
     load["Load env YAML<br/>(generate: loadEnvToMap · collector: loadEnvMapReadOnly)"]
     refuse1["validateConfigBeforePreprocess<br/>AppSync, ALB cert, egress, VPC CIDR"]
-    envlevel["envLevelWarnings<br/>region_drift, vpc_cidr_overlap,<br/>xray_indexing_conflict,<br/>xray_indexing_unused"]
+    envlevel["envLevelWarnings<br/>region_drift, vpc_cidr_overlap,<br/>xray_indexing_conflict,<br/>xray_indexing_unused,<br/>appsync_iam_bundled_schema"]
     pre["preprocessEnvMap<br/>validators call addGenerateWarning"]
     post["configWarnings<br/>+ githubExternalImageWarnings<br/>+ amplifyRewriteWarnings"]
     refuse2["validateCustomTerraformRootNames"]

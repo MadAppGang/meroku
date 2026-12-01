@@ -80,6 +80,7 @@ export function generateHiddenComponentNodes(
 					// This node is read-only, so the canvas is the only place a
 					// reviewer would notice one is attached.
 					apiKeyEnabled: config.pubsub_appsync.api_key_enabled ?? false,
+					iamAuthEnabled: config.pubsub_appsync.iam_auth_enabled ?? false,
 					authLambda: config.pubsub_appsync.auth_lambda,
 					resolvers: config.pubsub_appsync.resolvers,
 				},

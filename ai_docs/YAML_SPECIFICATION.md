@@ -336,11 +336,11 @@ xray:
 
 pubsub_appsync:
   enabled: <boolean>                         # Enable AWS AppSync GraphQL API
-  schema: <boolean>                          # Use custom schema file
+  schema: <boolean>                          # Use custom/appsync/schema.graphql, not the bundled one
   auth_lambda: <boolean>                     # Package custom/appsync/auth_lambda instead of the
                                              #   bundled authorizer. Only meaningful in lambda mode;
                                              #   it never selected WHETHER a Lambda was used.
-  resolvers: <boolean>                       # Use custom VTL resolvers
+  resolvers: <boolean>                       # Use custom/appsync/vtl_templates.yaml, not the bundled one
 
   # --- Authorization (schema v23) ---
   # cognito and oidc are verified by AWS itself: no Lambda, no cold start, no
@@ -352,6 +352,9 @@ pubsub_appsync:
                                              #   whoever holds it skips token verification entirely.
                                              #   Existing environments were migrated to true to
                                              #   preserve a key their clients may already hold.
+  iam_auth_enabled: <boolean>                # Default: false. SigV4 callers authorized by IAM;
+                                             #   fields need @aws_iam in a custom schema
+                                             #   (schema: true). null counts as absent.
 
   # cognito mode (requires cognito.enabled: true in the same environment)
   cognito_app_id_client_regex: <string>      # Which app clients are accepted, e.g. "1F4G9H|1J6L4B".

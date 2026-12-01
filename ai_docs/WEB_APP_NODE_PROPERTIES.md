@@ -675,10 +675,11 @@ Read-only on the canvas.
 | Property | Type | Conditional | Class | Notes |
 |---|---|---|---|---|
 | `pubsub_appsync.enabled` | boolean | required | TF-REPLACE | |
-| `pubsub_appsync.schema` | boolean | optional | TF | Deploy the bundled schema. |
-| `pubsub_appsync.resolvers` | boolean | optional | TF | Deploy the bundled resolvers. |
+| `pubsub_appsync.schema` | boolean | optional | TF | Deploy `custom/appsync/schema.graphql` in place of the bundled schema. |
+| `pubsub_appsync.resolvers` | boolean | optional | TF | Deploy `custom/appsync/vtl_templates.yaml` in place of the bundled resolvers. |
 | `pubsub_appsync.auth_mode` | `"cognito"` \| `"oidc"` \| `"lambda"` | absent means `"lambda"` | TF | Changes the API's primary authorization type. |
-| `pubsub_appsync.api_key_enabled` | boolean | default `false` | TF | An API key bypasses `auth_mode` entirely — whoever holds it reaches every resolver without a token. Existing environments were migrated to `true` to preserve a key they already had. |
+| `pubsub_appsync.api_key_enabled` | boolean | default `false` | TF | An API key bypasses `auth_mode` entirely — whoever holds it reaches every field the schema marks `@aws_api_key` without a token. Existing environments were migrated to `true` to preserve a key they already had. |
+| `pubsub_appsync.iam_auth_enabled` | boolean | default `false` | TF | Attaches an `AWS_IAM` provider beside `auth_mode` for SigV4 callers authorized by IAM policy. Grants nothing by itself: fields need `@aws_iam` in a custom schema and the caller's role needs `appsync:GraphQL` on them. Shown read-only as `iamAuthEnabled` in the node's Settings sidebar (Configuration Properties card), not on the node tile. |
 | `pubsub_appsync.auth_lambda` | boolean | only when mode is `lambda` | TF-DEPLOY | Package a project-supplied authorizer instead of the bundled one. |
 | `pubsub_appsync.cognito_app_id_client_regex` | string | only when mode is `cognito` | TF | Pipe-separated client IDs. Unset accepts every app client in the pool, and the pool carries web, mobile and dashboard clients. |
 | `pubsub_appsync.oidc_issuer` | string | required when mode is `oidc` | TF | On an OIDC-only API, AppSync does not compare the token's `iss` against this — only the signature against the issuer's keys. |
