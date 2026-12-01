@@ -709,7 +709,42 @@ See [WORKLOAD_IAM.md](./WORKLOAD_IAM.md).
 The Terraform variables (`backend_policy`, `service_policies`, the task modules'
 `custom_policy`) repeat the `effect` rule as variable validations.
 
-### 18. CONFIGURATION WARNINGS (all sections)
+### 18. LOG RETENTION (`log_retention_days`, `*_log_retention_days`)
+
+**Implemented** in `app/log_retention.go` (`validateLogRetentionMap`), called from
+`validateConfigBeforePreprocess` (`app/deploy.go`), so it runs on every generate and its
+refusal reaches the web UI as `configError`. It returns the first error. Absent and `null`
+keys are valid. Disabled services and tasks are checked too. The Terraform variables
+(`modules/workloads`, `modules/ecs_task`, `modules/event_bridge_task`,
+`modules/github_runners`) repeat the set as variable validations.
+See [LOG_RETENTION.md](./LOG_RETENTION.md).
+
+| Field | Rule |
+|-------|------|
+| `log_retention_days` | YAML integer in the CloudWatch set |
+| `workload.backend_log_retention_days` | Same |
+| `services[].log_retention_days` | Same |
+| `scheduled_tasks[].log_retention_days` | Same |
+| `event_processor_tasks[].log_retention_days` | Same |
+| `workload.log_retention_days` | Refused; the message names `workload.backend_log_retention_days` |
+
+CloudWatch set, in days: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731,
+1096, 1827, 2192, 2557, 2922, 3288, 3653. `0` (never expire) is refused. A float
+(`90.0`, `7.5`), a quoted number (`"90"`), a boolean, a list or a map is refused as
+"must be a whole number of days".
+
+Checked in this order: `log_retention_days`, `workload.log_retention_days`,
+`workload.backend_log_retention_days`, then each `services`, `scheduled_tasks` and
+`event_processor_tasks` entry in file order. An entry's key is written
+`services["api"].log_retention_days`.
+
+```
+services["api"].log_retention_days is 91; it must be one of the retention periods CloudWatch Logs accepts, in days: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653.
+
+See ai_docs/LOG_RETENTION.md.
+```
+
+### 19. CONFIGURATION WARNINGS (all sections)
 
 **Implemented.** The rows marked Warning above, and the other rules below, never stop
 `meroku generate`. Each is a `ConfigWarning` with a stable `code`, recorded with

@@ -46,7 +46,7 @@ resource "aws_cloudwatch_log_group" "runner" {
   for_each = local.runners
 
   name              = local.log_groups[each.key]
-  retention_in_days = 7
+  retention_in_days = coalesce(var.log_retention_days, 7)
 }
 
 # Builds in the VPC need a security group. Nothing connects to a runner, so it

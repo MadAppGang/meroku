@@ -670,6 +670,12 @@ module "workloads" {
 {{#if (exists workload.xray_spans)}}
   backend_xray_spans = {{workload.xray_spans}}
 {{/if}}
+{{#if (exists log_retention_days)}}
+  log_retention_days = {{log_retention_days}}
+{{/if}}
+{{#if (exists workload.backend_log_retention_days)}}
+  backend_log_retention_days = {{workload.backend_log_retention_days}}
+{{/if}}
   pgadmin_enabled = {{default workload.install_pg_admin false}}
   pgadmin_email = "{{workload.pg_admin_email}}"
   # Backend environment variables merged from:
@@ -1029,6 +1035,12 @@ module "schedule_task_{{name}}" {
 {{#if dlq}}
   create_dlq = true
 {{/if}}
+{{#if (exists @root.log_retention_days)}}
+  log_retention_days = {{@root.log_retention_days}}
+{{/if}}
+{{#if (exists log_retention_days)}}
+  task_log_retention_days = {{log_retention_days}}
+{{/if}}
   {{#if dlq_arn}}
   dlq_arn = "{{dlq_arn}}"
   {{/if}}
@@ -1133,6 +1145,12 @@ module "event_bus_task_{{name}}" {
   {{/if}}
   extra_env     = local.workload_extra_env["{{name}}"]
   extra_secrets = local.workload_extra_secrets["{{name}}"]
+{{#if (exists @root.log_retention_days)}}
+  log_retention_days = {{@root.log_retention_days}}
+{{/if}}
+{{#if (exists log_retention_days)}}
+  task_log_retention_days = {{log_retention_days}}
+{{/if}}
   event_bus_name = module.events.bus_name
 {{#if @root._event_bus_enhanced}}
   event_bus_arn  = module.event_bus_enhanced.bus_arn
@@ -2276,6 +2294,9 @@ module "github_runners" {
   vpc_id       = local.vpc_id
   subnet_ids   = module.vpc.private_subnet_ids
   {{/if}}
+{{#if (exists log_retention_days)}}
+  log_retention_days = {{log_retention_days}}
+{{/if}}
 
   runners = [
     {{#each github_runners.runners}}

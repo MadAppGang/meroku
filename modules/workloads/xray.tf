@@ -54,7 +54,7 @@ resource "aws_cloudwatch_log_group" "adot_collector" {
   count = var.xray_enabled ? 1 : 0
   name  = "${var.project}_adot_collector_${var.env}"
 
-  retention_in_days = 7
+  retention_in_days = coalesce(var.log_retention_days, 7)
 
   tags = {
     Name        = "${var.project}_adot_collector_${var.env}"

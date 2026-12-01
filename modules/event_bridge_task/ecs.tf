@@ -108,7 +108,7 @@ resource "aws_ecs_task_definition" "task" {
 resource "aws_cloudwatch_log_group" "task" {
   name = "${var.project}_task_${var.task}_${var.env}"
 
-  retention_in_days = 7
+  retention_in_days = coalesce(var.task_log_retention_days, var.log_retention_days, 7)
 
   tags = {
     Name        = "${var.project}-task-${var.task}-logs-${var.env}"

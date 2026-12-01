@@ -106,6 +106,10 @@ type Env struct {
 	// environment that turns it on. A pointer so an environment without the
 	// block saves without one. See ai_docs/XRAY_TRANSACTION_SEARCH.md.
 	XRay *XRay `yaml:"xray,omitempty"`
+	// LogRetentionDays is the CloudWatch log retention in days for every log
+	// group of the environment. A pointer so an absent key saves without one.
+	// See ai_docs/LOG_RETENTION.md.
+	LogRetentionDays *int `yaml:"log_retention_days,omitempty"`
 }
 
 // XRay is the optional top-level xray block.
@@ -461,8 +465,11 @@ type Workload struct {
 	// X-Ray endpoint) without the ADOT collector, and turns on Transaction
 	// Search unless xray.transaction_search is false. A pointer so an absent
 	// key saves without one.
-	XraySpans           *bool             `yaml:"xray_spans,omitempty"`
-	BackendEnvVariables map[string]string `yaml:"backend_env_variables"`
+	XraySpans *bool `yaml:"xray_spans,omitempty"`
+	// BackendLogRetentionDays overrides LogRetentionDays for the backend's
+	// log group. A pointer so an absent key saves without one.
+	BackendLogRetentionDays *int              `yaml:"backend_log_retention_days,omitempty"`
+	BackendEnvVariables     map[string]string `yaml:"backend_env_variables"`
 	// Policies and BackendPolicies are not rendered. Generate refuses either
 	// when it holds anything (validateLegacyBackendPolicyKeysConfigMap), and
 	// migration v33 moves backend_policies onto Policy. Both stay declared so a
@@ -942,6 +949,9 @@ type ScheduledTask struct {
 	KMSKeys []KMSKeyConnection `yaml:"kms_keys,omitempty"`
 	// Events is the task's events block; a task may only produce.
 	Events *WorkloadEvents `yaml:"events,omitempty"`
+	// LogRetentionDays overrides the environment's LogRetentionDays for this
+	// task's log group. A pointer so an absent key saves without one.
+	LogRetentionDays *int `yaml:"log_retention_days,omitempty"`
 }
 
 // EventBridgeRule defines a single EventBridge rule pattern (Schema v13)
@@ -982,6 +992,9 @@ type EventProcessorTask struct {
 	KMSKeys []KMSKeyConnection `yaml:"kms_keys,omitempty"`
 	// Events is the task's events block; a task may only produce.
 	Events *WorkloadEvents `yaml:"events,omitempty"`
+	// LogRetentionDays overrides the environment's LogRetentionDays for this
+	// task's log group. A pointer so an absent key saves without one.
+	LogRetentionDays *int `yaml:"log_retention_days,omitempty"`
 }
 
 type EnvVariable struct {
@@ -1042,6 +1055,9 @@ type Service struct {
 	KMSKeys []KMSKeyConnection `yaml:"kms_keys,omitempty"`
 	// Events is the service's events block. See ai_docs/EVENTS.md.
 	Events *WorkloadEvents `yaml:"events,omitempty"`
+	// LogRetentionDays overrides the environment's LogRetentionDays for this
+	// service's log group. A pointer so an absent key saves without one.
+	LogRetentionDays *int `yaml:"log_retention_days,omitempty"`
 }
 
 type DNSConfig struct {

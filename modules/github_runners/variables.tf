@@ -112,3 +112,14 @@ variable "runners" {
     error_message = "Every secret sets exactly one of ssm or secrets_manager."
   }
 }
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention in days for the runners' log groups. null keeps 7."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.log_retention_days)
+    error_message = "log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
+  }
+}

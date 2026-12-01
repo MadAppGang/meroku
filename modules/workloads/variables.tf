@@ -579,6 +579,10 @@ variable "services" {
     # internal/none services have no ALB health check, so this is the only way
     # ECS learns that a running task is unhealthy.
     health_check_command = optional(list(string), [])
+    # CloudWatch retention in days for this service's log group. null falls
+    # back to var.log_retention_days, then to 7. Same load-bearing rule as
+    # runtime above: undeclared here, the field is dropped by object conversion.
+    log_retention_days = optional(number)
     env_files_s3 = optional(list(object({
       bucket = string
       key    = string
@@ -597,6 +601,37 @@ variable "services" {
       for s in var.services : contains(["public", "internal", "full_open", "none"], s.network_access)
     ])
     error_message = "services[].network_access must be one of: public, internal, full_open, none."
+  }
+
+  # The conditional form, not ||: both operands of || are evaluated, and
+  # contains() on a null value fails the check instead of passing it.
+  validation {
+    condition = alltrue([
+      for s in var.services : s.log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], s.log_retention_days)
+    ])
+    error_message = "services[].log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
+  }
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention in days for every log group of the environment. null keeps each log group's own value."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.log_retention_days)
+    error_message = "log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
+  }
+}
+
+variable "backend_log_retention_days" {
+  description = "CloudWatch log retention in days for the backend's log group. null falls back to log_retention_days, then to 7."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.backend_log_retention_days == null ? true : contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.backend_log_retention_days)
+    error_message = "backend_log_retention_days must be one of: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653."
   }
 }
 

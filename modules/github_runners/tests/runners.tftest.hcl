@@ -383,3 +383,42 @@ run "refuses_vpc_access_without_subnets" {
 
   expect_failures = [var.subnet_ids]
 }
+
+# REQ-7
+run "runner_inherits_90_days" {
+  command = plan
+
+  variables {
+    log_retention_days = 90
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_group.runner["default"].retention_in_days == 90
+    error_message = "Expected runner['default'] to keep logs for 90 days."
+  }
+}
+
+# REQ-7
+run "runner_inherits_7_days" {
+  command = plan
+
+  variables {
+    log_retention_days = 7
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_group.runner["default"].retention_in_days == 7
+    error_message = "Expected runner['default'] to keep logs for 7 days."
+  }
+}
+
+# REQ-9
+run "runner_refuses_unsupported_days" {
+  command = plan
+
+  variables {
+    log_retention_days = 2
+  }
+
+  expect_failures = [var.log_retention_days]
+}

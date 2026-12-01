@@ -701,7 +701,7 @@ resource "aws_cloudwatch_log_group" "services" {
   for_each = local.service_names
 
   name              = "${var.project}_service_${each.key}_${var.env}"
-  retention_in_days = 7
+  retention_in_days = coalesce(each.value.log_retention_days, var.log_retention_days, 7)
 
   tags = {
     Name        = "${var.project}-service-${each.key}-tg-${var.env}"
