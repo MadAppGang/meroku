@@ -54,6 +54,16 @@ resource "aws_appsync_graphql_api" "pubsub" {
     }
   }
 
+  # SigV4-signed callers (task roles, Lambdas) authorized by IAM policy rather
+  # than by a token. Grants nothing by itself: the caller's role needs
+  # appsync:GraphQL on the field, and the field needs @aws_iam.
+  dynamic "additional_authentication_provider" {
+    for_each = var.iam_auth_enabled ? [1] : []
+    content {
+      authentication_type = "AWS_IAM"
+    }
+  }
+
   # Fail at plan time with a sentence the operator can act on, rather than at
   # apply time with an AWS API error, or - worse - succeeding with an
   # authorizer that trusts nothing and denies everyone.

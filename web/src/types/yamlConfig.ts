@@ -554,10 +554,18 @@ export interface YamlInfrastructureConfig {
 		 * Attach an API_KEY provider alongside auth_mode (schema v23).
 		 *
 		 * Defaults to false. An API key BYPASSES auth_mode entirely: whoever
-		 * holds it reaches every resolver without presenting a token. Existing
-		 * environments were migrated to true to preserve a key they already had.
+		 * holds it reaches every field the schema marks @aws_api_key without
+		 * presenting a token. Existing environments were migrated to true to
+		 * preserve a key they already had.
 		 */
 		api_key_enabled?: boolean;
+
+		/**
+		 * Attach an AWS_IAM provider alongside auth_mode. SigV4 callers are
+		 * authorized by IAM policy on the field; the field needs @aws_iam in a
+		 * custom schema. Absent means false.
+		 */
+		iam_auth_enabled?: boolean;
 
 		/**
 		 * cognito mode: which app clients of the pool are accepted, as a
@@ -576,7 +584,10 @@ export interface YamlInfrastructureConfig {
 		 * Note that on an API whose only authorization type is OPENID_CONNECT,
 		 * AppSync skips comparing the token's `iss` against this value; the
 		 * signature is still verified against this issuer's JWKS. Use auth_mode
-		 * "lambda" with jwt_issuer if `iss` must be asserted.
+		 * "lambda" with jwt_issuer if `iss` must be asserted. A second
+		 * authorization type (api_key_enabled or iam_auth_enabled) makes AppSync
+		 * compare `iss` too, so enabling IAM turns that comparison on only when
+		 * no API key is already attached.
 		 */
 		oidc_issuer?: string;
 		/**

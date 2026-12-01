@@ -1636,6 +1636,12 @@ module "appsync" {
   required_claims = {{stringListMap pubsub_appsync.required_claims}}
   {{/if}}
   {{/if}}
+{{#if pubsub_appsync.iam_auth_enabled}}
+
+  # SigV4 callers authorized by IAM policy. Fields they may call carry @aws_iam
+  # in the custom schema; their roles need appsync:GraphQL on those fields.
+  iam_auth_enabled = true
+{{/if}}
 }
 {{/if}}
 

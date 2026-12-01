@@ -88,6 +88,13 @@ func TestEnvRoundTrip_SavedFileMatchesFixtureByteForByte(t *testing.T) {
 func TestEnvRoundTrip_FixtureCoversTheGuardedFields(t *testing.T) {
 	_, loaded := loadRoundTripFixture(t)
 
+	// REQ-3: the full fixture exercises the typed YAML field.
+	t.Run("appsync iam auth", func(t *testing.T) {
+		if !loaded.AppSyncPubSub.IAMAuthEnabled {
+			t.Fatal("fixture did not load iam_auth_enabled: true")
+		}
+	})
+
 	t.Run("workload policy", func(t *testing.T) {
 		policy := loaded.Workload.Policy
 		if len(policy) != 2 {

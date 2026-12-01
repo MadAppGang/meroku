@@ -194,6 +194,7 @@ pubsub_appsync:
   resolvers: false
   auth_mode: lambda
   api_key_enabled: false
+  iam_auth_enabled: true
   jwks_uri: ""
   jwt_issuer: ""
   jwt_audience: ""

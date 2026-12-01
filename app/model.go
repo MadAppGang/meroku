@@ -377,10 +377,17 @@ type AppSync struct {
 	// AuthMode.
 	//
 	// It defaults to false and should stay there. An API key BYPASSES AuthMode
-	// entirely: whoever holds it reaches every resolver without presenting a
-	// token, so none of the checks below apply to them. The module used to
-	// create one unconditionally, which made the authorizer decorative.
+	// entirely: whoever holds it reaches every field the schema marks
+	// @aws_api_key without presenting a token, so none of the checks below
+	// apply to them. The module used to create one unconditionally, which made
+	// the authorizer decorative.
 	APIKeyEnabled bool `yaml:"api_key_enabled"`
+
+	// IAMAuthEnabled attaches an AWS_IAM provider alongside AuthMode, for
+	// SigV4-signed callers authorized by IAM policy. Fields they call need
+	// @aws_iam in a custom schema. omitempty keeps the key out of every file
+	// that never set it.
+	IAMAuthEnabled bool `yaml:"iam_auth_enabled,omitempty"`
 
 	// CognitoAppIDClientRegex (schema v23) restricts which app clients of the
 	// user pool this API accepts, used when AuthMode is "cognito".

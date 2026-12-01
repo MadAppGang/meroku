@@ -1030,10 +1030,14 @@ The `pubsub_appsync` section configures AWS AppSync for GraphQL APIs.
 
 ### `schema`
 - **Type**: Boolean
-- **Description**: Deploy GraphQL schema
-- **Default**: `false`
+- **Description**: Deploy the project's schema, `custom/appsync/schema.graphql`,
+  in place of the bundled `modules/appsync/schema.graphql`
+- **Default**: `false` (the bundled schema)
 - **Example**: `true`
-- **Notes**: Schema file should be at `modules/appsync/schema.graphql`.
+- **Notes**: The schema replaces the bundled one; it is not merged with it. It is
+  chosen separately from `resolvers`, so with the bundled resolvers it must keep
+  `Mutation.publish`, `Mutation.publishCustomerUpdate` and
+  `Subscription.subscribeToCustomerUpdates`, and every schema needs a `Query` type.
 
 ### `auth_lambda`
 - **Type**: Boolean
@@ -1045,10 +1049,11 @@ The `pubsub_appsync` section configures AWS AppSync for GraphQL APIs.
 
 ### `resolvers`
 - **Type**: Boolean
-- **Description**: Deploy VTL resolvers
-- **Default**: `false`
+- **Description**: Deploy the project's resolvers,
+  `custom/appsync/vtl_templates.yaml`, in place of the bundled
+  `modules/appsync/vtl_templates.yaml`
+- **Default**: `false` (the bundled resolvers)
 - **Example**: `true`
-- **Notes**: Resolvers defined in `modules/appsync/vtl_templates.yaml`.
 
 ### `auth_mode` (schema v23)
 - **Type**: String — `cognito` | `oidc` | `lambda`
@@ -1077,10 +1082,55 @@ refuses to generate otherwise.
 - **Description**: Attach an `API_KEY` provider alongside `auth_mode`
 - **Default**: `false`
 - **Notes**: An API key **bypasses `auth_mode` entirely** — whoever holds it
-  reaches every resolver without presenting a token. The module used to create
-  one for every deployment and export it. Existing environments were migrated to
-  `true` so their next apply would not delete a key clients may hold; turn it off
-  deliberately after checking `aws appsync list-api-keys --api-id <id>`.
+  reaches every field the schema marks `@aws_api_key` without presenting a token
+  (in the bundled schema, `publishCustomerUpdate` and the `CustomerUpdate` type).
+  The module used to create one for every deployment and export it. Existing
+  environments were migrated to `true` so their next apply would not delete a key
+  clients may hold; turn it off deliberately after checking
+  `aws appsync list-api-keys --api-id <id>`.
+
+### `iam_auth_enabled`
+- **Type**: Boolean (`true` or `false`, unquoted; an empty value or `null` counts
+  as absent, and meroku refuses any other value)
+- **Description**: Attach an `AWS_IAM` provider alongside `auth_mode`, for callers
+  such as ECS task roles that sign requests with SigV4 and are authorized by IAM
+  policy
+- **Default**: `false`
+- **Notes**:
+  - It grants nothing by itself. Once any additional provider is attached,
+    AppSync applies `auth_mode` only to fields with no auth directive, and
+    `AWS_IAM` only to fields marked `@aws_iam`. The bundled schema marks none, so
+    this needs a custom schema (`schema: true`, `custom/appsync/schema.graphql`)
+    that marks the fields IAM callers use with `@aws_iam`, and the fields users
+    still need with the `auth_mode` directive (`@aws_oidc`,
+    `@aws_cognito_user_pools` or `@aws_lambda`). With the bundled schema meroku
+    raises the `appsync_iam_bundled_schema` warning.
+  - On an API with no API key, `AWS_IAM` is the first additional type, and
+    existing callers can lose fields: a field that carries directives then
+    accepts only the modes it names. With the bundled schema,
+    `publishCustomerUpdate` becomes API-key only, and on an `oidc` or `cognito`
+    API `getCustomerUpdate` and `subscribeToCustomerUpdates` are lost too.
+  - meroku adds no grant to any role. The caller's role needs `appsync:GraphQL` on
+    `arn:<partition>:appsync:<region>:<account>:apis/<api_id>/types/Mutation/fields/<field>`,
+    built in the project's custom Terraform from `module.appsync.api_id`; see the
+    [module README](../modules/appsync/README.md#aws_iam) for an example policy.
+  - On an `oidc` API with no API key, attaching `AWS_IAM` makes AppSync start
+    comparing each token's `iss` with `oidc_issuer`, so subscribers whose tokens
+    carry a different `iss` are rejected from that deploy on. Check the `iss` your
+    provider mints before enabling. The check starts when the API gets its first
+    additional provider, whatever the schema: it holds for a custom schema too,
+    where meroku raises no warning. With `api_key_enabled: true` the comparison is
+    already on and nothing changes.
+  - On a `cognito` API, AppSync does not allow `@aws_auth` once an additional mode
+    is attached
+    ([AWS docs](https://docs.aws.amazon.com/appsync/latest/devguide/security-authz.html#using-additional-authorization-modes)).
+    There is no safe order for that change: replacing `@aws_auth` with
+    `@aws_cognito_user_pools` first leaves the group checks unenforced while the
+    API is still Cognito-only (with the default `cognito_default_action` of
+    `ALLOW`, every pool user reaches those fields), and one apply is not atomic, because the API is
+    updated before the schema is uploaded. A Cognito API whose schema restricts
+    fields by group needs its own migration, verified in a non-production env,
+    before it turns this on. See `modules/appsync/README.md`.
 
 ### `cognito_app_id_client_regex` (schema v23)
 - **Type**: String
@@ -1101,7 +1151,10 @@ refuses to generate otherwise.
   whose only authorization type is `OPENID_CONNECT`, AppSync skips comparing the
   token's `iss` against this value; the signature is still verified against this
   issuer's keys. If `iss` must be asserted, use `lambda` mode with `jwt_issuer`.
-  Do not add a second authorization type to force the stricter path.
+  Do not attach an API key to force the stricter path: it trades a narrow gap for
+  an unauthenticated bypass. Attaching `iam_auth_enabled` for SigV4 callers to an
+  API with no API key also turns the `iss` comparison on, as a side effect; see
+  `iam_auth_enabled`.
 
 ### `oidc_client_id` (schema v23)
 - **Type**: String
