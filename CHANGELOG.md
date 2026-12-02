@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.16.0
 
 ### Added
 - Every workload with `events.subscribes` can read event payloads that publishers offload to
