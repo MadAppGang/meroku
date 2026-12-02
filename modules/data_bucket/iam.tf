@@ -1,6 +1,7 @@
 # One inline policy on every workload's task role: its own folder of the data
-# bucket, the shared folders it is listed on and, for every workload except the
-# backend, object-level read-write on the backend bucket.
+# bucket, the shared folders it is listed on, read access to offloaded event
+# payloads for an event consumer and, for every workload except the backend,
+# object-level read-write on the backend bucket.
 #
 # Inline rather than managed: a role holds at most 10 managed policies and the
 # backend's task role is already at that quota. The backend's own access to the
@@ -77,6 +78,19 @@ locals {
         }
       },
     ],
+    # A publisher writes an event payload too large for PutEvents to its own
+    # folder, <publisher>/events/<event id>.json, and sends the key instead of the
+    # data. Any workload may publish an event a consumer receives, so a consumer
+    # reads the events/ folder of every workload. Read only, and nothing else
+    # outside its own folders.
+    contains(var.event_consumers, w) ? [
+      {
+        Sid      = "EventPayloadRead"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = ["${local.data_bucket_arn}/*/events/*"]
+      },
+    ] : [],
     w == "backend" ? [] : [
       {
         Sid      = "BackendBucketObjects"

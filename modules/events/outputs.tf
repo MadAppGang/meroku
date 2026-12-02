@@ -79,3 +79,8 @@ output "fifo_subscribers" {
   } }
   depends_on = [aws_iam_role_policy.delivery]
 }
+
+output "consumer_names" {
+  description = "The workloads that consume events, sorted. Known at plan: read from var.consumers, not from the queues."
+  value       = sort(keys(local.consumers))
+}

@@ -103,6 +103,11 @@ The task role gets, in the inline policy `<project>_events_<name>_<env>`:
   instead of failing it `max_receive_count` times;
 - nothing on the delivery DLQ, which only EventBridge writes to.
 
+In the data bucket's inline policy `<project>_data_bucket_<name>_<env>`, a consumer also gets
+`s3:GetObject` on `<bucket>/*/events/*`, to read an event payload a publisher stored in its own
+folder because the event was too large for PutEvents. See
+[Data bucket: Offloaded event payloads](./DATA_BUCKET.md#offloaded-event-payloads).
+
 These grants cover everything a consumer does with its own queues. A `policy` entry naming
 a meroku queue ARN is never needed; to reach another workload, publish an event with
 `produces`.

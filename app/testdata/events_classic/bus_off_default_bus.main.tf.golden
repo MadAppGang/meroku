@@ -321,6 +321,7 @@ module "data_bucket" {
   workloads              = local.workload_roles
   shared                 = []
   own_backend_bucket_env = []
+  event_consumers        = module.events.consumer_names
   backend_bucket_name    = module.workloads.backend_bucket_name
   backend_bucket_arn     = module.workloads.backend_bucket_arn
 }

@@ -1199,6 +1199,7 @@ module "data_bucket" {
   workloads              = local.workload_roles
   shared                 = {{{hclArray _data_bucket_shared}}}
   own_backend_bucket_env = {{{hclArray _data_bucket_own_backend_bucket_env}}}
+  event_consumers        = module.events.consumer_names
   backend_bucket_name    = module.workloads.backend_bucket_name
   backend_bucket_arn     = module.workloads.backend_bucket_arn
 }

@@ -48,3 +48,9 @@ variable "own_backend_bucket_env" {
   type        = list(string)
   default     = []
 }
+
+variable "event_consumers" {
+  description = "Workloads that consume events. Each may read event payloads that publishers offload to an events/ folder of the bucket: s3:GetObject on <bucket>/*/events/*."
+  type        = list(string)
+  default     = []
+}

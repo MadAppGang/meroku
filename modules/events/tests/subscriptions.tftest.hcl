@@ -29,7 +29,8 @@ run "disabled_bus_without_consumers_changes_nothing" {
       length(aws_sns_topic.alerts) == 0 && output.alerts_topic_arn == "" &&
       length(aws_cloudwatch_metric_alarm.dead_letters) == 0 &&
       length(aws_sqs_queue.main) == 0 && length(aws_sqs_queue.dlq) == 0 &&
-      length(aws_sqs_queue.delivery_dlq) == 0 && length(output.rule_names) == 0
+      length(aws_sqs_queue.delivery_dlq) == 0 && length(output.rule_names) == 0 &&
+      length(output.consumer_names) == 0
     )
     error_message = "An environment without bus or consumers must create no bus, queues, alerts topic or alarms."
   }
@@ -86,6 +87,12 @@ run "exact_and_prefix_patterns_exclude_replays" {
       alltrue([for n in values(output.rule_names) : length(n) <= 64])
     )
     error_message = "Subscription identity must use consumer/key and bounded, stable rule names."
+  }
+
+  assert {
+    # Known at plan, so modules/data_bucket can grant on it before the queues exist.
+    condition     = join(",", output.consumer_names) == "backend,orders"
+    error_message = "consumer_names must list every consuming workload, sorted."
   }
 
   assert {
