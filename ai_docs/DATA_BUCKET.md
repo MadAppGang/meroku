@@ -66,6 +66,9 @@ One inline policy on the workload's **task role**,
 - `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` on
   `<bucket>/<name>/*` and on each `read_write` folder `<bucket>/shared/<folder>/*`.
 - `s3:GetObject` on each `read` folder.
+- For a workload with `events.subscribes` (an event consumer), `s3:GetObject` on
+  `<bucket>/*/events/*` (Sid `EventPayloadRead`): the `events/` folder of every
+  workload, read only. See [Offloaded event payloads](#offloaded-event-payloads).
 - `s3:ListBucket` on the bucket with `StringLike` `s3:prefix` = `<name>/*` and
   `shared/<folder>/*` for each folder it can use. The `/` before the `*` keeps
   `api` from listing `api-billing/`. Listing without one of those prefixes is
@@ -119,8 +122,32 @@ so there is no dependency cycle.
 Workload names are unique across all kinds, and `backend`, `vault`, `task` and
 `shared` are reserved (`app/workload_names.go`).
 
+## Offloaded event payloads
+
+An EventBridge PutEvents entry is limited to 256 KB. A publisher whose event is
+larger writes the event data to its own folder, `<name>/events/<event id>.json`
+(`${DATA_BUCKET_PATH}events/...`), with its existing grant, and sends the event
+with that key in place of the data. A consumer cannot know in advance which
+workload published an event, so every consumer may read `events/` in every
+workload's folder: `s3:GetObject` on `<bucket>/*/events/*`. In an S3 resource
+ARN a `*` also matches `/`, so the pattern covers every key with an `events/`
+segment below a top-level folder, including `shared/<folder>/events/`.
+
+- A consumer gets no `s3:ListBucket` for these keys, so reading a key that does
+  not exist answers 403 (Access Denied), not 404.
+- Nothing expires the payloads: the bucket's lifecycle removes only noncurrent
+  versions and incomplete uploads. A publisher that wants them gone deletes
+  them from its own folder.
+- A workload with no subscriptions gets no such statement. The grant follows
+  `module.events.consumer_names`, so it comes and goes with the workload's
+  subscriptions, including a consumer that keeps only a retired FIFO queue.
+
 ## Churn on upgrade
 
 No resource is replaced. Every task definition gets one new revision for the new
 variables, so `auto_deploy` services roll once, and `terraform init` is needed for
 the new module.
+
+Upgrading to the release that adds event payload reads changes only each
+consumer's inline policy `<project>_data_bucket_<name>_<env>`, in place. No task
+definition changes.

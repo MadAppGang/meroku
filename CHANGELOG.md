@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Every workload with `events.subscribes` can read event payloads that publishers offload to
+  the data bucket. Its task role's data bucket policy (`<project>_data_bucket_<name>_<env>`)
+  gets one statement, `EventPayloadRead`: `s3:GetObject` on `<data bucket>/*/events/*`, the
+  `events/` folder of every workload, read only. A publisher whose event is too large for
+  PutEvents writes the data to `${DATA_BUCKET_PATH}events/<event id>.json` with the grant it
+  already has, and consumers fetch it from there. Workloads without subscriptions get nothing
+  new. See `ai_docs/DATA_BUCKET.md`.
+- `modules/events` output `consumer_names`.
+
+### Changed
+- Upgrading changes each consumer's data bucket inline policy in place. No resource is replaced,
+  no task definition changes, and no YAML change or schema migration is needed.
+
 ## v6.15.0
 
 ### Added

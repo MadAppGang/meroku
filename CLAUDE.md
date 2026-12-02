@@ -484,7 +484,8 @@ they are given, never stdout directly. [Config Warnings](./ai_docs/CONFIG_WARNIN
 entries and event-task rules without `bus` use it. A workload's `events.subscribes`
 gives it its own SQS queue (`EVENT_QUEUE_URL`; it may receive from and send to it and its
 application DLQ, `EVENT_DLQ_URL`), two DLQs and alarms to
-`<project>-<env>-alerts`; `events.produces` is the only source of `events:PutEvents`.
+`<project>-<env>-alerts`, and `s3:GetObject` on the data bucket's `*/events/*` for offloaded
+payloads (`modules/data_bucket`); `events.produces` is the only source of `events:PutEvents`.
 `event_bus.type: enhanced` makes it an EventBridge V2 bus (`EVENT_BUS_ARN`, one subscriber per
 subscription, `ordered: true` into a FIFO queue with `queue.fifo_retired` to remove it in two
 deploys, `share` through RAM with revocation of an account's subscribers on removal), built by
