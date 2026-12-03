@@ -26,6 +26,41 @@ inventing a service that does not exist.
 | `S3_SERVICE_MAP` | `{"backend": [{"bucket", "key"}], "{svc}": […]}` | which env file deploys what |
 | `AUTO_DEPLOY_MAP` | `{"backend": true, "api": false, "task:cleanup": true}` | may an event deploy it at all |
 
+### Where the maps travel: `targets.json` in the zip
+
+The maps are not environment variables. Lambda refuses a function whose
+environment adds up to more than 4 KB (keys plus values), and every map above
+grows with each service: past a dozen services the apply failed with
+`InvalidParameterValueException ... exceeded the 4KB limit`. The function's
+environment now holds only fixed-size scalars (`PROJECT_NAME`, `PROJECT_ENV`,
+`ECS_CLUSTER_NAME`, `LOG_LEVEL`, the retry and feature settings, the Slack
+webhook), and `tests/ci_lambda_env_size.tftest.hcl` keeps it under 2 KB with 40
+services.
+
+The maps are one JSON object, `local.ci_lambda_targets` in `lambda.tf`, of map
+name to the same JSON string the Lambda always decoded. It is a trigger of
+`null_resource.build_ci_lambda` (`targets`), so any change to a map rebuilds the
+artifact. The build receives it in `CI_LAMBDA_TARGETS` (the provisioner's
+environment, never the command line), writes it to `.build/<env>/targets.json`
+and packs it next to `bootstrap`. The function's `source_code_hash` hashes both
+the source trigger and `targets`, so a map change re-uploads the code.
+
+At cold start `config.BundledGetenv` reads `targets.json` from the directory of
+the running binary and answers those names from it; everything else comes from
+the process environment. A missing file falls back to the environment (a
+function deployed before this change still starts); a malformed one is a
+configuration error and the Lambda starts inert. The `ci lambda ready` log line
+says which it used: `"targets_source": "bundle"` or `"environment"`.
+
+To read the maps a deployed environment ships:
+
+```
+terraform state show module.workloads.null_resource.build_ci_lambda   # the `targets` trigger
+# or the artifact itself
+aws lambda get-function --function-name "$FN" --query Code.Location --output text \
+  | xargs curl -s -o /tmp/ci_lambda.zip && unzip -p /tmp/ci_lambda.zip targets.json
+```
+
 Identifiers are `backend`, the service name, or `task:{name}`. `backend` is a real
 string everywhere: Terraform key, Go constant, log field, Slack message, manual
 deploy payload.
@@ -33,7 +68,7 @@ deploy payload.
 Each map answers exactly one question, which is why `auto_deploy` is a map of its
 own rather than a field inside `ECS_SERVICE_MAP`: a policy edit should not rewrite
 a map that describes resource identity, and the whole policy is then readable in
-one value from `aws lambda get-function-configuration`. Its key set must equal the
+one value of `targets.json`. Its key set must equal the
 union of the two target maps' key sets — asserted in the boundary test and again
 at runtime by `config.SelfCheck`.
 
@@ -43,8 +78,8 @@ at runtime by `config.SelfCheck`.
 main.go                       cold start, wiring, lambda.Start
 contract/                     backend_id + task_id_prefix, read by HCL and embedded by Go
 tf_identifiers/               provider-free Terraform module: identifier fan-out
-tools/mkzip/                  packages the bootstrap binary (replaces the `zip` CLI)
-internal/config/              env vars -> Config, plus the resolvers and SelfCheck
+tools/mkzip/                  packages the bootstrap binary and targets.json (replaces the `zip` CLI)
+internal/config/              env vars + targets.json -> Config, plus the resolvers and SelfCheck
 internal/awsecs/              the only code that talks to ECS (SDK v2)
 internal/slack/               notifications; Notify returns nothing, by design
 internal/deploy/              retry policy, notification policy
@@ -343,8 +378,12 @@ Terraform builds the binary at apply time; it is never committed.
 
 ```
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o .build/<env>/bootstrap .
-go run ./tools/mkzip -in .build/<env>/bootstrap -out .build/<env>/ci_lambda.zip
+printf '%s' "$CI_LAMBDA_TARGETS" > .build/<env>/targets.json
+go run ./tools/mkzip -in .build/<env>/bootstrap -add .build/<env>/targets.json -out .build/<env>/ci_lambda.zip
 ```
+
+`bootstrap` is stored with mode 0755, every `-add` file at the zip root with
+0644.
 
 - **A Go toolchain (1.22+) is required on every machine that runs
   `terraform apply`**, including CI runners. The provisioner pre-flights `go` and
@@ -358,9 +397,12 @@ go run ./tools/mkzip -in .build/<env>/bootstrap -out .build/<env>/ci_lambda.zip
   every CI runner — `plan`, `apply` and `destroy` would all fail before starting.
   `filename` is only read by the provider during Create/Update.
 - The build trigger hashes the sources **and** `GOOS`, `GOARCH` and the build
-  command, so switching architecture actually rebuilds.
-- `task lambda:build env=<env>` and `task lambda:package env=<env>` run exactly
-  the two commands above, to the same paths, for inspecting the artifact locally.
+  command, so switching architecture actually rebuilds. It also carries the
+  target maps themselves (`targets`), so a map change rebuilds too.
+- `task lambda:build env=<env>` and `task lambda:package env=<env>` run the
+  build and package commands above, to the same paths, for inspecting the
+  artifact locally. The maps exist only in Terraform, so `lambda:package` packs
+  `.build/<env>/targets.json` only when one is already there.
   Nothing else builds this binary: meroku itself does not, and there is no
   module-root `bootstrap`.
 
@@ -403,8 +445,8 @@ split impossible to reintroduce:
    because a golden file only proves the *contents* agree, not the names they
    travel under:
    - the environment variable **names**, taken from the AST of `config.go` and
-     compared against the `environment { variables { ... } }` block, in both
-     directions. Renaming `ECR_REPO_MAP` on one side used to leave `Validate`,
+     compared against the `environment { variables { ... } }` block plus the
+     keys of `local.ci_lambda_targets`, in both directions. Renaming `ECR_REPO_MAP` on one side used to leave `Validate`,
      `SelfCheck` and every test green while auto-deploy was 100% dead and every
      log line read "not mapped to any target in this project";
    - the **JSON field names inside** those maps, taken from the struct tags of
@@ -517,9 +559,10 @@ aws lambda invoke --function-name "$FN" --payload '{
 }' --cli-binary-format raw-in-base64-out /dev/stdout
 # {"status":"ignored","detail":"auto_deploy is disabled for <name>"}
 
-# the current policy, in one value
-aws lambda get-function-configuration --function-name "$FN" \
-  --query 'Environment.Variables.AUTO_DEPLOY_MAP' --output text
+# the current policy, in one value (from targets.json in the deployed zip)
+aws lambda get-function --function-name "$FN" --query Code.Location --output text \
+  | xargs curl -s -o /tmp/ci_lambda.zip && unzip -p /tmp/ci_lambda.zip targets.json \
+  | jq -r .AUTO_DEPLOY_MAP
 ```
 
 Set `DRY_RUN=true` on the function to exercise the routing without touching ECS.

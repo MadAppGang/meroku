@@ -6,7 +6,11 @@
 // executable bit portably — a bootstrap without 0755 fails at runtime with
 // Runtime.InvalidEntrypoint.
 //
-//	go run ./tools/mkzip -in .build/dev/bootstrap -out .build/dev/ci_lambda.zip
+// Data files the function reads at startup (targets.json) are added with -add,
+// which may be repeated. Each is stored at the root of the archive under its
+// base name, mode 0644.
+//
+//	go run ./tools/mkzip -in .build/dev/bootstrap -add .build/dev/targets.json -out .build/dev/ci_lambda.zip
 package main
 
 import (
@@ -16,11 +20,24 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+// fileList is a repeatable string flag.
+type fileList []string
+
+func (f *fileList) String() string { return strings.Join(*f, ",") }
+
+func (f *fileList) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
 
 func main() {
 	in := flag.String("in", "", "path to the compiled bootstrap binary")
 	out := flag.String("out", "", "path of the zip to write")
+	var extra fileList
+	flag.Var(&extra, "add", "path of a data file to store at the zip root (repeatable)")
 	flag.Parse()
 
 	if *in == "" || *out == "" {
@@ -28,25 +45,28 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := run(*in, *out); err != nil {
+	if err := run(*in, *out, extra...); err != nil {
 		fmt.Fprintf(os.Stderr, "mkzip: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(in, out string) error {
-	src, err := os.Open(in)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = src.Close() }()
-
-	info, err := src.Stat()
+func run(in, out string, extra ...string) error {
+	info, err := os.Stat(in)
 	if err != nil {
 		return err
 	}
 	if info.Size() == 0 {
 		return fmt.Errorf("%s is empty", in)
+	}
+
+	names := map[string]string{filepath.Base(in): in}
+	for _, path := range extra {
+		name := filepath.Base(path)
+		if prev, ok := names[name]; ok {
+			return fmt.Errorf("%s and %s would both be stored as %s", prev, path, name)
+		}
+		names[name] = path
 	}
 
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
@@ -63,21 +83,15 @@ func run(in, out string) error {
 	defer func() { _ = os.Remove(tmpName) }()
 
 	zw := zip.NewWriter(tmp)
-	hdr := &zip.FileHeader{
-		Name:     filepath.Base(in),
-		Method:   zip.Deflate,
-		Modified: info.ModTime(),
-	}
-	hdr.SetMode(0o755)
-
-	w, err := zw.CreateHeader(hdr)
-	if err != nil {
+	if err := addFile(zw, in, 0o755); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := io.Copy(w, src); err != nil {
-		_ = tmp.Close()
-		return err
+	for _, path := range extra {
+		if err := addFile(zw, path, 0o644); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := zw.Close(); err != nil {
 		_ = tmp.Close()
@@ -93,4 +107,32 @@ func run(in, out string) error {
 	}
 
 	return os.Rename(tmpName, out)
+}
+
+// addFile stores path at the root of the archive under its base name.
+func addFile(zw *zip.Writer, path string, mode os.FileMode) error {
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+
+	hdr := &zip.FileHeader{
+		Name:     filepath.Base(path),
+		Method:   zip.Deflate,
+		Modified: info.ModTime(),
+	}
+	hdr.SetMode(mode)
+
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, src)
+	return err
 }

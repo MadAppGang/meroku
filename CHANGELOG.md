@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The CI Lambda no longer fails to deploy in an environment with many services. Its six
+  per-target maps (`ECS_SERVICE_MAP`, `SCHEDULED_TASK_MAP`, `S3_SERVICE_MAP`,
+  `AUTO_DEPLOY_MAP`, `ECR_REPO_MAP`, `SSM_SERVICE_MAP`) were environment variables, and at
+  about 13 services they passed Lambda's 4 KB environment limit, so the apply failed with
+  `InvalidParameterValueException`. They now travel as `targets.json` inside the function's
+  zip, and the environment holds only fixed-size settings.
+
+### Changed
+- Upgrading rebuilds and re-uploads the CI Lambda once and drops the six variables from its
+  configuration. No YAML change or schema migration is needed. To read the maps, use
+  `terraform state show module.workloads.null_resource.build_ci_lambda` (the `targets`
+  trigger) or the `targets.json` in the deployed code; `aws lambda
+  get-function-configuration` no longer shows them.
+- During that one upgrade apply, the function's configuration (without the six variables) and
+  its new code are updated by separate calls, so for a few seconds the old code runs without its
+  maps and ignores ECR, SSM and S3 events. Push again anything pushed during the apply. If the
+  apply fails between the two calls, run it again: the Lambda ignores events until it succeeds.
+
 ## v6.16.0
 
 ### Added

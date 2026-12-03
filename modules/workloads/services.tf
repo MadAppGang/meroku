@@ -654,8 +654,9 @@ resource "aws_lambda_invocation" "services_revision" {
     }
   })
 
-  # No depends_on: aws_lambda_function.lambda_deploy reads
-  # aws_ecs_service.services[*].name through local.ecs_service_map, so every
+  # No depends_on: aws_lambda_function.lambda_deploy's source_code_hash reads
+  # null_resource.build_ci_lambda.triggers.targets, which is built from
+  # local.ecs_service_map and so from aws_ecs_service.services[*].name. Every
   # service is already upstream of this resource.
 }
 

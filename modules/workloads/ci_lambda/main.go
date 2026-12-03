@@ -10,6 +10,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -26,7 +27,13 @@ import (
 func main() {
 	ctx := context.Background()
 
-	cfg, err := config.Load(os.Getenv)
+	getenv, targetsSource, err := bundledGetenv()
+	if err != nil {
+		startInert(newLogger(slog.LevelInfo), "the bundled target maps could not be read", err)
+		return
+	}
+
+	cfg, err := config.Load(getenv)
 	if err != nil {
 		startInert(newLogger(slog.LevelInfo), "configuration could not be loaded", err)
 		return
@@ -62,9 +69,21 @@ func main() {
 		"targets", len(cfg.Targets),
 		"ecr_repos", len(cfg.ECRRepos),
 		"ssm_prefixes", len(cfg.SSMPrefixes),
+		"targets_source", targetsSource,
 		"dry_run", cfg.DryRun)
 
 	lambda.Start(h.Handle)
+}
+
+// bundledGetenv reads the per-target maps from targets.json next to the
+// running binary, which is the root of the deployment zip, and everything else
+// from the process environment.
+func bundledGetenv() (func(string) string, string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, "", err
+	}
+	return config.BundledGetenv(filepath.Dir(exe), os.Getenv)
 }
 
 // startInert serves every event as `ignored` and logs the reason, instead of

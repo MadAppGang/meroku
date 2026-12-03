@@ -41,8 +41,11 @@ var runtimeProvidedEnv = map[string]bool{"AWS_REGION": true}
 
 // ---------------------------------------------------------------- env names
 
-// lambdaTFEnvNames returns the keys of the
-// `environment { variables { ... } }` block of aws_lambda_function.lambda_deploy.
+// lambdaTFEnvNames returns every name lambda.tf ships to config.Load: the keys
+// of the `environment { variables { ... } }` block of
+// aws_lambda_function.lambda_deploy, plus the keys of local.ci_lambda_targets,
+// which the build writes to targets.json in the zip and config.BundledGetenv
+// answers under the same names.
 func lambdaTFEnvNames(t *testing.T) map[string]bool {
 	t.Helper()
 
@@ -50,11 +53,23 @@ func lambdaTFEnvNames(t *testing.T) map[string]bool {
 	block := regexp.MustCompile(`(?s)environment\s*\{\s*variables\s*=\s*\{(.*?)\n    \}`).FindStringSubmatch(src)
 	require.Len(t, block, 2, "the environment { variables { ... } } block was not found in lambda.tf")
 
+	targets, ok := balancedParens(src, "ci_lambda_targets = jsonencode(")
+	require.True(t, ok, "local.ci_lambda_targets not found in lambda.tf")
+
+	key := regexp.MustCompile(`(?m)^\s*([A-Z][A-Z0-9_]*)\s*=`)
 	names := map[string]bool{}
-	for _, m := range regexp.MustCompile(`(?m)^\s*([A-Z][A-Z0-9_]*)\s*=`).FindAllStringSubmatch(block[1], -1) {
+	for _, m := range key.FindAllStringSubmatch(block[1], -1) {
 		names[m[1]] = true
 	}
-	require.NotEmpty(t, names, "no environment variable names parsed out of lambda.tf")
+	inEnv := len(names)
+	for _, m := range key.FindAllStringSubmatch(targets, -1) {
+		require.Falsef(t, names[m[1]],
+			"%s is both an environment variable and a key of local.ci_lambda_targets; the bundle "+
+				"silently wins, so one of the two is dead", m[1])
+		names[m[1]] = true
+	}
+	require.NotZero(t, inEnv, "no environment variable names parsed out of lambda.tf")
+	require.Greater(t, len(names), inEnv, "no names parsed out of local.ci_lambda_targets")
 	return names
 }
 

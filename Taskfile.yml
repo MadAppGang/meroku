@@ -162,7 +162,8 @@ tasks:
     desc: "Zip the built binary as terraform does (usage: task lambda:package env=dev)"
     dir: '{{.LAMBDA_DIR}}'
     deps: [lambda:build]
-    cmd: go run ./tools/mkzip -in .build/{{.env}}/bootstrap -out .build/{{.env}}/ci_lambda.zip
+    # targets.json is written by terraform from its state; pack it when present.
+    cmd: go run ./tools/mkzip -in .build/{{.env}}/bootstrap $(test -f .build/{{.env}}/targets.json && echo -add .build/{{.env}}/targets.json) -out .build/{{.env}}/ci_lambda.zip
     requires:
       vars: [env]
 

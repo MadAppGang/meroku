@@ -588,9 +588,11 @@ resource "aws_lambda_invocation" "backend_revision" {
     }
   })
 
-  # No depends_on for the service: aws_lambda_function.lambda_deploy reads
-  # aws_ecs_service.backend.name through local.ecs_service_map, so the edge
-  # already exists and restating it would only hide that fact.
+  # No depends_on for the service: aws_lambda_function.lambda_deploy's
+  # source_code_hash reads null_resource.build_ci_lambda.triggers.targets,
+  # which is built from local.ecs_service_map and so from
+  # aws_ecs_service.backend.name. The edge already exists and restating it
+  # would only hide that fact.
 }
 
 
