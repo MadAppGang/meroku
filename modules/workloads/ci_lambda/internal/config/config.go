@@ -1,5 +1,7 @@
-// Package config loads the Lambda's configuration from environment variables
-// that Terraform populates.
+// Package config loads the Lambda's configuration from values Terraform
+// populates: scalars as environment variables, the per-target maps as
+// targets.json inside the deployment zip (see BundledGetenv). Load reads both
+// through one getenv, by the same names.
 //
 // Every event -> identifier resolution in this Lambda is a map lookup against
 // data Terraform emitted. Nothing here parses a repository name or a parameter
@@ -80,8 +82,8 @@ type Config struct {
 	// names, ECRRepos says which push reaches it. Auto-deploy is a policy, it
 	// changes for policy reasons, and folding it into a resource-identity map
 	// would make a policy edit rewrite that map. Kept separate it is also
-	// readable in one glance from `aws lambda get-function-configuration`, and
-	// its key set can be asserted against the other maps' key set.
+	// readable in one glance in targets.json, and its key set can be asserted
+	// against the other maps' key set.
 	//
 	// A missing key means true — that is what a project that predates the
 	// setting looks like, and such a project auto-deploys everything today.

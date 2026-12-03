@@ -63,7 +63,8 @@ locals {
     mkdir -p ".build/${var.env}"
     GOOS=${local.ci_lambda_goos} GOARCH=${local.ci_lambda_goarch} CGO_ENABLED=0 \
       go build -trimpath -ldflags="-s -w" -o ".build/${var.env}/bootstrap" .
-    go run ./tools/mkzip -in ".build/${var.env}/bootstrap" -out ".build/${var.env}/ci_lambda.zip"
+    printf '%s' "$CI_LAMBDA_TARGETS" > ".build/${var.env}/targets.json"
+    go run ./tools/mkzip -in ".build/${var.env}/bootstrap" -add ".build/${var.env}/targets.json" -out ".build/${var.env}/ci_lambda.zip"
   EOT
 }
 
@@ -73,6 +74,13 @@ resource "null_resource" "build_ci_lambda" {
     goos      = local.ci_lambda_goos
     goarch    = local.ci_lambda_goarch
     build_cmd = md5(local.ci_lambda_build_command)
+
+    # The per-target lookup maps, packed into the zip as targets.json. A
+    # trigger rather than a hash of one, so that any change to a map rebuilds
+    # the artifact and the provisioner below can hand the exact value to the
+    # build. It is also what puts the maps in state, where
+    # `terraform state show` reads them.
+    targets = local.ci_lambda_targets
 
     # Whether the artifact is actually on disk, not just whether the sources
     # changed. Every other trigger is a pure function of committed files, so on a
@@ -99,6 +107,14 @@ resource "null_resource" "build_ci_lambda" {
     interpreter = ["env", "-u", "NEON_API_KEY", "-u", "TF_VAR_neon_pg_credentials", "/bin/sh", "-c"]
     working_dir = local.ci_lambda_src_dir
     command     = local.ci_lambda_build_command
+
+    # Passed through the environment, not the command line: the value grows
+    # with the number of targets, and a command line is both length-limited
+    # and visible in the process list. `env -u` above removes only the two
+    # named variables and keeps this one.
+    environment = {
+      CI_LAMBDA_TARGETS = self.triggers.targets
+    }
   }
 }
 
@@ -251,7 +267,17 @@ resource "aws_lambda_function" "lambda_deploy" {
 
   # Reading the hash off the build resource is also the ordering edge: the
   # artifact is always produced before the function is created or updated.
-  source_code_hash = null_resource.build_ci_lambda.triggers.src
+  #
+  # Both triggers are hashed because both change the zip: `src` the binary,
+  # `targets` the targets.json packed next to it. `targets` carries a second
+  # edge as well. It is built from local.ecs_service_map, which reads
+  # aws_ecs_service.backend.name and aws_ecs_service.services[*].name, so this
+  # reference is what orders the function -- and every
+  # aws_lambda_invocation.*_revision that names it -- after every ECS service
+  # on the first apply of an environment. The maps used to provide that edge
+  # as environment variables; they no longer appear there, so this line is the
+  # only one that does. boundary/lambdatf_guard_test.go asserts it.
+  source_code_hash = sha1("${null_resource.build_ci_lambda.triggers.src}:${null_resource.build_ci_lambda.triggers.targets}")
 
   # Disable KMS encryption for environment variables
   kms_key_arn = null
@@ -275,19 +301,12 @@ resource "aws_lambda_function" "lambda_deploy" {
       LOG_LEVEL = "info" # Options: debug, info, warn, error
 
       # ECS Resource Names (ACTUAL resource names from Terraform)
-      ECS_CLUSTER_NAME   = aws_ecs_cluster.main.name
-      ECS_SERVICE_MAP    = local.ecs_service_map
-      S3_SERVICE_MAP     = local.s3_to_service_map
-      SCHEDULED_TASK_MAP = local.scheduled_task_map
+      ECS_CLUSTER_NAME = aws_ecs_cluster.main.name
 
-      # Per-target auto-deploy policy. A separate map, not a field inside the
-      # two above — see local.auto_deploy_map.
-      AUTO_DEPLOY_MAP = local.auto_deploy_map
-
-      # Event source -> identifier lookups. These replace the repository-name
-      # parsing and the SSM path regex that used to guess an identifier.
-      ECR_REPO_MAP    = jsonencode(module.ci_identifiers.ecr_repo_ids)
-      SSM_SERVICE_MAP = jsonencode(module.ci_identifiers.ssm_prefix_ids)
+      # The per-target maps are not here: they travel as targets.json inside
+      # the zip (see local.ci_lambda_targets). Lambda refuses an environment
+      # over 4 KB in total, and a value that grows with every service crosses
+      # that past a dozen services. Everything below is fixed in size.
 
       # Slack Configuration (if set, notifications are enabled)
       SLACK_WEBHOOK_URL = var.slack_deployment_webhook
@@ -875,7 +894,7 @@ resource "aws_lambda_permission" "allow_eventbridge" {
 
 
 # ============================================================================
-# CI Lambda — environment variable maps
+# CI Lambda — target maps (targets.json in the zip)
 # ============================================================================
 
 locals {
@@ -932,7 +951,8 @@ locals {
   // A map of its own, a sibling of the four above, for three reasons:
   //   - each of the other maps answers exactly one question, and a policy edit
   //     should not rewrite a map that describes resource identity;
-  //   - `aws lambda get-function-configuration` shows the whole policy in one
+  //   - targets.json in the zip, and the `targets` trigger of
+  //     null_resource.build_ci_lambda in state, show the whole policy in one
   //     value, with no nested objects to read through;
   //   - its key set can be asserted against the union of ECS_SERVICE_MAP and
   //     SCHEDULED_TASK_MAP, in the boundary test and again at runtime in
@@ -976,5 +996,19 @@ locals {
       task_family = "${var.project}_task_${name}_${var.env}"
       type        = "scheduled_task"
     }
+  })
+
+  // Every per-target map, as the one JSON object the build writes to
+  // targets.json next to the bootstrap. Each value is the same JSON string the
+  // Lambda decodes, under the name config.Load reads it by; config.BundledGetenv
+  // answers those names from the file. They do not go in the function's
+  // environment, which Lambda caps at 4 KB and which these maps outgrow.
+  ci_lambda_targets = jsonencode({
+    ECS_SERVICE_MAP    = local.ecs_service_map
+    SCHEDULED_TASK_MAP = local.scheduled_task_map
+    S3_SERVICE_MAP     = local.s3_to_service_map
+    AUTO_DEPLOY_MAP    = local.auto_deploy_map
+    ECR_REPO_MAP       = jsonencode(module.ci_identifiers.ecr_repo_ids)
+    SSM_SERVICE_MAP    = jsonencode(module.ci_identifiers.ssm_prefix_ids)
   })
 }

@@ -113,7 +113,7 @@ func TestLambdaTFDoesNotArchiveAtPlanTime(t *testing.T) {
 // "bootstrap" before every destroy and deleting it afterwards; that writer is
 // gone, so the invariant it protected has to be asserted here instead.
 //
-// Reading the hash off null_resource.build_ci_lambda.triggers.src keeps the
+// Reading the hash off null_resource.build_ci_lambda's triggers keeps the
 // ordering edge (build before create/update) without touching the filesystem.
 func TestLambdaTFNeverReadsTheArtifactAtPlanTime(t *testing.T) {
 	src := lambdaTF(t)
@@ -126,8 +126,9 @@ func TestLambdaTFNeverReadsTheArtifactAtPlanTime(t *testing.T) {
 		"lambda.tf must not read the build artifact with a file*() function: it is evaluated during "+
 			"the plan walk, so a checkout without .build/ could not even plan a destroy")
 
-	require.Regexp(t, `source_code_hash\s*=\s*null_resource\.build_ci_lambda\.triggers\.src`, src,
-		"the function's source hash must come from the build resource, not from a file read")
+	require.Regexp(t, `source_code_hash\s*=\s*sha1\("\$\{null_resource\.build_ci_lambda\.triggers\.src\}:\$\{null_resource\.build_ci_lambda\.triggers\.targets\}"\)`, src,
+		"the function's source hash must come from the build resource, not from a file read, and "+
+			"cover both inputs of the zip: the binary (src) and targets.json (targets)")
 
 	// fileexists() is the one exception and is deliberately used for the staging
 	// probe: it returns false rather than failing on a missing path.
@@ -145,9 +146,19 @@ func TestLambdaTFBuildTriggersCoverTheArtifactInputs(t *testing.T) {
 	block := regexp.MustCompile(`(?s)resource "null_resource" "build_ci_lambda" \{(.*?)\n\}`).FindStringSubmatch(src)
 	require.Len(t, block, 2, "null_resource.build_ci_lambda not found in lambda.tf")
 
-	for _, trigger := range []string{"src", "goos", "goarch", "build_cmd"} {
+	for _, trigger := range []string{"src", "goos", "goarch", "build_cmd", "targets"} {
 		require.Containsf(t, block[1], trigger+" ", "build trigger %q is missing", trigger)
 	}
+
+	// targets.json is written from the trigger, so a map change rebuilds the zip
+	// and the build packs exactly the value stored in state. It reaches the
+	// shell through the provisioner's environment, never the command line.
+	require.Regexp(t, `targets\s*=\s*local\.ci_lambda_targets`, block[1],
+		"the targets trigger must be local.ci_lambda_targets, or targets.json can go stale")
+	require.Regexp(t, `CI_LAMBDA_TARGETS\s*=\s*self\.triggers\.targets`, block[1],
+		"the build must receive the maps from the trigger it is keyed on")
+	requirePresent(t, src, `-add ".build/${var.env}/targets.json"`,
+		"mkzip must pack targets.json next to the bootstrap")
 }
 
 // TestLambdaTFManualRulesAreScopedTwoWays guards the manual deploy path.
@@ -571,8 +582,15 @@ func TestEveryAutoDeployableServiceNotifiesOnANewRevision(t *testing.T) {
 //
 //	aws_lambda_invocation.*_revision
 //	  -> aws_lambda_function.lambda_deploy        (function_name)
-//	    -> local.ecs_service_map                  (the ECS_SERVICE_MAP variable)
-//	      -> aws_ecs_service.backend.name, aws_ecs_service.services[key].name
+//	    -> null_resource.build_ci_lambda          (source_code_hash reads triggers.targets)
+//	      -> local.ci_lambda_targets              (the `targets` trigger, packed as targets.json)
+//	        -> local.ecs_service_map              (its ECS_SERVICE_MAP entry)
+//	          -> aws_ecs_service.backend.name, aws_ecs_service.services[key].name
+//
+// The maps used to be environment variables of the function, which gave the
+// function this edge directly. They moved into the zip because Lambda caps the
+// environment at 4 KB, and the edge now runs through the build resource; the
+// two links checked before link 1 below pin the hops that move introduced.
 //
 // A depends_on at the invocation would restate an edge that already exists and
 // would hide the fact that it does, so the comments there point here instead.
@@ -599,12 +617,36 @@ func TestRevisionNotifiersAreOrderedAfterTheirServices(t *testing.T) {
 			require.Containsf(t, invocations[name], "aws_lambda_function.lambda_deploy",
 				"%s: aws_lambda_invocation.%s must name the function through the resource, not "+
 					"through a rendered string. The reference is the only thing that orders the "+
-					"invocation after the function — and, through the function's ECS_SERVICE_MAP, "+
-					"after the ECS service it is about to deploy", file, name)
+					"invocation after the function — and, through the function's source_code_hash "+
+					"and the targets it hashes, after the ECS service it is about to deploy", file, name)
 		}
 	}
 
-	// Link 1: the function's ECS_SERVICE_MAP is built from the service resources.
+	// The function's source_code_hash reads the targets trigger.
+	fn, ok := balanced(src, `resource "aws_lambda_function" "lambda_deploy" {`)
+	require.True(t, ok, "aws_lambda_function.lambda_deploy not found in lambda.tf")
+	require.Regexp(t, `(?m)^\s*source_code_hash\s*=.*null_resource\.build_ci_lambda\.triggers\.targets`, fn,
+		"aws_lambda_function.lambda_deploy's source_code_hash must read "+
+			"null_resource.build_ci_lambda.triggers.targets. Since the target maps left the function's "+
+			"environment, that reference is the only edge ordering the function — and every "+
+			"aws_lambda_invocation.*_revision naming it — after the ECS services; without it the first "+
+			"apply of a new environment invokes the Lambda before the service exists and goes green "+
+			"with nothing deployed")
+
+	// The targets trigger is local.ci_lambda_targets, which carries
+	// local.ecs_service_map itself.
+	build := regexp.MustCompile(`(?s)resource "null_resource" "build_ci_lambda" \{(.*?)\n\}`).FindStringSubmatch(src)
+	require.Len(t, build, 2, "null_resource.build_ci_lambda not found in lambda.tf")
+	require.Regexp(t, `targets\s*=\s*local\.ci_lambda_targets`, build[1],
+		"null_resource.build_ci_lambda's targets trigger must be local.ci_lambda_targets: it carries "+
+			"the ordering edge from the function to the ECS services")
+	targets, ok := balancedParens(src, "ci_lambda_targets = jsonencode(")
+	require.True(t, ok, "local.ci_lambda_targets not found in lambda.tf")
+	require.Regexp(t, `ECS_SERVICE_MAP\s*=\s*local\.ecs_service_map`, targets,
+		"local.ci_lambda_targets must carry local.ecs_service_map itself, not a rebuilt copy: "+
+			"that reference is the hop from the build resource to the ECS services")
+
+	// Link 1: ECS_SERVICE_MAP is built from the service resources.
 	body, ok := balancedParens(src, "ecs_service_map = jsonencode(")
 	require.True(t, ok, "local.ecs_service_map not found in lambda.tf")
 
