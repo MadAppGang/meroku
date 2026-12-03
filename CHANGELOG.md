@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.16.1
 
 ### Fixed
 - The CI Lambda no longer fails to deploy in an environment with many services. Its six
