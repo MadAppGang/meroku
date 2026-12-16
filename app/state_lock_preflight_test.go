@@ -18,8 +18,8 @@ func stubStateLock(t *testing.T, lock *stateLock, pids []int) *int {
 		}
 		return *lock, true, nil
 	}
-	stateLockRemover = func(context.Context, Env) error { removed++; return nil }
-	terraformProcessesIn = func(string) []int { return pids }
+	stateLockRemover = func(context.Context, Env, string) error { removed++; return nil }
+	terraformProcessesIn = func(string) ([]int, bool) { return pids, true }
 	return &removed
 }
 

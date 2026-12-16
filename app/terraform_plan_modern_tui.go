@@ -218,6 +218,9 @@ type modernPlanModel struct {
 	applyProgress    float64
 	applyState       *applyState
 	program          *tea.Program
+	// applyRun coordinates the apply worker with leaving the screen: no
+	// apply starts after the user quit.
+	applyRun applyRunGate
 	// Resource replacement tracking
 	markedForReplace map[string]bool
 	showReplaceMode  bool
@@ -860,6 +863,9 @@ func (m *modernPlanModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.currentView = dashboardView
 				return m, nil
 			}
+			// An apply still preparing (state read, Neon login) never
+			// starts after this; one already running is left to finish.
+			m.applyRun.close()
 			return m, tea.Quit
 
 		case key.Matches(msg, m.keys.Help):
@@ -883,6 +889,15 @@ func (m *modernPlanModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.applyState.applyComplete && m.applyState.hasErrors {
 					m.launchClaude = true
 					return m, tea.Quit
+				}
+				return m, nil
+			}
+
+			// An apply still preparing or running is the only one: [a] from
+			// the dashboard goes back to it instead of starting a second.
+			if m.applyRun.inFlight() {
+				if m.applyState != nil {
+					m.currentView = applyView
 				}
 				return m, nil
 			}
@@ -1049,9 +1064,7 @@ func (m *modernPlanModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// [s] Stop: kill a running apply. It does nothing once terraform
 			// has exited.
 			if m.currentView == applyView && m.applyState != nil && m.applyState.isApplying {
-				if m.applyState.cmd != nil && m.applyState.cmd.Process != nil {
-					m.applyState.cmd.Process.Kill()
-				}
+				m.applyRun.kill()
 				m.applyState.isApplying = false
 				m.applyState.hasErrors = true
 			}
@@ -3944,8 +3957,7 @@ func (m *modernPlanModel) showImportHelp(resource *ResourceChange) {
 
 			if err != nil || sgID == "" || sgID == "None" {
 				fmt.Printf("❌ Could not find security group with name: %s\n", sgName)
-				fmt.Printf("\nYou'll need to find the security group ID manually and run:\n")
-				fmt.Printf("  terraform import %s <sg-xxxxx>\n", resource.Address)
+				printTerraformImportHint(os.Stdout, workingDir(), "You'll need to find the security group ID manually", resource.Address, "<sg-xxxxx>")
 				fmt.Print("\nReturning to plan view in 3 seconds...")
 				time.Sleep(3 * time.Second)
 				return
@@ -3992,8 +4004,7 @@ func (m *modernPlanModel) showImportHelp(resource *ResourceChange) {
 
 			if err != nil {
 				fmt.Printf("❌ Could not find IAM policy with ARN: %s\n", policyARN)
-				fmt.Printf("\nYou'll need to find the policy ARN manually and run:\n")
-				fmt.Printf("  terraform import %s <policy-arn>\n", resource.Address)
+				printTerraformImportHint(os.Stdout, workingDir(), "You'll need to find the policy ARN manually", resource.Address, "<policy-arn>")
 				fmt.Print("\nReturning to plan view in 3 seconds...")
 				time.Sleep(3 * time.Second)
 				return
@@ -4023,8 +4034,7 @@ func (m *modernPlanModel) showImportHelp(resource *ResourceChange) {
 			if roleName == "" || policyArn == "" {
 				fmt.Printf("❌ Could not determine role name or policy ARN from configuration\n")
 				fmt.Printf("\nRole policy attachments need to be imported as: role-name/policy-arn\n")
-				fmt.Printf("\nYou'll need to run:\n")
-				fmt.Printf("  terraform import %s <role-name>/<policy-arn>\n", resource.Address)
+				printTerraformImportHint(os.Stdout, workingDir(), "You'll need to find both", resource.Address, "<role-name>/<policy-arn>")
 				fmt.Print("\nReturning to plan view in 3 seconds...")
 				time.Sleep(3 * time.Second)
 				return
@@ -4088,8 +4098,7 @@ func (m *modernPlanModel) showImportHelp(resource *ResourceChange) {
 
 			if serviceID == "" {
 				fmt.Printf("❌ Could not find Service Discovery service with name: %s\n", serviceName)
-				fmt.Printf("\nYou'll need to find the service ID manually and run:\n")
-				fmt.Printf("  terraform import %s <service-id>\n", resource.Address)
+				printTerraformImportHint(os.Stdout, workingDir(), "You'll need to find the service ID manually", resource.Address, "<service-id>")
 				fmt.Print("\nReturning to plan view in 3 seconds...")
 				time.Sleep(3 * time.Second)
 				return
@@ -4112,8 +4121,7 @@ func (m *modernPlanModel) showImportHelp(resource *ResourceChange) {
 
 			if err != nil || tgARN == "" || tgARN == "None" {
 				fmt.Printf("❌ Could not find target group with name: moreai-dev-%s-tg\n", name)
-				fmt.Printf("\nYou'll need to find the target group ARN manually and run:\n")
-				fmt.Printf("  terraform import %s <target-group-arn>\n", resource.Address)
+				printTerraformImportHint(os.Stdout, workingDir(), "You'll need to find the target group ARN manually", resource.Address, "<target-group-arn>")
 				fmt.Print("\nPress ENTER to continue...")
 				bufio.NewReader(os.Stdin).ReadBytes('\n')
 				return
@@ -5461,8 +5469,14 @@ func runModernPlanProgram(m *modernPlanModel) (planTUIResult, error) {
 	// Store program reference for sending messages during apply
 	m.program = p
 
-	if _, err := p.Run(); err != nil {
-		return planTUIResult{}, fmt.Errorf("error running TUI: %w", err)
+	_, runErr := p.Run()
+	// Whatever ended the program, an apply still preparing can no longer
+	// start, and the worker is given a moment to end before the menu
+	// returns.
+	m.applyRun.close()
+	m.applyRun.wait(30 * time.Second)
+	if runErr != nil {
+		return planTUIResult{}, fmt.Errorf("error running TUI: %w", runErr)
 	}
 
 	// [a] on a failed apply: hand off to Claude Code now that the alt screen

@@ -88,6 +88,9 @@ func printMerokuUsage() {
 	fmt.Println("  neon kept <env> [--forget]")
 	fmt.Println("                   List the Neon objects meroku released and kept, with the")
 	fmt.Println("                   commands to delete them; --forget clears the list")
+	fmt.Println("  terraform <version|install|upgrade> <env>")
+	fmt.Println("                   Show, install or raise the Terraform version an")
+	fmt.Println("                   environment's state needs (meroku terraform help)")
 	fmt.Println("  monitor [env]    Open the infrastructure monitor dashboard")
 	fmt.Println("  help             Show this message")
 	fmt.Println("")
@@ -191,6 +194,12 @@ func main() {
 	// Neon objects meroku released and kept (before environment selection).
 	if len(args) > 0 && args[0] == "neon" {
 		os.Exit(cliExitCode(handleNeonCommand(args[1:])))
+	}
+
+	// The Terraform version an environment needs: show, install, upgrade
+	// (before environment selection).
+	if len(args) > 0 && args[0] == "terraform" {
+		os.Exit(handleTerraformCommand(args[1:]))
 	}
 
 	// Handle generate commands (before environment selection). Non-interactive:

@@ -49,6 +49,10 @@ Download the latest release from [GitHub Releases](https://github.com/MadAppGang
 
 ## Quick Start
 
+You do not need to install Terraform: meroku downloads the exact version each environment's
+state needs, verifies HashiCorp's signature and checksum, and keeps it in its own cache
+([details](./ai_docs/TERRAFORM_VERSION.md)).
+
 ### Option 1: Interactive Console Menu (Easiest)
 
 The console menu provides a guided experience for all infrastructure operations:

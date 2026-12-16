@@ -46,7 +46,7 @@ func withProcesses(t *testing.T, pids []int) {
 	t.Helper()
 	prev := terraformProcessesIn
 	t.Cleanup(func() { terraformProcessesIn = prev })
-	terraformProcessesIn = func(string) []int { return pids }
+	terraformProcessesIn = func(string) ([]int, bool) { return pids, true }
 }
 
 func TestFindLockHolder(t *testing.T) {

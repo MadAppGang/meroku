@@ -79,6 +79,14 @@ jobs:
         id: version
         run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
 
+      - name: Check the pinned Terraform release
+        # The pinned Terraform version must be a published release with a
+        # build for every platform meroku downloads on, signed by the key
+        # built into meroku. Runs on the host, once per matrix entry.
+        run: |
+          cd app
+          go test -tags terraform_network -run TestPinnedTerraformRelease ./tfinstall/
+
       - name: Build binaries
         env:
           CGO_ENABLED: 0
@@ -155,7 +163,7 @@ jobs:
               dst: /usr/bin/meroku
           depends:
             - git
-          recommends:
+          suggests:
             - terraform
           EOF
 
@@ -315,7 +323,15 @@ jobs:
             end
 
             depends_on "terraform" => :optional
-            depends_on "opentofu" => :optional
+
+            def caveats
+              <<~CAVEATS
+                meroku downloads the Terraform version each environment needs, checks
+                HashiCorp's signature and checksum, and keeps it in its own cache.
+                You do not need to install Terraform. A terraform on your PATH is used
+                only when its version is exactly the one an environment needs.
+              CAVEATS
+            end
 
             def install
               bin.install Dir["meroku*"].first => "meroku"

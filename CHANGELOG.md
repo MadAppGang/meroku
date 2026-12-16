@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- meroku installs the Terraform version each environment needs. It reads
+  `terraform_version` from the environment's S3 state (or uses its pinned version, 1.17.3,
+  when there is no state), takes that exact binary from its cache
+  (`<user cache dir>/meroku/terraform/<version>/<os>_<arch>/`) or from PATH when the PATH
+  binary reports exactly that version, and otherwise downloads it from
+  releases.hashicorp.com, checking HashiCorp's signature on `SHA256SUMS` and the zip's
+  SHA-256. A fresh machine needs no Terraform installed. See
+  `ai_docs/TERRAFORM_VERSION.md`.
+- `meroku terraform version <env> [--json]`, `meroku terraform install <env>` and
+  `meroku terraform upgrade <env> [version] [--yes]`. Only `upgrade` raises a state's
+  Terraform version; it asks first, holds the state lock, keeps a backup under
+  `.meroku/terraform-upgrade/`, and exits 0, 1 or 3.
+- `MEROKU_TERRAFORM_PGP_KEY_FILE` replaces the built-in HashiCorp key with the key in a file,
+  with a warning on every run.
+
+### Changed
+- The YAML's `aws_profile` and `region` win over the shell's `AWS_PROFILE` and
+  `AWS_REGION` (and over `--profile`), with one line naming both.
+- `TF_DATA_DIR`, `TF_CLI_ARGS`, `TF_CLI_ARGS_<name>`, `AWS_S3_ENDPOINT`,
+  `AWS_DYNAMODB_ENDPOINT`, `AWS_IAM_ENDPOINT` and `AWS_STS_ENDPOINT` are not passed to
+  Terraform. Every Terraform child gets `TF_WORKSPACE` set (`default` when unset).
+- A backend block in `env/<env>/main.tf` with settings meroku does not generate
+  (`endpoints`, `assume_role`, `dynamodb_table`, `profile`, ...) is refused.
+- `MEROKU_SKIP_STATE_RECONNECT` no longer skips the read of the state's Terraform version.
+- On Windows meroku uses a `terraform` on PATH only when its version is exactly the needed
+  one; it never downloads there.
+- The minimum Terraform is 1.10.0 (1.14.0 with Neon); the old 1.13.4 check is gone. A state
+  below the minimum stops with a text naming `meroku terraform upgrade <env>`.
+- A stale state lock is removed only when its holder is confirmed gone on this machine, and
+  only by a delete conditional on the object that was inspected. The destroy screen's `[u]`
+  no longer runs `terraform force-unlock`.
+- Homebrew: `terraform` stays optional and the formula explains that meroku installs it;
+  `opentofu` is no longer listed. The Linux packages suggest `terraform` instead of
+  recommending it.
+- The Fix with AI briefing names the Terraform binary from `meroku terraform version <env>
+  --json` instead of a bare `terraform`.
+
 ## v6.16.1
 
 ### Fixed

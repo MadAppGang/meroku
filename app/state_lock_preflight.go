@@ -6,10 +6,11 @@ package main
 // Terraform releases its lock when it exits normally or is interrupted. A run
 // killed outright (a closed terminal, a crash, kill -9) leaves the lock in the
 // state bucket, and every later plan, import or apply fails on it. When the
-// lock was taken on this machine and no terraform is running in env/<env>,
-// nothing can still be writing the state, and the lock is released. A lock
-// held by a live run, or taken on another machine, stops the deploy with the
-// reason instead.
+// lock was taken on this machine and the process lookup confirms that its
+// holder is gone, nothing can still be writing the state, and the lock is
+// released by a delete conditional on the object that was inspected. A lock
+// held by a live run, taken on another machine, or whose holder cannot be
+// checked stops the deploy with the reason instead.
 
 import (
 	"context"
@@ -17,24 +18,33 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
-// stateLockKey is the object terraform's native S3 locking writes.
+// stateLockKey is the object terraform's native S3 locking writes for the
+// workspace in TF_WORKSPACE: the state object's key plus ".tflock", the same
+// string as terraformBackend.LockKey().
 func stateLockKey(e Env) string {
-	return e.StateFile + ".tflock"
+	return eventsStateObjectKey(e.StateFile, os.Getenv("TF_WORKSPACE")) + ".tflock"
 }
 
+// errStateLockChanged is a conditional delete that found another object at
+// the lock key than the one that was inspected: nothing was deleted.
+var errStateLockChanged = errors.New("the state lock is no longer the object that was inspected; nothing was deleted")
+
 func stateBucketClient(ctx context.Context, e Env) (*s3.Client, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithSharedConfigProfile(e.AWSProfile), config.WithRegion(e.Region))
+	cfg, err := terraformAWSIdentityFor(e).loadConfig(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config for profile %q: %w", e.AWSProfile, err)
+		return nil, err
 	}
 	return s3.NewFromConfig(cfg), nil
 }
@@ -65,20 +75,58 @@ var stateLockReader = func(ctx context.Context, e Env) (stateLock, bool, error) 
 	if err := json.Unmarshal(body, &l); err != nil || l.ID == "" {
 		return stateLock{}, false, fmt.Errorf("the state lock is not terraform's lock format: %s", body)
 	}
+	l.ETag = aws.ToString(obj.ETag)
 	return l, true, nil
 }
 
-// stateLockRemover deletes the lock, as terraform force-unlock does for the
-// S3 backend.
-var stateLockRemover = func(ctx context.Context, e Env) error {
+// stateLockRemover deletes the lock object only while it is still the object
+// with etag (DeleteObject with If-Match), so a lock taken by someone else
+// after the read is never removed. A lock already gone is success; another
+// object at the key is errStateLockChanged.
+var stateLockRemover = func(ctx context.Context, e Env, etag string) error {
+	if etag == "" {
+		return fmt.Errorf("refusing to delete the state lock %s without the ETag of the read", stateLockKey(e))
+	}
 	client, err := stateBucketClient(ctx, e)
 	if err != nil {
 		return err
 	}
 	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(e.StateBucket),
-		Key:    aws.String(stateLockKey(e)),
+		Bucket:  aws.String(e.StateBucket),
+		Key:     aws.String(stateLockKey(e)),
+		IfMatch: aws.String(etag),
 	})
+	return classifyLockDeleteError(err)
+}
+
+// classifyLockDeleteError maps a conditional delete's answer: success and
+// 404 NoSuchKey are nil, 412 PreconditionFailed is errStateLockChanged.
+func classifyLockDeleteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var noKey *types.NoSuchKey
+	if errors.As(err, &noKey) {
+		return nil
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey":
+			return nil
+		case "PreconditionFailed":
+			return errStateLockChanged
+		}
+	}
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		switch respErr.HTTPStatusCode() {
+		case http.StatusNotFound:
+			return nil
+		case http.StatusPreconditionFailed:
+			return errStateLockChanged
+		}
+	}
 	return err
 }
 
@@ -98,17 +146,27 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 		return nil
 	}
 
-	envDir, _ := filepath.Abs(filepath.Join("env", e.Env))
+	envDir, _ := filepath.Abs(envTerraformDir(e.Env))
 	h := findLockHolder(lock, envDir)
 	switch {
-	case h.PID != 0:
+	case h.Meroku && h.Liveness == lockAlive:
+		return fmt.Errorf("%s's state is locked by a meroku terraform upgrade still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
+			e.Env, h.PID, lock.Created)
+	case h.Meroku && h.Liveness != lockDead:
+		return errors.New(merokuLockUnknownText(e.Env, lock))
+	case h.Liveness == lockAlive && h.PID != 0:
 		return fmt.Errorf("%s's state is locked by a terraform %s still running on this machine (PID %d, started %s), "+
 			"probably in another meroku window; let it finish or stop it, then deploy again",
 			e.Env, lockOperation(lock), h.PID, lock.Created)
-	case !h.ThisMachine:
+	case h.Liveness != lockDead && h.ThisMachine:
+		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on this machine, and meroku could not check "+
+			"whether it has ended (the search for terraform processes failed), so the lock stays; "+
+			"if that run has ended, release it with: %s",
+			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
+	case h.Liveness != lockDead:
 		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on another machine; "+
-			"if that run has ended, release it with: cd env/%s && terraform force-unlock %s",
-			e.Env, lockOperation(lock), lock.Created, lock.Who, e.Env, lock.ID)
+			"if that run has ended, release it with: %s",
+			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
 	}
 
 	// Read again just before deleting, so a run that took the lock in between
@@ -117,12 +175,25 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 	if err != nil || !held || again.ID != lock.ID {
 		return nil
 	}
-	if err := stateLockRemover(ctx, e); err != nil {
+	if err := stateLockRemover(ctx, e, again.ETag); err != nil {
+		if errors.Is(err, errStateLockChanged) {
+			// Another run replaced the lock after the re-read; it keeps it.
+			return nil
+		}
 		return fmt.Errorf("releasing the stale state lock %s: %w", lock.ID, err)
 	}
-	fmt.Printf("🔓 Released a state lock left by a terraform %s started %s that is no longer running\n",
-		lockOperation(lock), lock.Created)
+	fmt.Printf("🔓 Released a state lock left by %s started %s that is no longer running\n",
+		lockRunName(lock), lock.Created)
 	return nil
+}
+
+// lockRunName names the run behind a lock: "meroku terraform upgrade" or
+// "a terraform <operation>".
+func lockRunName(l stateLock) string {
+	if isMerokuLock(l) {
+		return "a " + merokuLockOperation
+	}
+	return "a terraform " + lockOperation(l)
 }
 
 func lockOperation(l stateLock) string {

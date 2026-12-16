@@ -84,7 +84,11 @@ Allowed fixes, in this order:
 - (c) A configuration problem: change the env YAML and rerun meroku.
 
 Read-only inspection (`describe`/`list`/`get`, `aws sts get-caller-identity`,
-`terraform state list/show`, `terraform plan`) is allowed at any time.
+`terraform state list/show`, `terraform plan`) is allowed at any time. The briefing does
+not name a bare `terraform` for these: it tells Claude to run
+`meroku terraform version <env> --json` and use the absolute path in its `binary` field
+(after `meroku terraform install <env>` when `installed` is false), so the commands run the
+version the state needs. See [Terraform Version](./TERRAFORM_VERSION.md).
 
 ## Launch
 

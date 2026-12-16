@@ -152,6 +152,7 @@ func resolveSyncEnvironment(args []string, envFlag string, list func() ([]string
 // runSync performs the check and reports it. The returned error means the
 // command failed, not that the infrastructure has a problem.
 func runSync(ctx context.Context, envName string, env Env, envDir string, deps syncDeps) error {
+	beginTerraformOperation()
 	applyAWSEnvFromConfig(env)
 	printSyncHeader(envName, env, envDir)
 
@@ -205,6 +206,10 @@ func runSync(ctx context.Context, envName string, env Env, envDir string, deps s
 		return syncAlreadyConnected(ctx, envName, env, envDir, deps)
 
 	case stateDeployedButDisconnected:
+		// env/<env> may not exist yet; resolution does not need it.
+		if err := ensureSyncTerraform(ctx, envName, env, envDir); err != nil {
+			return err
+		}
 		outcome, err := performSync(deps.syncRequestFor(c, envDir))
 		printSyncVerdict(outcome.Verdict)
 		return err
@@ -222,6 +227,9 @@ func runSync(ctx context.Context, envName string, env Env, envDir string, deps s
 // describe it? So this reads the state for the counts and runs the same
 // read-only comparison the full sync ends with.
 func syncAlreadyConnected(ctx context.Context, envName string, env Env, envDir string, deps syncDeps) error {
+	if err := ensureSyncTerraform(ctx, envName, env, envDir); err != nil {
+		return err
+	}
 	fmt.Printf("\n🔗 '%s' is linked: env/%s/.terraform is here, so terraform is already\n", envName, envName)
 	fmt.Println("   talking to the backend.")
 
@@ -291,4 +299,24 @@ func printSyncVerdict(verdict string) {
 	}
 	fmt.Printf("\n%s\n", strings.Repeat("─", 72))
 	fmt.Printf("Verdict: %s\n", verdict)
+}
+
+// ensureSyncTerraform resolves the Terraform the sync's init and plan run,
+// before any of them, and reports a failure with its verdict.
+func ensureSyncTerraform(ctx context.Context, envName string, env Env, envDir string) error {
+	abs, err := filepath.Abs(envDir)
+	if err != nil {
+		abs = envDir
+	}
+	ref := terraformEnvRef{ProjectRoot: filepath.Dir(filepath.Dir(abs)), EnvName: envName, Env: env}
+	if _, err := ensureTerraformForEnv(ctx, ref, os.Stdout); err != nil {
+		fmt.Println()
+		for _, line := range strings.Split(describeTerraformError(err), "\n") {
+			fmt.Println("❌ " + line)
+		}
+		fmt.Println("   Your infrastructure and its state are untouched.")
+		printSyncVerdict(terraformUnavailableVerdict(err))
+		return &terraformStepError{Err: err}
+	}
+	return nil
 }

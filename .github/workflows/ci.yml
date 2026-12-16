@@ -35,6 +35,11 @@ env:
   # write-only arguments), so 1.10.5 refuses to init them. They get their own job,
   # pinned to that floor.
   NEON_TERRAFORM_VERSION: '1.14.0'
+  # The Terraform an environment without state is created with: the constant
+  # pinnedTerraformVersion in app/terraform_version.go, which a Go test keeps
+  # equal to this value. The terraform-pinned job below runs the module checks
+  # on it, so the pinned version is a tested one.
+  PINNED_TERRAFORM_VERSION: '1.17.3'
   # Matches release.yml. The pnpm version is deliberately not pinned here — the
   # web job reads it from web/package.json's `packageManager` instead.
   NODE_VERSION: '20'
@@ -428,6 +433,52 @@ jobs:
         run: |
           set -e
           for m in neon neon_access neon_ssm; do
+            echo "==> modules/$m"
+            terraform -chdir="modules/$m" init -backend=false -input=false
+            terraform -chdir="modules/$m" validate
+          done
+
+  # The module checks again on the Terraform meroku pins for new environments,
+  # so a bump of pinnedTerraformVersion is validated against every module before
+  # it ships.
+  terraform-pinned:
+    name: Terraform (pinned version)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.PINNED_TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Init
+        run: terraform init -backend=false -input=false
+        working-directory: modules/workloads
+
+      - name: Validate
+        run: terraform validate
+        working-directory: modules/workloads
+
+      - name: Test modules/workloads
+        run: terraform test
+        working-directory: modules/workloads
+
+      - name: Test the module suites
+        run: |
+          set -e
+          for m in naming vpc ses github_policy compute_pool_check; do
+            echo "==> modules/$m"
+            terraform -chdir="modules/$m" init -backend=false -input=false
+            terraform -chdir="modules/$m" test
+          done
+
+      - name: Validate the other modules
+        run: |
+          set -e
+          for m in alb s3 postgres sqs ecs_task event_bridge_task appsync dns-root github_runners data_bucket events valkey neon neon_access neon_ssm; do
             echo "==> modules/$m"
             terraform -chdir="modules/$m" init -backend=false -input=false
             terraform -chdir="modules/$m" validate

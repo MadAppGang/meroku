@@ -38,8 +38,8 @@ status code: 500, request id: ...
                ▼
 ┌──────────────────────────────────────────┐
 │  Step 1: Validate AWS_PROFILE            │
-│  • Check if AWS_PROFILE env var is set   │
-│  • Auto-set from YAML config if missing  │
+│  • The YAML's aws_profile wins over the  │
+│    shell's AWS_PROFILE (one line says so)│
 │  • Error with recovery steps if not set  │
 └──────────────┬───────────────────────────┘
                │
@@ -69,6 +69,21 @@ status code: 500, request id: ...
 │  Proceed with Terraform operation        │
 └──────────────────────────────────────────┘
 ```
+
+### Terraform step
+
+After the S3 bucket step the pre-flight resolves the Terraform version for the environment
+(`ensureTerraformForEnv`): it reads `terraform_version` from the state object, applies the
+floor (1.10.0, or 1.14.0 with Neon), and makes sure that exact binary is in meroku's cache or
+on PATH, downloading and verifying it when needed. It runs after the credential and bucket
+steps because the state read needs a valid, refreshed session. There is no "Install
+Terraform" step any more: meroku installs it. Rules, texts and the cache:
+[Terraform Version](./TERRAFORM_VERSION.md).
+
+When the YAML names `aws_profile` or `region` and the shell (or `--profile`) has another
+value, the YAML's value is exported and one line names both, for example
+`ℹ️  AWS_PROFILE in this shell is "other"; dev.yaml says "example-dev". meroku uses "example-dev" for dev.`
+The pre-flight therefore checks and refreshes the identity Terraform will run with.
 
 ## Implementation
 

@@ -39,15 +39,24 @@ type destroyProgressModel struct {
 	errorOutput     []string
 	// target is the environment being destroyed, captured at the project
 	// root. launchClaude is set by [a] on the error screen.
-	target             handoffTarget
-	launchClaude       bool
-	width              int
-	height             int
-	startTime          time.Time
-	env                string
-	spinnerFrame       int
-	terraformCmd       *exec.Cmd // Store command reference for cleanup
-	interrupted        bool      // Track if user interrupted
+	target       handoffTarget
+	launchClaude bool
+	width        int
+	height       int
+	startTime    time.Time
+	env          string
+	spinnerFrame int
+	terraformCmd *exec.Cmd // Store command reference for cleanup
+	interrupted  bool      // Track if user interrupted
+
+	// runCtx is cancelled when the user quits; every Terraform child of the
+	// screen runs under it. runMu orders that cancel against the start of
+	// the destroy process, so no destroy starts after the screen reported
+	// the interruption. workerDone is closed when the current worker ends.
+	runCtx             context.Context
+	cancelRun          context.CancelFunc
+	runMu              sync.Mutex
+	workerDone         chan struct{}
 	errorViewport      viewport.Model
 	showFullError      bool // Track if showing full error view
 	copiedToClip       bool // Track if error was copied
@@ -64,6 +73,18 @@ type destroyProgressModel struct {
 
 // destroyLockActionMsg reports stopping the lock holder or releasing the lock.
 type destroyLockActionMsg struct{ err error }
+
+// canStopLockHolder: a terraform holder that runs on this machine can be
+// interrupted. A meroku upgrade is never offered: an interrupt could land in
+// the middle of its state push.
+func (m *destroyProgressModel) canStopLockHolder() bool {
+	return m.lock != nil && !m.holder.Meroku && m.holder.Liveness == lockAlive && m.holder.PID != 0
+}
+
+// canReleaseLock: only a lock whose holder is confirmed gone may be released.
+func (m *destroyProgressModel) canReleaseLock() bool {
+	return m.lock != nil && m.holder.Liveness == lockDead
+}
 
 // wrapText wraps a long text string to fit within maxWidth
 // Returns a slice of wrapped lines
@@ -135,7 +156,10 @@ func newDestroyProgressModel(target handoffTarget) *destroyProgressModel {
 	if env == "" {
 		env = target.Env.Env
 	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &destroyProgressModel{
+		runCtx:             runCtx,
+		cancelRun:          cancelRun,
 		target:             target,
 		phase:              destroyInitializing,
 		destroyedItems:     make(map[string]bool),
@@ -160,8 +184,53 @@ func (m *destroyProgressModel) tickCmd() tea.Cmd {
 	})
 }
 
+// errDestroyInterrupted is a destroy the user stopped before it started.
+var errDestroyInterrupted = errors.New("operation interrupted by user")
+
+// destroyContext is the screen's run context; a model built without the
+// constructor runs under one that is never cancelled.
+func (m *destroyProgressModel) destroyContext() context.Context {
+	if m.runCtx == nil {
+		m.runCtx, m.cancelRun = context.WithCancel(context.Background())
+	}
+	return m.runCtx
+}
+
+// interrupt cancels the run and kills a started destroy. After it returns,
+// no destroy process can start.
+func (m *destroyProgressModel) interrupt() {
+	m.runMu.Lock()
+	defer m.runMu.Unlock()
+	if m.cancelRun != nil {
+		m.cancelRun()
+	}
+	if m.terraformCmd != nil && m.terraformCmd.Process != nil {
+		_ = m.terraformCmd.Process.Kill()
+	}
+}
+
+// waitWorker waits, at most timeout, for the current worker to end, so the
+// caller does not report or clean up while it still runs.
+func (m *destroyProgressModel) waitWorker(timeout time.Duration) {
+	done := m.workerDone
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
 func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
+	runCtx := m.destroyContext()
+	done := make(chan struct{})
+	m.workerDone = done
 	return func() tea.Msg {
+		defer close(done)
+		if runCtx.Err() != nil {
+			return destroyErrorMsg{err: errDestroyInterrupted, output: []string{errDestroyInterrupted.Error()}}
+		}
 		// Change to environment directory
 		wd, err := os.Getwd()
 		if err != nil {
@@ -181,7 +250,7 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 		envDir := filepath.Join(wd, envPath)
 
 		// Initialize terraform first
-		initCmd, err := newTerraformCmd(context.Background(), tfState, envDir, "init", "-reconfigure")
+		initCmd, err := newTerraformCmd(runCtx, tfState, envDir, "init", "-reconfigure")
 		if err != nil {
 			return destroyErrorMsg{err: err, output: []string{err.Error()}}
 		}
@@ -190,10 +259,14 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 		m.outputLines = append(m.outputLines, strings.Split(string(initOut), "\n")...)
 		m.outputMutex.Unlock()
 
+		if runCtx.Err() != nil {
+			return destroyErrorMsg{err: errDestroyInterrupted, output: []string{errDestroyInterrupted.Error()}}
+		}
+
 		// Neon: state found only now (a fresh checkout) cannot be logged in
 		// to from inside this screen; otherwise release what must survive
 		// the destroy and hand the credentials to terraform.
-		ctx := context.Background()
+		ctx := runCtx
 		sess := currentNeonSession()
 		if sess == nil && neonStateMayExist(envDir) {
 			msg := "this env has Neon state in its backend. Run destroy again; meroku will ask you to log in to Neon first."
@@ -220,13 +293,10 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 
 		// Run terraform destroy with no color output for easier parsing
 		// Use -refresh=false to skip data source reads and prevent errors from already-deleted resources
-		cmd, err := newTerraformCmd(context.Background(), tfConfig, envDir, "destroy", "-auto-approve", "-no-color", "-refresh=false")
+		cmd, err := newTerraformCmd(runCtx, tfConfig, envDir, "destroy", "-auto-approve", "-no-color", "-refresh=false")
 		if err != nil {
 			return destroyErrorMsg{err: err, output: []string{err.Error()}}
 		}
-
-		// Store command reference for interrupt handling
-		m.terraformCmd = cmd
 
 		// Create pipes for stdout and stderr
 		stdout, err := cmd.StdoutPipe()
@@ -239,9 +309,18 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 			return destroyErrorMsg{err: err, output: []string{err.Error()}}
 		}
 
-		// Start the command
-		if err := cmd.Start(); err != nil {
-			return destroyErrorMsg{err: err, output: []string{err.Error()}}
+		// Start the command, unless the user has quit in the meantime. The
+		// check and the start hold runMu, which interrupt also takes.
+		m.runMu.Lock()
+		if runCtx.Err() != nil {
+			m.runMu.Unlock()
+			return destroyErrorMsg{err: errDestroyInterrupted, output: []string{errDestroyInterrupted.Error()}}
+		}
+		m.terraformCmd = cmd
+		startErr := cmd.Start()
+		m.runMu.Unlock()
+		if startErr != nil {
+			return destroyErrorMsg{err: startErr, output: []string{startErr.Error()}}
 		}
 
 		// Process stdout in a goroutine
@@ -427,6 +506,16 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case destroyLockActionMsg:
+		var changed *terraformLockChangedError
+		if errors.As(msg.err, &changed) {
+			// Another lock is there now: describe it and offer only what its
+			// holder allows. No destroy is started.
+			lock := changed.Lock
+			m.lock = &lock
+			m.holder = findLockHolder(lock, m.envDir)
+			m.lockNote = changed.Error()
+			return m, nil
+		}
 		if msg.err != nil {
 			m.lockNote = "✗ " + msg.err.Error()
 			return m, nil
@@ -436,10 +525,9 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		// Handle Ctrl+C during ANY phase
 		if msg.String() == "ctrl+c" || msg.String() == "q" {
-			// Kill terraform process if running
-			if m.terraformCmd != nil && m.terraformCmd.Process != nil {
-				m.terraformCmd.Process.Kill()
-			}
+			// Cancel the run and kill terraform if it is running; no destroy
+			// starts after this.
+			m.interrupt()
 			m.interrupted = true
 			m.phase = destroyError
 			m.errorDetails = "Operation interrupted by user"
@@ -485,17 +573,20 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// whose run is gone, then destroy again.
 			if m.phase == destroyError && m.lock != nil && !m.showFullError && m.lockNote != "working" {
 				switch {
-				case msg.String() == "s" && m.holder.PID != 0:
+				case msg.String() == "s" && m.canStopLockHolder():
 					pid := m.holder.PID
 					m.lockNote = "working"
 					return m, func() tea.Msg {
 						return destroyLockActionMsg{err: stopLockHolder(pid, 5*time.Minute)}
 					}
-				case msg.String() == "u" && m.holder.ThisMachine && m.holder.PID == 0:
-					dir, id := m.envDir, m.lock.ID
+				case msg.String() == "u" && m.canReleaseLock():
+					e, dir, id := m.target.Env, m.envDir, m.lock.ID
+					if e.Env == "" {
+						e.Env = m.env
+					}
 					m.lockNote = "working"
 					return m, func() tea.Msg {
-						return destroyLockActionMsg{err: releaseStaleLock(dir, id)}
+						return destroyLockActionMsg{err: releaseStaleLock(context.Background(), e, dir, id)}
 					}
 				}
 			}
@@ -802,9 +893,9 @@ func (m *destroyProgressModel) View() string {
 		} else {
 			footerOptions := "[a] Fix with AI (Claude Code) • [E] Full Error • [C] Copy • Q - exit"
 			switch {
-			case m.lock != nil && m.holder.PID != 0:
+			case m.canStopLockHolder():
 				footerOptions = "[s] Stop the running " + strings.TrimPrefix(strings.ToLower(m.lock.Operation), "operationtype") + " • " + footerOptions
-			case m.lock != nil && m.holder.ThisMachine:
+			case m.canReleaseLock():
 				footerOptions = "[u] Release the lock • " + footerOptions
 			}
 			footerParts = append(footerParts, footerOptions)
@@ -889,7 +980,17 @@ func runTerraformDestroyWithProgress(target handoffTarget) error {
 	// State reads are shared within this destroy only.
 	resetNeonStateCache()
 	defer resetNeonStateCache()
+	beginTerraformOperation()
 	printNeonKeptReport(target.ProjectRoot, envName)
+
+	// The Terraform of this destroy is resolved, with the floor, before the
+	// Neon session and the destroy screen, so a download prints as plain
+	// lines.
+	if _, err := ensureTerraformForEnv(context.Background(), terraformEnvRef{
+		ProjectRoot: target.ProjectRoot, EnvName: envName, Env: target.Env,
+	}, os.Stdout); err != nil {
+		return &terraformStepError{Err: err}
+	}
 
 	// A Neon env gets its login (or the choice to destroy without one)
 	// before the destroy screen, which cannot prompt.
@@ -902,8 +1003,14 @@ func runTerraformDestroyWithProgress(target handoffTarget) error {
 	m := newDestroyProgressModel(target)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 
-	if _, err := p.Run(); err != nil {
-		return fmt.Errorf("error running destroy progress TUI: %w", err)
+	_, runErr := p.Run()
+	// The worker may still be ending (its children are being killed); it can
+	// no longer start a destroy, and it is given a moment to restore the
+	// working directory before anything is reported.
+	m.interrupt()
+	m.waitWorker(30 * time.Second)
+	if runErr != nil {
+		return fmt.Errorf("error running destroy progress TUI: %w", runErr)
 	}
 	result := destroyRunResult(m, offerClaudeHandoff)
 	printNeonKeptReport(target.ProjectRoot, envName)

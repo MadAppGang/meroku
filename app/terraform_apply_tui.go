@@ -392,9 +392,138 @@ func (m *modernPlanModel) initApplyState() {
 	})
 }
 
+// errApplyNotStarted is an apply the user left the screen before it started.
+var errApplyNotStarted = errors.New("the plan screen was closed before the apply started; nothing was applied")
+
+// applyRunGate orders the start of the apply process against leaving the
+// plan screen. ctx is cancelled when the screen closes before the apply has
+// started; once started, the process is left to finish (an apply killed
+// halfway leaves its lock and a partial state), and only [s] stops it.
+//
+// One apply at a time: from begin until its worker ends without starting a
+// process, or until the started process has been reaped, the gate is busy
+// and a second begin is refused.
+type applyRunGate struct {
+	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closed  bool
+	busy    bool
+	cmd     *exec.Cmd
+	started bool
+	done    chan struct{}
+}
+
+// inFlight reports an apply that is preparing or whose process has not been
+// reaped yet.
+func (g *applyRunGate) inFlight() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.busy
+}
+
+// begin claims the gate for one apply. It returns the context the worker
+// prepares under and a function the worker calls when it ends; ok is false,
+// and nothing is claimed, while another apply is in flight.
+func (g *applyRunGate) begin() (ctx context.Context, workerDone func(), ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy {
+		return nil, nil, false
+	}
+	if g.ctx == nil {
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+	}
+	g.busy = true
+	g.started = false
+	g.cmd = nil
+	done := make(chan struct{})
+	g.done = done
+	var once sync.Once
+	return g.ctx, func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if !g.started {
+				g.busy = false
+			}
+			g.mu.Unlock()
+			close(done)
+		})
+	}, true
+}
+
+// reaped records that cmd, started through this gate, has been waited for.
+func (g *applyRunGate) reaped(cmd *exec.Cmd) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cmd == cmd {
+		g.busy = false
+		g.started = false
+	}
+}
+
+// start starts cmd unless the screen has closed. The check and the start
+// hold mu, which close also takes.
+func (g *applyRunGate) start(cmd *exec.Cmd) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errApplyNotStarted
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	g.cmd = cmd
+	g.started = true
+	return nil
+}
+
+// close marks the screen as left. Preparation not yet at its start is
+// cancelled; a started apply is not touched. After close returns, no apply
+// process can start.
+func (g *applyRunGate) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
+	if g.cancel != nil && !g.started {
+		g.cancel()
+	}
+}
+
+// kill stops a started apply ([s]).
+func (g *applyRunGate) kill() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cmd != nil && g.cmd.Process != nil {
+		_ = g.cmd.Process.Kill()
+	}
+}
+
+// wait waits, at most timeout, for the current worker to end.
+func (g *applyRunGate) wait(timeout time.Duration) {
+	g.mu.Lock()
+	done := g.done
+	g.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
 // Start terraform apply process
 func (m *modernPlanModel) startTerraformApply() tea.Cmd {
+	runCtx, workerDone, ok := m.applyRun.begin()
+	if !ok {
+		return nil
+	}
 	return func() tea.Msg {
+		defer workerDone()
+		if runCtx.Err() != nil {
+			return applyErrorMsg{err: errApplyNotStarted}
+		}
 		// Initialize apply state if needed
 		if m.applyState == nil {
 			m.initApplyState()
@@ -425,7 +554,7 @@ func (m *modernPlanModel) startTerraformApply() tea.Cmd {
 		}
 
 		// A Neon token must outlive the apply.
-		if err := ensureActiveNeonSessionFresh(context.Background(), io.Discard); err != nil {
+		if err := ensureActiveNeonSessionFresh(runCtx, io.Discard); err != nil {
 			return applyErrorMsg{err: err}
 		}
 
@@ -438,32 +567,37 @@ func (m *modernPlanModel) startTerraformApply() tea.Cmd {
 		}
 
 		// Start terraform apply with JSON output
-		cmd, err := newTerraformCmd(context.Background(), tfConfig, workingDir(), args...)
+		cmd, err := newTerraformCmd(runCtx, tfConfig, workingDir(), args...)
 		if err != nil {
 			return applyErrorMsg{err: err}
 		}
+		// runCtx is cancelled only before the start; should it end later,
+		// Terraform gets an interrupt (a clean cancel), never a kill.
+		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return applyErrorMsg{err: err}
 		}
-		m.applyState.stderr = newTailBuffer(maxBriefingErrorOutput)
-		cmd.Stderr = m.applyState.stderr
+		stderr := newTailBuffer(maxBriefingErrorOutput)
+		m.applyState.stderr = stderr
+		cmd.Stderr = stderr
 
 		m.applyState.cmd = cmd
 
-		if err := cmd.Start(); err != nil {
-			return applyErrorMsg{err: err, stderr: m.applyState.stderr.String()}
+		if err := m.applyRun.start(cmd); err != nil {
+			return applyErrorMsg{err: err, stderr: stderr.String()}
 		}
 
-		// Start parsing JSON output in goroutine
-		go m.parseTerraformOutput(stdout)
+		// Start parsing JSON output in goroutine; it waits for this worker's
+		// own process.
+		go m.parseTerraformOutput(stdout, cmd, stderr)
 
 		return applyStartMsg{}
 	}
 }
 
 // Parse terraform JSON output
-func (m *modernPlanModel) parseTerraformOutput(stdout interface{}) {
+func (m *modernPlanModel) parseTerraformOutput(stdout interface{}, cmd *exec.Cmd, stderr *tailBuffer) {
 	scanner := bufio.NewScanner(stdout.(interface{ Read([]byte) (int, error) }))
 
 	// Open the debug log. Raw apply -json lines can carry provider values, so
@@ -632,8 +766,10 @@ func (m *modernPlanModel) parseTerraformOutput(stdout interface{}) {
 	}
 
 	// Check if process completed
-	if err := m.applyState.cmd.Wait(); err != nil {
-		m.sendMsg(applyErrorMsg{err: err, stderr: m.applyState.stderr.String()})
+	err = cmd.Wait()
+	m.applyRun.reaped(cmd)
+	if err != nil {
+		m.sendMsg(applyErrorMsg{err: err, stderr: stderr.String()})
 	} else {
 		m.sendMsg(applyCompleteMsg{success: true})
 	}

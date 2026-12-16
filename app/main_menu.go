@@ -14,6 +14,8 @@ import (
 
 // returns env to edit
 func mainMenu() string {
+	// No menu action inherits a Terraform resolution from the one before it.
+	beginTerraformOperation()
 	// check if project is init
 	initProjectIfNeeded()
 

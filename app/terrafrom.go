@@ -90,6 +90,18 @@ func terraformInitIfNeeded() error {
 		}
 	} else if err != nil {
 		return stepErr("init", fmt.Errorf("checking the .terraform directory: %w", err))
+	} else if haveEnvConfig && staleInitialisedBackend(workingDir(), envConfig) {
+		// .terraform names another backend than the regenerated main.tf. The
+		// init's arguments get -reconfigure (terraformInitArgs), so every
+		// later command, the Neon state reads before the plan included, runs
+		// against the YAML's backend.
+		if _, err := terraformInit(); err != nil {
+			fmt.Printf("\n❌ Terraform initialization failed: %v\n", err)
+			return stepErr("init", err)
+		}
+		if err := upgradeLockedProviderIfBehind(); err != nil {
+			return stepErr("init", err)
+		}
 	} else {
 		fmt.Println("✅ Terraform already initialized.")
 		if err := upgradeLockedProviderIfBehind(); err != nil {
@@ -97,6 +109,17 @@ func terraformInitIfNeeded() error {
 		}
 	}
 	return nil
+}
+
+// staleInitialisedBackend reports a directory whose main.tf agrees with the
+// YAML while its .terraform was initialised for another backend: the case
+// init -reconfigure repairs.
+func staleInitialisedBackend(dir string, e Env) bool {
+	if !mainTFExists(dir) || backendAgreementMainTF(dir, e) != nil {
+		return false
+	}
+	var mismatch *terraformBackendMismatchError
+	return errors.As(backendAgreementSaved(dir, e), &mismatch)
 }
 
 // errHandedOff marks a failure the user handed to Claude Code with [a].

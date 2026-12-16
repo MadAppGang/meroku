@@ -278,11 +278,17 @@ release ─► step 1 ─► read state ─► owner credentials ─► step 2
 The replace key `[r]` is hidden on every plan screen of a Neon env.
 
 meroku needs Terraform >= 1.14.0 for an env with `neon:` or with Neon objects in its state.
-The pre-flight stops with:
+meroku installs the version the state names by itself. When that version is below 1.14.0,
+it stops before anything is downloaded with:
 
 ```text
-Terraform version 1.13.4 is installed, but minimum required version is 1.14.0
+<env>'s state was written by Terraform 1.13.4, and this environment's configuration needs Terraform >= 1.14.0.
+meroku does not raise a state's Terraform version by itself. To raise it, run:
+  meroku terraform upgrade <env>
+Every machine and CI job that runs Terraform on <env> will then need the new version.
 ```
+
+See [Terraform Version](./TERRAFORM_VERSION.md).
 
 ### Running Terraform by hand
 

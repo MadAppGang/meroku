@@ -30,6 +30,14 @@ none: one stage. Pushing a `v*` tag is the release.
 5. `release.yml` (triggered by the tag) builds the web app and the binaries,
    creates the GitHub Release and updates `MadAppGang/homebrew-tap`.
 
+## Terraform version
+
+A release that changes `pinnedTerraformVersion` also changes `PINNED_TERRAFORM_VERSION` in
+`ci.yml`; `release.yml` checks before the build that the pinned version is a signed
+release with every build meroku downloads (`go test -tags terraform_network -run
+TestPinnedTerraformRelease ./tfinstall/`). Steps: [Terraform Version](./TERRAFORM_VERSION.md),
+"Bumping the pinned version".
+
 ## Versioning
 
 Conventional commits since the last tag: `fix` → patch, `feat` → minor, `feat!` → major.
