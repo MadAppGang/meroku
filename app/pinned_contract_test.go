@@ -1,4 +1,4 @@
-//go:build network
+//go:build terraform_network
 
 package main
 

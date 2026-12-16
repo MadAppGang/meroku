@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.17.0
 
 ### Added
 - meroku installs the Terraform version each environment needs. It reads
