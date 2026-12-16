@@ -685,8 +685,8 @@ func syncStepFailureVerdict(step syncStepID, env string, err error) string {
 	case syncStepWrite:
 		return fmt.Sprintf("env/%s could not be written, so it is still unlinked.", env)
 	default:
-		if err != nil && strings.Contains(err.Error(), errTerraformNotInstalled.Error()) {
-			return "Terraform is not installed, so this environment is still unlinked."
+		if isTerraformUnavailable(err) {
+			return terraformUnavailableVerdict(err)
 		}
 		return "terraform init failed, so this environment is still unlinked."
 	}

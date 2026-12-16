@@ -537,6 +537,19 @@ meroku never deletes a Neon project or database: released objects go to
 `modules/neon`, `modules/neon_access`, `modules/neon_ssm`, `env/main.hbs`. Added in schema v32.
 [Neon Postgres](./ai_docs/NEON.md).
 
+## Terraform version
+
+meroku runs the Terraform version an environment's state names (`terraform_version` in
+the S3 object), or `pinnedTerraformVersion` (`app/terraform_version.go`) when there is no
+state. The binary comes from meroku's verified cache, an exact-version `terraform` on PATH,
+or a download from releases.hashicorp.com checked against HashiCorp's signed SHA256SUMS
+(`app/tfinstall`), and is started by absolute path; nothing runs the bare name. One
+resolution per operation; a check before every state-writing command. Only
+`meroku terraform upgrade <env>` raises a state's version (it takes the state lock itself);
+`meroku terraform version|install <env>` show and fetch it. `MEROKU_TERRAFORM_PGP_KEY_FILE`
+replaces the built-in key and so changes who is trusted. Windows never downloads.
+[Terraform Version](./ai_docs/TERRAFORM_VERSION.md).
+
 ## Fix with AI (Claude Code handoff)
 
 meroku has no AI of its own and needs no API key. "Fix with AI" writes a briefing

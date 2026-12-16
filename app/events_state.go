@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -120,13 +120,9 @@ var eventsRemoteStateReader = func(ctx context.Context, e Env) ([]byte, error) {
 	if e.StateBucket == "" || e.StateFile == "" || e.Region == "" {
 		return nil, errors.New("the env YAML sets no state_bucket, state_file and region, so the state cannot be found")
 	}
-	opts := []func(*config.LoadOptions) error{config.WithRegion(e.Region)}
-	if e.AWSProfile != "" {
-		opts = append(opts, config.WithSharedConfigProfile(e.AWSProfile))
-	}
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	cfg, err := terraformAWSIdentityFor(e).loadConfig(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("loading the AWS configuration: %w", err)
+		return nil, err
 	}
 	key := eventsStateObjectKey(e.StateFile, os.Getenv("TF_WORKSPACE"))
 	out, err := s3.NewFromConfig(cfg).GetObject(ctx, &s3.GetObjectInput{
@@ -140,9 +136,12 @@ var eventsRemoteStateReader = func(ctx context.Context, e Env) ([]byte, error) {
 		return nil, fmt.Errorf("reading s3://%s/%s: %w", e.StateBucket, key, err)
 	}
 	defer out.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(out.Body, maxRemoteStateBytes))
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxRemoteStateBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading s3://%s/%s: %w", e.StateBucket, key, err)
+	}
+	if len(data) > maxRemoteStateBytes {
+		return nil, fmt.Errorf("reading s3://%s/%s: the state object is larger than %d MiB, more than meroku reads", e.StateBucket, key, maxRemoteStateBytes>>20)
 	}
 	return data, nil
 }
@@ -160,7 +159,9 @@ func eventsStateObjectKey(stateFile, workspace string) string {
 	if workspace == "" || workspace == "default" {
 		return stateFile
 	}
-	return s3WorkspaceKeyPrefix + "/" + workspace + "/" + stateFile
+	// path.Join is the S3 backend's own expression, so a key such as
+	// "a//b.tfstate" maps to the object Terraform uses.
+	return path.Join(s3WorkspaceKeyPrefix, workspace, stateFile)
 }
 
 // eventsAwsccStateFor reads envDir's state when needed says the render
@@ -183,6 +184,16 @@ var eventsAwsccStateFor = func(ctx context.Context, envDir string, e Env, needed
 		out, err = eventsStatePuller(ctx, envDir, e.AWSProfile, e.Region)
 		if isNoStateFileError(err) {
 			return eventsAwsccState{Readable: true, Pulled: true, Tried: true, Subscribers: map[string]string{}}
+		}
+		// The directory still names another backend than the YAML (the
+		// render that follows rewrites main.tf). No child was started; the
+		// YAML's object is read directly, as for an uninitialised directory.
+		var mismatch *terraformBackendMismatchError
+		if errors.As(err, &mismatch) {
+			out, err = eventsRemoteStateReader(ctx, e)
+			if errors.Is(err, errRemoteStateAbsent) {
+				return eventsAwsccState{Readable: true, Pulled: true, Tried: true, Subscribers: map[string]string{}}
+			}
 		}
 	} else {
 		out, err = eventsRemoteStateReader(ctx, e)

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -65,10 +64,6 @@ const maxRemoteStateBytes = 128 << 20
 // object yet. That is the normal condition of a project that has never been
 // deployed, and it must stay silent.
 var errRemoteStateAbsent = errors.New("remote terraform state not found")
-
-// errTerraformNotInstalled is returned instead of exploding when the terraform
-// binary is missing.
-var errTerraformNotInstalled = errors.New("terraform executable not found in PATH")
 
 // remoteStateSummary is what meroku learned about the state in the backend.
 type remoteStateSummary struct {
@@ -551,18 +546,43 @@ func syncVerdictLead(initialised bool) string {
 // `meroku generate` runs before any profile selection, so without this both the
 // state lookup and the terraform child process would fall back to the default
 // profile — which is usually the wrong account, and would turn a perfectly
-// readable state into a spurious "could not read". Only fills gaps: an explicit
-// AWS_PROFILE in the shell always wins. Same rule AWSPreflightCheck already
-// applies.
+// readable state into a spurious "could not read". The YAML's profile and
+// region win over the shell's, with one line naming both when they differ:
+// every Terraform child runs with the YAML's, so the rest of the process uses
+// them too. Same rule AWSPreflightCheck applies.
 func applyAWSEnvFromConfig(env Env) {
-	if os.Getenv("AWS_PROFILE") == "" && env.AWSProfile != "" {
-		os.Setenv("AWS_PROFILE", env.AWSProfile)
+	exportYAMLAWSEnv(env, os.Stdout)
+}
+
+// exportYAMLAWSEnv sets AWS_PROFILE, AWS_REGION and AWS_DEFAULT_REGION from
+// the YAML when it names them, and writes one line to out for each value the
+// shell had set differently.
+func exportYAMLAWSEnv(env Env, out io.Writer) {
+	yamlName := env.Env + ".yaml"
+	if env.Env == "" {
+		yamlName = "the env YAML"
+	} else if p, err := resolveEnvFilePath(env.Env); err == nil {
+		yamlName = filepath.Base(p)
 	}
-	if os.Getenv("AWS_REGION") == "" && env.Region != "" {
-		os.Setenv("AWS_REGION", env.Region)
+	envName := env.Env
+	if envName == "" {
+		envName = "this environment"
 	}
-	if os.Getenv("AWS_DEFAULT_REGION") == "" && env.Region != "" {
-		os.Setenv("AWS_DEFAULT_REGION", env.Region)
+	set := func(name, want string) {
+		if want == "" {
+			return
+		}
+		if shell := os.Getenv(name); shell != "" && shell != want {
+			fmt.Fprintf(out, "ℹ️  %s in this shell is %q; %s says %q. meroku uses %q for %s.\n", name, shell, yamlName, want, want, envName)
+		}
+		os.Setenv(name, want)
+	}
+	set("AWS_PROFILE", env.AWSProfile)
+	if env.Region != "" {
+		set("AWS_REGION", env.Region)
+		if os.Getenv("AWS_DEFAULT_REGION") != env.Region {
+			os.Setenv("AWS_DEFAULT_REGION", env.Region)
+		}
 	}
 }
 
@@ -630,12 +650,13 @@ func runSyncSteps(c stateConnection, envDir string, gen environmentGenerator, in
 
 	fmt.Println("\n   Running terraform init...")
 	if err := init(envDir); err != nil {
-		if errors.Is(err, errTerraformNotInstalled) {
-			fmt.Println("\n❌ Terraform is not installed, so meroku cannot finish the sync.")
+		if isTerraformUnavailable(err) {
+			fmt.Println("\n❌ meroku cannot finish the sync:")
+			for _, line := range strings.Split(describeTerraformError(err), "\n") {
+				fmt.Println("   " + line)
+			}
 			fmt.Println("   Your infrastructure and its state are untouched.")
-			fmt.Println("   Install Terraform (https://developer.hashicorp.com/terraform/install),")
-			fmt.Printf("   then run: terraform -chdir=%s init\n", envDir)
-			outcome.Verdict = "Terraform is not installed, so this environment is still unlinked."
+			outcome.Verdict = terraformUnavailableVerdict(err)
 			return outcome, err
 		}
 		fmt.Printf("\n❌ Sync failed: %v\n", err)
@@ -781,10 +802,6 @@ var (
 // counts — replacements in particular are invisible in the human summary line.
 // The file is removed either way, and no apply ever reads it.
 func terraformPlanInDir(dir string) (planSummary, error) {
-	if _, err := exec.LookPath("terraform"); err != nil {
-		return planSummary{}, errTerraformNotInstalled
-	}
-
 	dir = terraformDirOrCwd(dir)
 	const planFile = ".meroku-reconnect.tfplan"
 	defer os.Remove(filepath.Join(dir, planFile))
@@ -935,10 +952,6 @@ func lastMeaningfulLines(output string, n int) string {
 // move, copy or overwrite state is out of scope and would risk the very thing
 // the user is afraid of losing.
 func terraformInitInDir(dir string) error {
-	if _, err := exec.LookPath("terraform"); err != nil {
-		return errTerraformNotInstalled
-	}
-
 	cmd, err := newTerraformCmd(context.Background(), tfState, terraformDirOrCwd(dir), "init", "-input=false")
 	if err != nil {
 		return err

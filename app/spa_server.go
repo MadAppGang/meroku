@@ -219,7 +219,9 @@ func mainRouter() http.Handler {
 	mux.HandleFunc("/", spaHandler())
 
 	// Every route passes the access guard (web_access.go).
-	return webAccessGuard(mux)
+	// Every request also gets a Terraform operation of its own, so it never
+	// shares a resolution with a deploy or another request.
+	return webAccessGuard(withRequestTerraformOperation(mux))
 }
 
 func spaHandler() http.HandlerFunc {

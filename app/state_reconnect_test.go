@@ -586,11 +586,12 @@ func TestMissingTerraformIsReportedNotPanicked(t *testing.T) {
 	c := inspectStateConnection(context.Background(), "dev", testEnv(), dir,
 		lookupReturning(remoteStateSummary{Bucket: "b", Key: "k", Region: "r", ResourceCount: 85}))
 
-	init := &recordingInit{err: errTerraformNotInstalled}
+	notAvailable := &terraformDirError{Kind: dirNotEnv, Dir: dir}
+	init := &recordingInit{err: notAvailable}
 	plan := &recordingPlan{}
 	_, err := applyStateConnection(c, dir, genNeverCalled(t), init.run, plan.run)
-	if !errors.Is(err, errTerraformNotInstalled) {
-		t.Fatalf("err = %v, want errTerraformNotInstalled", err)
+	if !errors.Is(err, notAvailable) {
+		t.Fatalf("err = %v, want %v", err, notAvailable)
 	}
 	if len(plan.calls) != 0 {
 		t.Fatalf("plan was run without terraform: %v", plan.calls)
@@ -603,8 +604,8 @@ func TestTerraformInitInDirWithoutBinary(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	err := terraformInitInDir(t.TempDir())
-	if !errors.Is(err, errTerraformNotInstalled) {
-		t.Fatalf("err = %v, want errTerraformNotInstalled", err)
+	if err == nil {
+		t.Fatal("err = nil, want an error for a missing terraform binary")
 	}
 }
 
@@ -903,9 +904,9 @@ func TestSkipEnvVarDisablesTheProbe(t *testing.T) {
 
 // --- AWS environment -------------------------------------------------------
 
-// `meroku generate` runs before profile selection, so the config has to supply
-// the profile — but an explicit shell setting must always win.
-func TestApplyAWSEnvFromConfigOnlyFillsGaps(t *testing.T) {
+// Generate runs before profile selection. The YAML determines the AWS profile
+// and region even when the shell targets another environment.
+func TestApplyAWSEnvFromConfigUsesConfiguredProfileAndRegion(t *testing.T) {
 	t.Setenv("AWS_PROFILE", "")
 	t.Setenv("AWS_REGION", "")
 	t.Setenv("AWS_DEFAULT_REGION", "")
@@ -920,9 +921,13 @@ func TestApplyAWSEnvFromConfigOnlyFillsGaps(t *testing.T) {
 	}
 
 	t.Setenv("AWS_PROFILE", "from-shell")
+	t.Setenv("AWS_REGION", "us-west-2")
 	applyAWSEnvFromConfig(env)
-	if got := os.Getenv("AWS_PROFILE"); got != "from-shell" {
-		t.Errorf("AWS_PROFILE = %q, an explicit shell profile must not be overwritten", got)
+	if got := os.Getenv("AWS_PROFILE"); got != env.AWSProfile {
+		t.Errorf("AWS_PROFILE = %q, want configured profile %q", got, env.AWSProfile)
+	}
+	if got := os.Getenv("AWS_REGION"); got != env.Region {
+		t.Errorf("AWS_REGION = %q, want configured region %q", got, env.Region)
 	}
 }
 

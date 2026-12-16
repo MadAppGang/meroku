@@ -33,9 +33,17 @@ These rules come from the user. They apply for the whole session.
 Read-only inspection is fine at any time:
 
 - `aws ... describe-*`, `list-*`, `get-*`, `aws sts get-caller-identity`
-- `terraform state list`, `terraform state show <address>`, `terraform plan`
+- `<terraform> state list`, `<terraform> state show <address>`, `<terraform> plan`
   (run from `env/{{.EnvName}}/`; a plan without `-out` changes nothing)
 - reading any file in the project
+
+`<terraform>` is not a bare `terraform`: the one on PATH may be missing or another
+version, and a different version must never touch this state. Run
+`meroku terraform version {{.EnvName}} --json` from the project root and use the
+absolute path in its `binary` field. When `installed` is false, run
+`meroku terraform install {{.EnvName}}` first (it downloads and verifies that exact
+version and writes nothing to the state), then ask again. Use these only for the
+read-only commands above; do not run a Terraform command that writes state.
 
 Use the profile from the env YAML, not whatever your shell has: prefix AWS and
 Terraform commands with `AWS_PROFILE={{.ProfileArg}}`. meroku exports that profile
@@ -107,8 +115,8 @@ shell environment.
 
 This environment uses Neon Postgres. meroku passes the Neon token and the database
 credentials only to the Terraform processes it starts, so this pane does not have
-them, and a plain `terraform plan` in `env/{{.EnvName}}/` fails on the Neon
-providers. Read the state with `terraform state list` / `terraform state show`
+them, and a `<terraform> plan` in `env/{{.EnvName}}/` fails on the Neon
+providers. Read the state with `<terraform> state list` / `<terraform> state show`
 instead, and rerun meroku for a plan.
 {{- end}}
 

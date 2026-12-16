@@ -79,6 +79,9 @@ func runCommandToDeploy(env string) error {
 	// change what state holds without changing the lock file.
 	resetNeonStateCache()
 	defer resetNeonStateCache()
+	// One Terraform resolution per environment for this deploy: its init,
+	// plan, show and apply run the same binary.
+	beginTerraformOperation()
 
 	if err := createFolderIfNotExists("env"); err != nil {
 		return stepErr("setup", fmt.Errorf("creating the env directory: %w", err))
@@ -106,10 +109,17 @@ func runCommandToDeploy(env string) error {
 		if loadErr != nil {
 			return stepErr("migration", fmt.Errorf("loading environment %s: %w", env, loadErr))
 		}
+		// main.tf is regenerated just below: a backend mismatch against the
+		// main.tf that is about to be replaced does not stop the deploy, and
+		// the pre-flight runs again after the render.
 		if err := deployPreflight(ctx, e); err != nil {
-			return stepErr("preflight", err)
+			var mismatch *terraformBackendMismatchError
+			if !errors.As(err, &mismatch) {
+				return stepErr("preflight", err)
+			}
+		} else {
+			preflightDone = true
 		}
-		preflightDone = true
 		if err := applyTemplate(env); err != nil {
 			return stepErr("generate", err)
 		}
@@ -160,8 +170,12 @@ func runCommandToDeploy(env string) error {
 		if neonSess != nil || !neonStateMayExist(envDir) {
 			return nil
 		}
-		if err := checkTerraformVersion(terraformMinVersionNeon); err != nil {
-			return stepErr("neon", fmt.Errorf("this env has Neon resources in its Terraform state: %w", err))
+		res, err := ensureTerraformForEnv(ctx, terraformRefForEnv(e), os.Stdout)
+		if err != nil {
+			return stepErr("neon", &terraformStepError{Err: err})
+		}
+		if err := checkTerraformFloor(res.Need.Version, terraformFloorNeon, res.EnvName); err != nil {
+			return stepErr("neon", fmt.Errorf("this env has Neon resources in its Terraform state: %w", &terraformStepError{Err: err}))
 		}
 		sess, clear, err := beginNeonRunSession(ctx, e, interactiveTerminal())
 		if err != nil {
@@ -409,6 +423,7 @@ func generateEnvironmentFiles(env string) error {
 // handleGenerateCommand is `meroku generate <env>`. It is non-interactive: it
 // returns the error for main to print and exit 1 on, and never prompts.
 func handleGenerateCommand(args []string) error {
+	beginTerraformOperation()
 	// Register custom Handlebars helpers
 	registerCustomHelpers()
 

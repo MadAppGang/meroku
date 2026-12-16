@@ -10,15 +10,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 )
 
 // Secret scope for child processes.
 //
 // The Neon token and the Postgres credentials meroku computes reach terraform
-// processes and nothing else. newTerraformCmd is the only constructor for a
+// processes and nothing else. newTerraformCmd is the constructor for a
 // terraform process; childEnv is the environment every other child gets.
 
 const (
@@ -79,25 +83,89 @@ func childEnv() []string {
 }
 
 // newTerraformCmd builds a terraform command that runs in dir. It is the only
-// constructor for terraform processes, and the only place Neon secrets enter a
-// child environment. Whether dir is a Neon dir is decided from the files in
-// dir, never from the process working directory. Rules, in order:
+// constructor production code calls for terraform processes, and the only
+// place Neon secrets enter a child environment. In order:
+//
+//  1. The backend document of dir is checked against the YAML before
+//     anything is resolved: with the operation's resolution for dir when it
+//     holds one, otherwise inside terraformResolver.
+//  2. The operation of ctx (or the foreground one) resolves dir once; the
+//     same binary runs every later command of that operation.
+//  3. An init on a directory initialised for another backend than main.tf
+//     names gets -reconfigure (terraformInitArgs).
+//  4. A command that can write the state passes the version guard.
+//  5. newTerraformCmdWithBinary applies the environment and Neon rules.
+func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ...string) (*exec.Cmd, error) {
+	if dir == "" {
+		return nil, errors.New("terraform: no working directory given")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	verb := terraformVerbOf(args)
+	op := terraformOperationFor(ctx)
+	key := terraformKeyFor(terraformDirKey(dir))
+
+	res, held := op.held(key)
+	if held {
+		if err := terraformBackendAgreement(dir, verb, res.Env); err != nil {
+			return nil, err
+		}
+	} else {
+		var fresh bool
+		var err error
+		res, fresh, err = op.resolve(ctx, key, func() (terraformResolution, error) {
+			return terraformResolver(ctx, dir, verb)
+		})
+		if err != nil {
+			return nil, err
+		}
+		// Another caller of this operation resolved dir while this one
+		// waited; the backend document of this command's verb is still
+		// checked.
+		if !fresh {
+			if err := terraformBackendAgreement(dir, verb, res.Env); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if verb == "init" {
+		args = terraformInitArgs(dir, res.Env, args)
+	}
+	if err := guardTerraformWrite(ctx, res, args); err != nil {
+		return nil, err
+	}
+	return newTerraformChild(ctx, purpose, dir, res.Install.Binary.Path, res.Env, res.Backend.Workspace, args...)
+}
+
+// newTerraformCmdWithBinary builds a terraform command with a binary the
+// caller already resolved, for the workspace TF_WORKSPACE selects. Only
+// newTerraformCmd's own path and the state upgrade, which runs its target
+// version by design, start Terraform this way. Rules, in order:
 //
 //  1. init -upgrade in a Neon dir is refused while a Neon provider in its
 //     lock is not pinned to its exact release (neonUnpinnedProviders).
 //  2. tfState commands, and tfConfig commands outside a Neon dir, get
-//     childEnv().
+//     terraformChildEnvironment(childEnv()).
 //  3. tfConfig in a Neon dir needs a session: none is errNeonSessionRequired;
-//     a degraded session gets childEnv().
+//     a degraded session adds nothing.
 //  4. A token with a known expiry and less than neonMinTerraformLife left is
 //     errNeonTokenShort, unless the user accepted a short token that has not
 //     yet expired. Waiting is the caller's job (EnsureFresh); this never
 //     blocks.
-//  5. Otherwise childEnv() plus NEON_API_KEY and, once set,
-//     TF_VAR_neon_pg_credentials.
-func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ...string) (*exec.Cmd, error) {
+//  5. Otherwise NEON_API_KEY and, once set, TF_VAR_neon_pg_credentials are
+//     added.
+func newTerraformCmdWithBinary(ctx context.Context, purpose tfPurpose, dir, bin string, e Env, args ...string) (*exec.Cmd, error) {
+	return newTerraformChild(ctx, purpose, dir, bin, e, terraformSelectedWorkspace(), args...)
+}
+
+func newTerraformChild(ctx context.Context, purpose tfPurpose, dir, bin string, e Env, workspace string, args ...string) (*exec.Cmd, error) {
 	if dir == "" {
 		return nil, errors.New("terraform: no working directory given")
+	}
+	if bin == "" {
+		return nil, errors.New("terraform: no binary given")
 	}
 	neonDir := isNeonDir(dir)
 	if neonDir && isInitUpgrade(args) {
@@ -106,7 +174,7 @@ func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ..
 		}
 	}
 
-	env := childEnv()
+	env := terraformChildEnvironment(childEnv(), e, workspace)
 	if purpose == tfConfig && neonDir {
 		s := currentNeonSession()
 		if s == nil {
@@ -119,10 +187,239 @@ func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ..
 		env = append(env, extra...)
 	}
 
-	cmd := exec.CommandContext(ctx, "terraform", args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	return cmd, nil
+}
+
+// terraformIgnoredEnv are variables that could move a Terraform child to
+// another backend, data directory or set of flags than the one meroku
+// checked, and that the AWS SDK read does not honour. TF_CLI_ARGS_<name> is
+// matched by prefix.
+var terraformIgnoredEnv = []string{
+	"TF_DATA_DIR", "TF_CLI_ARGS",
+	"AWS_S3_ENDPOINT", "AWS_DYNAMODB_ENDPOINT", "AWS_IAM_ENDPOINT", "AWS_STS_ENDPOINT",
+}
+
+// terraformEnvIgnored matches name against terraformIgnoredEnv. Windows looks
+// environment variables up without regard to case, so there "tf_data_dir"
+// is TF_DATA_DIR and is removed too.
+func terraformEnvIgnored(name string) bool {
+	return terraformEnvIgnoredOn(runtime.GOOS, name)
+}
+
+func terraformEnvIgnoredOn(goos, name string) bool {
+	if goos == "windows" {
+		name = strings.ToUpper(name)
+	}
+	if strings.HasPrefix(name, "TF_CLI_ARGS_") {
+		return true
+	}
+	for _, n := range terraformIgnoredEnv {
+		if name == n {
+			return true
+		}
+	}
+	return false
+}
+
+// terraformIgnoredEnvNoticed records that the line about ignored variables
+// was printed in this process.
+var terraformIgnoredEnvNoticed sync.Once
+
+// awsEnvYieldingToProfile are the variables that give the AWS SDK an
+// identity of their own ahead of a profile named only by AWS_PROFILE: static
+// keys and a web-identity role. A profile selected in code (as meroku's own
+// S3 calls do) wins over them; one named in a child's environment does not.
+var awsEnvYieldingToProfile = []string{
+	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+	"AWS_CREDENTIAL_EXPIRATION", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
+	"AWS_DEFAULT_PROFILE",
+}
+
+// awsEnvStaticKeys are the shell's static keys: the source credentials of a
+// profile with credential_source = Environment.
+var awsEnvStaticKeys = []string{
+	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+	"AWS_CREDENTIAL_EXPIRATION",
+}
+
+// terraformAWSIdentity is the one rule for the AWS identity of an
+// environment's state: meroku's own S3 calls (state read, lock read, create
+// and delete) and every Terraform child take it from here. The YAML's
+// aws_profile and region win. With a profile, the SDK calls select it in code
+// and a child gets AWS_PROFILE without the variables that would outrank it,
+// so both resolve the same profile. Without one, both use the default chain,
+// environment credentials included, as a profile-less CI run expects.
+//
+// A profile whose credentials come from the environment
+// (credential_source = Environment, directly or at the end of its
+// source_profile chain) needs the shell's static keys: the SDK uses them as
+// the source of the role it assumes, so the child keeps them too.
+type terraformAWSIdentity struct {
+	Profile string
+	Region  string
+	// ProfileUsesEnvironment: the profile takes its source credentials from
+	// the shell's static keys.
+	ProfileUsesEnvironment bool
+}
+
+func terraformAWSIdentityFor(e Env) terraformAWSIdentity {
+	id := terraformAWSIdentity{Profile: e.AWSProfile, Region: e.Region}
+	if id.Profile != "" {
+		id.ProfileUsesEnvironment = awsProfileSourcedFromEnvironment(id.Profile)
+	}
+	return id
+}
+
+// awsProfileSourcedFromEnvironment reports whether the SDK, given profile in
+// code, would take its source credentials from the environment's static
+// keys: it follows source_profile to the profile that provides the
+// credentials, as the SDK does, and looks for credential_source =
+// Environment there. It reads the same files the SDK reads (AWS_CONFIG_FILE
+// and AWS_SHARED_CREDENTIALS_FILE when set). A profile that cannot be read
+// gives false; the SDK call then reports the problem.
+func awsProfileSourcedFromEnvironment(profile string) bool {
+	envCfg, err := config.NewEnvConfig()
+	if err != nil {
+		return false
+	}
+	shared, err := config.LoadSharedConfigProfile(context.Background(), profile, func(o *config.LoadSharedConfigOptions) {
+		if envCfg.SharedConfigFile != "" {
+			o.ConfigFiles = []string{envCfg.SharedConfigFile}
+		}
+		if envCfg.SharedCredentialsFile != "" {
+			o.CredentialsFiles = []string{envCfg.SharedCredentialsFile}
+		}
+	})
+	if err != nil {
+		return false
+	}
+	root := &shared
+	for root.Source != nil {
+		root = root.Source
+	}
+	return !root.Credentials.HasKeys() && root.CredentialSource == "Environment"
+}
+
+// yieldsToProfile reports a variable a child must not inherit when the
+// identity names a profile.
+func (id terraformAWSIdentity) yieldsToProfile(name string) bool {
+	if id.Profile == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		name = strings.ToUpper(name)
+	}
+	if id.ProfileUsesEnvironment {
+		for _, n := range awsEnvStaticKeys {
+			if name == n {
+				return false
+			}
+		}
+	}
+	for _, n := range awsEnvYieldingToProfile {
+		if name == n {
+			return true
+		}
+	}
+	return false
+}
+
+// childEnv is what a Terraform child's environment gets appended, last, so
+// it wins over the shell.
+func (id terraformAWSIdentity) childEnv() []string {
+	var env []string
+	if id.Profile != "" {
+		env = append(env, "AWS_PROFILE="+id.Profile)
+	}
+	if id.Region != "" {
+		env = append(env, "AWS_REGION="+id.Region, "AWS_DEFAULT_REGION="+id.Region)
+	}
+	return env
+}
+
+// loadConfig is the SDK configuration of meroku's own calls for the same
+// identity.
+func (id terraformAWSIdentity) loadConfig(ctx context.Context) (aws.Config, error) {
+	opts := []func(*config.LoadOptions) error{}
+	if id.Region != "" {
+		opts = append(opts, config.WithRegion(id.Region))
+	}
+	if id.Profile != "" {
+		opts = append(opts, config.WithSharedConfigProfile(id.Profile))
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		profile := id.Profile
+		if profile == "" {
+			profile = "default"
+		}
+		return aws.Config{}, fmt.Errorf("loading the AWS configuration for profile %q: %w", profile, err)
+	}
+	return cfg, nil
+}
+
+// terraformChildEnvironment is base without the variables that could move a
+// Terraform child to another backend or identity, plus the YAML's profile
+// and region (terraformAWSIdentity) and the resolved workspace, appended last
+// so they win over the shell.
+func terraformChildEnvironment(base []string, e Env, workspace string) []string {
+	id := terraformAWSIdentityFor(e)
+	out := make([]string, 0, len(base)+4)
+	var dropped []string
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if terraformEnvIgnored(name) {
+			dropped = append(dropped, name)
+			continue
+		}
+		if id.yieldsToProfile(name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if len(dropped) > 0 {
+		terraformIgnoredEnvNoticed.Do(func() {
+			name := e.Env
+			if name == "" {
+				name = "<env>"
+			}
+			fmt.Fprintf(terraformLazyOutput, "ℹ️  Ignoring %s from the environment: meroku runs Terraform in env/%s against the backend in %s.yaml.\n",
+				strings.Join(dropped, ", "), name, name)
+		})
+	}
+	out = append(out, id.childEnv()...)
+	if workspace == "" {
+		workspace = "default"
+	}
+	return append(out, "TF_WORKSPACE="+workspace)
+}
+
+// terraformInitArgs adds -reconfigure to an init whose .terraform was
+// initialised for another backend than main.tf, which agrees with the YAML,
+// names. -reconfigure moves no state. Arguments that already choose how the
+// backend changes are left as they are.
+func terraformInitArgs(dir string, e Env, args []string) []string {
+	for _, a := range args {
+		switch strings.TrimLeft(a, "-") {
+		case "reconfigure", "migrate-state", "force-copy", "reconfigure=true", "migrate-state=true", "force-copy=true":
+			return args
+		}
+	}
+	if !mainTFExists(dir) || backendAgreementMainTF(dir, e) != nil {
+		return args
+	}
+	var mismatch *terraformBackendMismatchError
+	if !errors.As(backendAgreementSaved(dir, e), &mismatch) {
+		return args
+	}
+	fmt.Fprintf(terraformLazyOutput, "🔄 env/%s/.terraform was initialised for another backend than %s names; running init with -reconfigure.\n",
+		filepath.Base(dir), terraformYAMLDisplayPath(dir, e))
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args...)
+	return append(out, "-reconfigure")
 }
 
 // isNeonDir reports whether dir's main.tf or neon_retired.tf uses the Neon

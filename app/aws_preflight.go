@@ -36,12 +36,14 @@ func AWSPreflightCheck(env Env) error {
 func AWSPreflightCheckContext(ctx context.Context, env Env) error {
 	fmt.Println("\n🔍 Running AWS pre-flight checks...")
 
-	// Step 1: Validate AWS_PROFILE is set
+	// Step 1: Validate AWS_PROFILE is set. The YAML's profile and region win
+	// over the shell's: Terraform runs with them, so the identity checked and
+	// refreshed here must be the same one.
+	shellProfile := os.Getenv("AWS_PROFILE")
+	exportYAMLAWSEnv(env, os.Stdout)
 	awsProfile := os.Getenv("AWS_PROFILE")
-	if awsProfile == "" && env.AWSProfile != "" {
+	if shellProfile == "" && env.AWSProfile != "" {
 		fmt.Printf("⚠️  AWS_PROFILE not set, using profile from config: %s\n", env.AWSProfile)
-		os.Setenv("AWS_PROFILE", env.AWSProfile)
-		awsProfile = env.AWSProfile
 	}
 
 	if awsProfile == "" {
@@ -66,21 +68,6 @@ Recovery steps:
 3. Linux: curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" && unzip awscliv2.zip && sudo ./aws/install
 4. Windows: Download installer from AWS website
 5. Verify installation: aws --version`, err)
-	}
-
-	// Step 3: Check Terraform version
-	fmt.Println("🔧 Checking Terraform version...")
-	if err := checkTerraformVersion(terraformMinVersionFor(env)); err != nil {
-		return fmt.Errorf(`❌ Terraform check failed: %v
-
-Recovery steps:
-1. Install Terraform: https://developer.hashicorp.com/terraform/install
-2. macOS (recommended):
-   brew tap hashicorp/tap
-   brew install hashicorp/tap/terraform
-3. Linux: Download from https://releases.hashicorp.com/terraform/
-4. Windows: Download installer from HashiCorp website
-5. Verify installation: terraform version`, err)
 	}
 
 	// Step 4: Validate AWS credentials work
@@ -137,6 +124,14 @@ Recovery steps:
 4. Try creating bucket manually: aws s3 mb s3://%s --region %s`,
 				err, env.StateBucket, env.Region, env.StateBucket, env.Region)
 		}
+	}
+
+	// Terraform: the version the environment's state needs, from meroku's
+	// cache, an exact-match PATH binary or a verified download. It runs after
+	// the bucket step because it reads the state with the credentials that
+	// step checked and refreshed.
+	if _, err := ensureTerraformForEnv(ctx, terraformRefForEnv(env), os.Stdout); err != nil {
+		return &terraformStepError{Err: err}
 	}
 
 	// Step 7: Ensure DynamoDB state lock table exists (if configured)
@@ -273,52 +268,6 @@ func checkAWSCLIVersion() error {
 	}
 
 	fmt.Printf("✅ AWS CLI version %s (meets minimum requirement %s)\n", version, minVersion)
-	return nil
-}
-
-const (
-	// terraformMinVersion is what every env needs.
-	terraformMinVersion = "1.13.4"
-	// terraformMinVersionNeon is what an env with Neon needs: the Postgres
-	// credentials reach the providers through an ephemeral variable.
-	terraformMinVersionNeon = "1.14.0"
-)
-
-// terraformMinVersionFor is the minimum Terraform for env: higher when it
-// has `neon:` or Neon state may exist [V-N27].
-func terraformMinVersionFor(env Env) string {
-	if env.Neon != nil || (env.Env != "" && neonStateMayExist(envTerraformDir(env.Env))) {
-		return terraformMinVersionNeon
-	}
-	return terraformMinVersion
-}
-
-// checkTerraformVersion validates that Terraform is installed and meets minimum version requirement
-func checkTerraformVersion(minVersion string) error {
-	if minVersion == "" {
-		minVersion = terraformMinVersion
-	}
-
-	cmd, err := newTerraformCmd(context.Background(), tfState, workingDir(), "version")
-	if err != nil {
-		return err
-	}
-	fmt.Println("▶️ terraform version")
-	output, err := runCmdWithOutput(cmd)
-	if err != nil {
-		return fmt.Errorf("Terraform not found - please install Terraform (minimum version %s)", minVersion)
-	}
-
-	version := parseTerraformVersion(output)
-	if version == "" {
-		return fmt.Errorf("could not parse Terraform version from output: %s", output)
-	}
-
-	if !isVersionAtLeast(version, minVersion) {
-		return fmt.Errorf("Terraform version %s is installed, but minimum required version is %s", version, minVersion)
-	}
-
-	fmt.Printf("✅ Terraform version %s (meets minimum requirement %s)\n", version, minVersion)
 	return nil
 }
 
