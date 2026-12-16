@@ -375,7 +375,7 @@ removed.
 1. Change `pinnedTerraformVersion` in `app/terraform_version.go`.
 2. Change `PINNED_TERRAFORM_VERSION` in `.github/workflows/ci.yml` to the same version
    (a test compares them, and the `terraform-pinned` job runs the module suites on it).
-3. The release workflow runs `go test -tags terraform_network -run TestPinnedTerraformRelease ./tfinstall/`
+3. The release workflow runs `go test -tags terraform_network -run '^TestPinnedTerraformRelease$' -v .` in `app/`, and fails unless the test reports PASS,
    before it builds: the version must be published, signed by the built-in key, and have a
    build for every platform meroku downloads on.
 4. Note in `CHANGELOG.md` that new environments now start on the new version. Existing
