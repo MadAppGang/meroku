@@ -20,10 +20,29 @@ export interface Environment {
 
 export interface ConfigResponse {
 	content: string;
+	/** Identifies `content`, for a save that must not overwrite another change. */
+	digest: string;
 }
 
 export interface ErrorResponse {
 	error: string;
+	/** Names an error the client tells apart from others. */
+	code?: string;
+}
+
+/** A save refused because the file changed after the text was read. */
+export class ConfigChangedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ConfigChangedError";
+	}
+}
+
+export interface ConfigSaveOptions {
+	/** The digest the edited text was read with. Without it the last write wins. */
+	digest?: string;
+	/** "raw" stores the text as it is. Without it only changed values are written. */
+	mode?: "raw";
 }
 
 export interface AccountInfo {
@@ -1066,6 +1085,11 @@ export const infrastructureApi = {
 	},
 
 	async getEnvironmentConfig(name: string): Promise<string> {
+		const { content } = await infrastructureApi.readEnvironmentConfig(name);
+		return content;
+	},
+
+	async readEnvironmentConfig(name: string): Promise<ConfigResponse> {
 		const response = await fetchWithTokenRetry(
 			`${API_BASE_URL}/api/environment?name=${encodeURIComponent(name)}`,
 		);
@@ -1073,11 +1097,15 @@ export const infrastructureApi = {
 			const error: ErrorResponse = await response.json();
 			throw new Error(error.error || "Failed to fetch environment config");
 		}
-		const data: ConfigResponse = await response.json();
-		return data.content;
+		return response.json();
 	},
 
-	async updateEnvironmentConfig(name: string, content: string): Promise<void> {
+	/** Saves the text of an environment's YAML and returns its new digest. */
+	async updateEnvironmentConfig(
+		name: string,
+		content: string,
+		{ digest, mode }: ConfigSaveOptions = {},
+	): Promise<string> {
 		const response = await fetchWithTokenRetry(
 			`${API_BASE_URL}/api/environment/update?name=${encodeURIComponent(name)}`,
 			{
@@ -1085,13 +1113,19 @@ export const infrastructureApi = {
 				headers: {
 					"Content-Type": "application/json",
 				},
-				body: JSON.stringify({ content }),
+				body: JSON.stringify({ content, digest, mode }),
 			},
 		);
 		if (!response.ok) {
 			const error: ErrorResponse = await response.json();
-			throw new Error(error.error || "Failed to update environment config");
+			const message = error.error || "Failed to update environment config";
+			if (response.status === 409 && error.code === "config_changed") {
+				throw new ConfigChangedError(message);
+			}
+			throw new Error(message);
 		}
+		const saved: { digest: string } = await response.json();
+		return saved.digest;
 	},
 
 	async getAccountInfo(): Promise<AccountInfo> {

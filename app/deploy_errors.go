@@ -138,7 +138,9 @@ func peekEnv(env string) Env {
 }
 
 // peekEnvErr is peekEnv that also says why the YAML could not be read or
-// parsed. The Env holds whatever did parse, even when err is set.
+// parsed. The Env holds whatever did parse, even when err is set. Its profile
+// and region are the ones this session uses, which is what the failed step ran
+// with.
 func peekEnvErr(env string) (Env, error) {
 	var e Env
 	path, err := resolveEnvFilePath(env)
@@ -149,7 +151,9 @@ func peekEnvErr(env string) (Env, error) {
 	if err != nil {
 		return e, err
 	}
-	if err := yaml.Unmarshal(data, &e); err != nil {
+	err = yaml.Unmarshal(data, &e)
+	applySessionIdentity(env, &e)
+	if err != nil {
 		return e, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	return e, nil

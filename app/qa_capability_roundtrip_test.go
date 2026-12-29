@@ -49,8 +49,8 @@ func qaCapabilitySaveYAML(t *testing.T, raw []byte) interface{} {
 	t.Helper()
 	var env Env
 	qaCapabilityNoError(t, yaml.Unmarshal(raw, &env))
-	filename := filepath.Join(t.TempDir(), "dev.yaml")
-	qaCapabilityNoError(t, saveEnvToFile(env, filename))
+	filename, err := createEnvironment(t.TempDir(), env)
+	qaCapabilityNoError(t, err)
 	saved, err := os.ReadFile(filename)
 	qaCapabilityNoError(t, err)
 	var result interface{}

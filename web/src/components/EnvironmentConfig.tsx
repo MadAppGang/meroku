@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { type Environment, infrastructureApi } from "../api/infrastructure";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
@@ -33,6 +33,8 @@ export function EnvironmentConfig({
 	const [isSaving, setIsSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [successMessage, setSuccessMessage] = useState<string | null>(null);
+	// What configContent was loaded or last saved as.
+	const loadedRef = useRef({ digest: "", crlf: false });
 
 	const loadEnvironments = useCallback(async () => {
 		try {
@@ -56,7 +58,9 @@ export function EnvironmentConfig({
 		try {
 			setIsLoading(true);
 			setError(null);
-			const content = await infrastructureApi.getEnvironmentConfig(envName);
+			const { content, digest } =
+				await infrastructureApi.readEnvironmentConfig(envName);
+			loadedRef.current = { digest, crlf: /^[^\n]*\r\n/.test(content) };
 			setConfigContent(content);
 		} catch (error) {
 			setError(
@@ -90,9 +94,16 @@ export function EnvironmentConfig({
 			setIsSaving(true);
 			setError(null);
 			setSuccessMessage(null);
-			await infrastructureApi.updateEnvironmentConfig(
+			// A textarea turns every line ending into \n, so a file with \r\n gets
+			// them back.
+			const loaded = loadedRef.current;
+			const text = loaded.crlf
+				? configContent.replace(/\r?\n/g, "\r\n")
+				: configContent;
+			loaded.digest = await infrastructureApi.updateEnvironmentConfig(
 				selectedEnv,
-				configContent,
+				text,
+				{ digest: loaded.digest, mode: "raw" },
 			);
 			setSuccessMessage("Configuration saved successfully!");
 			setTimeout(() => setSuccessMessage(null), 3000);

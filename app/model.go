@@ -651,7 +651,7 @@ type Compute struct {
 // that omitted the key.
 //
 // Scope of that claim, because it is easy to over-read: these tags govern the
-// TUI's load/save path (loadEnvWithMigration -> Env -> saveEnvToFile). They do
+// path of an Env (loadEnvWithMigration -> Env -> createEnvironment). They do
 // not execute on the generate path. Generation renders from loadEnvToMap, which
 // unmarshals into map[string]interface{} — ComputePool is never instantiated
 // there. An absent YAML key is an absent map key and renders as absent; 0 is
@@ -1536,23 +1536,6 @@ func loadEnvToMap(name string) (map[string]interface{}, error) {
 	}
 	applySessionIdentityMap(strings.TrimSuffix(filepath.Base(name), filepath.Ext(name)), e)
 	return e, nil
-}
-
-func saveEnv(e Env) error {
-	yamlData, err := yaml.Marshal(e)
-	if err != nil {
-		return err
-	}
-	filename := e.Env + ".yaml"
-	return os.WriteFile(filename, yamlData, 0o644)
-}
-
-func saveEnvToFile(e Env, path string) error {
-	yamlData, err := yaml.Marshal(e)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, yamlData, 0o644)
 }
 
 // var AWSRegions = []string{
