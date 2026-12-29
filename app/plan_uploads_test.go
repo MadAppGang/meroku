@@ -42,6 +42,7 @@ func TestPlanRefusesAnUploadReplacedWhileItWasMade(t *testing.T) {
 		"lambda":       {"filename": path, "source_code_hash": lambdaHashOf("built")},
 		"etag":         {"source": path, "etag": md5Of("built")},
 		"source_hash":  {"source": path, "source_hash": lambdaHashOf("built")},
+		"no hash":      {"source": path},
 		"in a watched": {"filename": "../../custom/one/hook.zip", "source_code_hash": lambdaHashOf("built")},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -63,17 +64,111 @@ func TestPlanRefusesAnUploadReplacedWhileItWasMade(t *testing.T) {
 }
 
 // A module can keep a checksum of its sources where the hash of the content
-// belongs. Its file is as it was before Terraform started.
+// belongs. Its file is as it was before Terraform started, also when it was built
+// a moment before.
 func TestPlanAcceptsAHashOfSomethingElse(t *testing.T) {
 	for _, file := range []string{"build/hook.bin", "custom/one/hook.zip"} {
 		p := newJobsProject(t, uploadScenario(map[string]any{"filename": "../../" + file, "source_code_hash": lambdaHashOf("the sources")}))
 		p.write(file, "built")
-		hourAgo := time.Now().Add(-time.Hour)
-		if err := os.Chtimes(filepath.Join(p.root, file), hourAgo, hourAgo); err != nil {
-			t.Fatal(err)
-		}
 		plan, _ := p.plan(stageMain)
 		p.deployed(plan)
+	}
+}
+
+func TestWrittenSince(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 600, time.UTC)
+	for name, test := range map[string]struct {
+		modified time.Time
+		want     bool
+	}{
+		"before":                              {at.Add(-time.Nanosecond), false},
+		"at the same time":                    {at, true},
+		"later":                               {at.Add(time.Minute), true},
+		"in the same second, in whole ones":   {at.Truncate(time.Second), true},
+		"in the second before, in whole ones": {at.Truncate(time.Second).Add(-time.Second), false},
+	} {
+		if got := writtenSince(test.modified, at); got != test.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
+// What a data source of the plan writes, or a resource will write, is new after
+// the plan and nobody has replaced it.
+func TestUploadsThatThePlanWrites(t *testing.T) {
+	const upload = `{"address":"aws_lambda_function.hook","mode":"managed","type":"aws_lambda_function","name":"hook","change":{"actions":["create"],"after":{"filename":"hook.zip"%s}}}`
+	const sources = `,"source_code_hash":"%s"`
+	prior := func(resource string) string {
+		return `"prior_state":{"values":{"root_module":{"child_modules":[{"resources":[` + resource + `]}]}}}`
+	}
+	archive := func(content string) string {
+		return prior(fmt.Sprintf(`{"mode":"data","type":"archive_file","values":{"output_path":"./hook.zip","output_base64sha256":%q}}`, lambdaHashOf(content)))
+	}
+	withHash := fmt.Sprintf(upload, fmt.Sprintf(sources, lambdaHashOf("the sources")))
+	noHash := fmt.Sprintf(upload, "")
+	for name, test := range map[string]struct {
+		plan     string
+		replaced bool
+	}{
+		"an archive":                       {`{"resource_changes":[` + noHash + `],` + archive("built") + "}", false},
+		"an archive, the hash of sources":  {`{"resource_changes":[` + withHash + `],` + archive("built") + "}", false},
+		"an archive that was replaced":     {`{"resource_changes":[` + noHash + `],` + archive("another") + "}", true},
+		"an archive in the planned values": {`{"resource_changes":[` + noHash + `],` + strings.Replace(strings.Replace(archive("built"), "prior_state\":{\"values", "planned_values", 1), "}}}", "}}", 1) + "}", false},
+		"a resource that builds it": {`{"resource_changes":[` + noHash +
+			`,{"address":"local_file.a","mode":"managed","type":"local_file","name":"a","change":{"actions":["create"],"after":{"filename":"hook.zip"}}}]}`, false},
+		"nothing": {`{"resource_changes":[` + noHash + "]}", true},
+	} {
+		dir := t.TempDir()
+		since := time.Now().Add(-time.Minute)
+		if err := os.WriteFile(filepath.Join(dir, "hook.zip"), []byte("built"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		uploads, err := uploadsOfPlan(dir, []byte(test.plan))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		in := planInputs{Archives: fileSums{}}
+		replaced, err := in.addUploads(dir, uploads, planInputs{}, since)
+		if err != nil || (len(replaced) > 0) != test.replaced {
+			t.Errorf("%s: replaced %v, %v", name, replaced, err)
+		}
+	}
+}
+
+func TestPlanWarnsAboutAnUploadItCannotKnow(t *testing.T) {
+	scenario := uploadScenario(map[string]any{"filename": ""})
+	resources := scenario["resources"].([]map[string]any)
+	resources[len(resources)-1]["unknown"] = []string{"filename"}
+	p := newJobsProject(t, scenario)
+	plan, summary := p.plan(stageMain)
+	found := false
+	for _, w := range summary.Warnings {
+		found = found || w.Code == "not_checked" && strings.Contains(w.Detail, "filename of aws_lambda_function.hook")
+	}
+	if !found {
+		t.Errorf("no warning names the resource: %+v", summary.Warnings)
+	}
+	p.deployed(plan)
+}
+
+// The AWS provider reads ~ as the home directory.
+func TestUploadFromTheHomeDirectory(t *testing.T) {
+	p := newJobsProject(t, uploadScenario(map[string]any{"filename": "~/build/hook.bin"}))
+	home := filepath.Join(p.root, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if st := p.run(runRequest{Kind: runPlan}); st.Status != runFailed || st.Error.Code != codeValidationFailed {
+		t.Fatalf("plan without the file: %s %+v", st.Status, st.Error)
+	}
+	p.write("home/build/hook.bin", "built")
+	plan, _ := p.plan(stageMain)
+	p.write("home/build/hook.bin", "another")
+	p.refused(p.deploy(plan), plan, codePlanStale)
+
+	builds := plannedUploadChange{Type: "null_resource"}
+	builds.Change.Actions, builds.Change.After = []string{"create"}, map[string]interface{}{"filename": "~/build/hook.bin"}
+	if !builds.canBuild("/example/env/dev", filepath.Join(home, "build", "hook.bin"), nil) {
+		t.Error("a resource that writes the file is not found")
 	}
 }
 

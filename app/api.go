@@ -863,7 +863,8 @@ func getECRSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var sources []ECRSource
+	// The page counts and searches both lists, so neither may be null.
+	sources := []ECRSource{}
 
 	names, _, err := projectEnvFiles(".")
 	if err != nil {
@@ -886,7 +887,7 @@ func getECRSources(w http.ResponseWriter, r *http.Request) {
 				AccountID:       envConfig.AccountID,
 				Region:          envConfig.Region,
 				ECRStrategy:     envConfig.ECRStrategy,
-				TrustedAccounts: envConfig.ECRTrustedAccounts,
+				TrustedAccounts: append([]ECRTrustedAccount{}, envConfig.ECRTrustedAccounts...),
 			}
 
 			sources = append(sources, source)

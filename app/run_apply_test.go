@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,6 +195,274 @@ func TestFailedApplyThatLeavesTheStateAsItWas(t *testing.T) {
 	p.store.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
 	if err := p.store.clean("dev", ""); err != nil || runFileExists(p.root, path) {
 		t.Errorf("the output is still there after a day: %v", err)
+	}
+}
+
+func eventLine(t *testing.T, e map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// The state has the secrets of what was finished. Only the resource that failed
+// can quote another one, and an error that names no resource.
+func TestFailedApplyThatSavesAPart(t *testing.T) {
+	const quoted = "planted-new-password"
+	const denied = "AccessDenied: not allowed to create the service"
+	bucket := map[string]any{"address": "aws_s3_bucket.data", "values": map[string]any{"bucket": "shop-data-dev"}}
+	service := map[string]any{"address": "aws_ecs_service.api", "values": map[string]any{"name": "shop_service_dev"}}
+	database := func(username string) map[string]any {
+		return map[string]any{"address": "aws_db_instance.main", "values": map[string]any{"password": "", "username": username},
+			"unknown": []string{"password"}, "sensitive": []string{"password"}}
+	}
+	about := func(address string) string {
+		return eventLine(t, map[string]any{"type": "diagnostic", "@message": "Error: " + quoted, "diagnostic": map[string]any{
+			"severity": "error", "summary": "it has " + quoted, "detail": quoted, "address": address}})
+	}
+	for _, test := range []struct {
+		name      string
+		before    []map[string]any
+		resources []map[string]any
+		rule      map[string]any
+		code      string
+		withheld  bool
+		says      []string // in the message
+		logs      []string
+	}{
+		{name: "the one with the secret fails", resources: []map[string]any{bucket, database("shop")},
+			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": "it has " + quoted, "fail_detail": quoted},
+			code: codeTerraformFailed, withheld: true, says: []string{"1 of 2 changes"},
+			logs: []string{"aws_s3_bucket.data: Creation complete", "aws_db_instance.main: (left out)"}},
+		{name: "another one fails before it", resources: []map[string]any{bucket, service, database("shop")},
+			rule: map[string]any{"fail_at": "aws_ecs_service.api", "fail_summary": denied},
+			code: codeTerraformFailed, says: []string{denied}, logs: []string{"aws_s3_bucket.data: Creation complete"}},
+		{name: "two errors", resources: []map[string]any{bucket, service, database("shop")},
+			rule: map[string]any{"stdout": []string{about("aws_db_instance.main")}, "fail_at": "aws_ecs_service.api", "fail_summary": denied},
+			code: codeTerraformFailed, withheld: true, says: []string{denied}},
+		{name: "an error without a resource", resources: []map[string]any{bucket, service, database("shop")},
+			rule: map[string]any{"stdout": []string{about("")}, "fail_at": "aws_ecs_service.api", "fail_summary": denied},
+			code: codeTerraformFailed, withheld: true, says: []string{denied}},
+		{name: "only stderr", resources: []map[string]any{database("shop")},
+			rule: map[string]any{"stderr": []string{quoted}, "exit": 1}, code: codeTerraformFailed, withheld: true},
+		{name: "the state is only in errored.tfstate", resources: []map[string]any{bucket, database("shop")},
+			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": quoted, "errored_state": true},
+			code: codeStateNotSaved, withheld: true},
+		{name: "the state has the old secret", before: []map[string]any{database("shop")}, resources: []map[string]any{bucket, database("another")},
+			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": quoted}, code: codeTerraformFailed, withheld: true},
+		{name: "the secret is in the state", resources: []map[string]any{database("shop"), service},
+			rule: map[string]any{"stdout": []string{eventLine(t, map[string]any{"type": "diagnostic", "diagnostic": map[string]any{
+				"severity": "error", "summary": "no resource has " + jobsNewPassword}})}, "fail_at": "aws_ecs_service.api", "fail_summary": denied},
+			code: codeTerraformFailed, says: []string{denied, "no resource has " + redactedMarker}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := newJobsProject(t, map[string]any{"resources": test.before})
+			if test.before != nil {
+				first, _ := p.plan(stageMain)
+				p.deployed(first)
+			}
+			test.rule["command"] = "apply"
+			if test.before != nil {
+				test.rule["nth"] = 2
+			}
+			p.terraform.setScenario(t, map[string]any{"resources": test.resources, "rules": []map[string]any{test.rule}})
+			plan, _ := p.plan(stageMain)
+			st := p.run(runRequest{Kind: runDeploy, AppliesRun: plan.ID, Confirmed: true})
+			if st.Status != runFailed || st.Error.Code != test.code {
+				t.Fatalf("deploy: %s %+v", st.Status, st.Error)
+			}
+			p.noSecrets(quoted, jobsNewPassword)
+			for _, want := range test.says {
+				if !strings.Contains(st.Error.Message, want) {
+					t.Errorf("the message does not have %q: %s", want, st.Error.Message)
+				}
+			}
+			for _, want := range test.logs {
+				if !strings.Contains(p.log(st.ID), want) {
+					t.Errorf("the log does not have %q:\n%s", want, p.log(st.ID))
+				}
+			}
+			path := filepath.Join(".meroku", "unmasked", st.ID+".log")
+			if kept := runFileExists(p.root, path); test.code == codeTerraformFailed && (kept != test.withheld || strings.Contains(st.Error.Message, filepath.ToSlash(path)) != test.withheld) {
+				t.Errorf("the output is kept: %t, want %t: %s", kept, test.withheld, st.Error.Message)
+			}
+		})
+	}
+}
+
+// The raw output is kept only where git cannot take it.
+func TestUnmaskedOutputIsOutOfGit(t *testing.T) {
+	git := func(p *jobsProject, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = p.root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Skipf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	for _, tracked := range []bool{false, true} {
+		p := newJobsProject(t, secretsScenario(map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": "planted-new-password"}))
+		p.write(".meroku/.gitignore", "runs/\n")
+		git(p, "init", "-q")
+		if tracked {
+			p.write(".meroku/unmasked/old.log", "old\n")
+			git(p, "add", "-f", ".meroku/unmasked/old.log")
+		}
+		plan, _ := p.plan(stageMain)
+		st := p.run(runRequest{Kind: runDeploy, AppliesRun: plan.ID, Confirmed: true})
+		if st.Status != runFailed {
+			t.Fatalf("deploy: %s", st.Status)
+		}
+		if kept := runFileExists(p.root, filepath.Join(".meroku", "unmasked", st.ID+".log")); kept == tracked {
+			t.Errorf("git tracks files there: %t, and the output is kept: %t", tracked, kept)
+		}
+		if tracked && !strings.Contains(st.Error.Message, "The output was not kept either: git tracks 1 file(s) in .meroku/unmasked") {
+			t.Errorf("the message does not say why nothing was kept: %s", st.Error.Message)
+		}
+		if status := git(p, "status", "--porcelain", "--untracked-files=all"); strings.Contains(status, st.ID) {
+			t.Errorf("git would add the output:\n%s", status)
+		}
+	}
+}
+
+// The error of a command has only the last lines of its output. What shows that
+// credentials follow can stand far above them, and be wrapped.
+func TestErrorOfALongOutputHasNoCredentials(t *testing.T) {
+	const secret = "planted-secret-key"
+	for name, start := range map[string][]string{
+		"in one line": {"Error: parse failed of process output: {"},
+		"wrapped":     {"│ Error: the credentials of the profile cannot be read, parse failed of", "│ process output: {"},
+	} {
+		output := slices.Clone(start)
+		for range 2 * tfRunOutputLines {
+			output = append(output, "  "+strings.Repeat("-", 200))
+		}
+		output = append(output, `  "SecretAccessKey": "`+secret+`"`, "}")
+		for _, command := range []string{"init", "plan", "apply"} {
+			t.Run(command+" "+name, func(t *testing.T) {
+				p := newJobsProject(t, bucketScenario(map[string]any{"command": command, "stderr": output, "exit": 1}))
+				st := p.run(runRequest{Kind: runPlan})
+				if command == "apply" {
+					st = p.deploy(st)
+				}
+				if st.Status != runFailed || !strings.Contains(st.Error.Message, redactedMarker) {
+					t.Fatalf("run: %s %+v", st.Status, st.Error)
+				}
+				p.noSecrets(secret)
+			})
+		}
+	}
+}
+
+// The reads of the state before an apply cut the output of Terraform too.
+func TestErrorOfAStateReadHasNoCredentials(t *testing.T) {
+	const secret = "planted-secret-key"
+	output := []string{"Error: parse failed of process output: {"}
+	for range 30 {
+		output = append(output, "  -")
+	}
+	output = append(output, `  "Opaque": "`+secret+`"`, "}")
+	p := newJobsProject(t, bucketScenario(map[string]any{"command": "state pull", "stderr": output, "exit": 1}))
+	plan, _ := p.plan(stageMain) // renders env/dev
+	if plan.Status != runSucceeded {
+		t.Fatalf("plan: %s", plan.Status)
+	}
+	dir := filepath.Join(p.root, "env", "dev")
+	for name, read := range map[string]func() ([]byte, error){
+		"events": func() ([]byte, error) { return pullTerraformState(t.Context(), dir, "example-dev", "eu-central-1") },
+		"neon":   func() ([]byte, error) { return terraformOutputRunner(t.Context(), tfState, dir, "state", "pull") },
+	} {
+		_, err := read()
+		if err == nil || !strings.Contains(err.Error(), redactedMarker) || strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func lockTableProject(t *testing.T) (*jobsProject, runState) {
+	p := newJobsProject(t, bucketScenario())
+	p.aws.tables = nil
+	plan, _ := p.plan(stageStateBackend)
+	return p, plan
+}
+
+// Only the request to create the table is under the lock of the YAML. A table
+// can take a minute until it is active.
+func TestNobodyWaitsForTheLockTable(t *testing.T) {
+	p, plan := lockTableProject(t)
+	created, waited := false, false
+	p.aws.create = func(w http.ResponseWriter, table string) {
+		if yamlLockIsFree(p.root) {
+			t.Error("a save is possible between the claim and the first change")
+		}
+		created, p.aws.tables = true, append(p.aws.tables, table)
+		fmt.Fprint(w, "{}")
+	}
+	p.aws.called = func(operation string) {
+		if created && operation == "DescribeTable" {
+			if waited = true; !yamlLockIsFree(p.root) {
+				t.Error("the lock of the YAML is held while the table is created")
+			}
+		}
+	}
+	p.deployed(plan)
+	if !waited {
+		t.Error("nobody waited for the table")
+	}
+}
+
+// AWS says that it did nothing, so the plan is as good as before. After an error
+// of the service itself the table can be there.
+func TestPlanIsGivenBackWhenAWSRefusesTheFirstCreation(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	for status, back := range map[int]bool{http.StatusBadRequest: true, http.StatusInternalServerError: false} {
+		p, plan := lockTableProject(t)
+		t.Setenv("AWS_MAX_ATTEMPTS", "1")
+		p.aws.create = func(w http.ResponseWriter, _ string) {
+			w.WriteHeader(status)
+			fmt.Fprint(w, `{"__type":"com.amazon.coral.service#AccessDeniedException","message":"not allowed"}`)
+		}
+		st := p.deploy(plan)
+		if st.Status != runFailed || st.Error.Code != codeAWSError || !strings.Contains(st.Error.Message, "AccessDenied") {
+			t.Fatalf("%d: deploy: %s %+v", status, st.Status, st.Error)
+		}
+		if p.used(plan) == back || st.Claimed == back {
+			t.Errorf("%d: used %t, claimed %t, want the plan back: %t", status, p.used(plan), st.Claimed, back)
+		}
+		if !back {
+			continue
+		}
+		p.aws.create = func(w http.ResponseWriter, table string) {
+			p.aws.tables = append(p.aws.tables, table)
+			fmt.Fprint(w, "{}")
+		}
+		p.deployed(plan)
+	}
+}
+
+// The files are generated from the YAML that was checked, also when that file
+// is gone and another one is where the command line looks next.
+func TestGenerateReadsTheCheckedYAML(t *testing.T) {
+	p := newJobsProject(t, bucketScenario())
+	e := &preparedEnv{Root: p.root, Name: "dev", Dir: filepath.Join(p.root, "env", "dev"), out: io.Discard}
+	if err := e.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	p.remove("dev.yaml")
+	another := strings.Replace(strings.Replace(jobsYAML, "shop-state-dev", "another-state-dev", 1), "schema_version: 33", "schema_version: 32", 1)
+	p.write("../dev.yaml", another)
+	if err := e.generate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(e.Dir, "main.tf")); err != nil || !strings.Contains(string(data), "shop-state-dev") {
+		t.Errorf("generated from another file: %v\n%s", err, data)
+	}
+	if data, err := os.ReadFile(filepath.Join(p.root, "..", "dev.yaml")); err != nil || string(data) != another {
+		t.Errorf("the other file was changed: %v\n%s", err, data)
 	}
 }
 

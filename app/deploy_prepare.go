@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
 	"gopkg.in/yaml.v2"
 
 	"madappgang.com/meroku/yamledit"
@@ -511,7 +513,11 @@ func (p *preparedEnv) generate(ctx context.Context) error {
 	if err := os.MkdirAll(p.Dir, 0o755); err != nil {
 		return err
 	}
-	err := applyTemplate(p.Name)
+	// The file that everything before this was checked with.
+	err := applyTemplateFrom(p.Name, renderOverrides{}, func() (string, map[string]interface{}, error) {
+		envMap, err := p.YAML.loadEnvMap()
+		return projectPath(p.Root, p.YAML.Path), envMap, err
+	})
 	switch {
 	case err == nil:
 		return nil
@@ -931,27 +937,39 @@ func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func
 		case itemS3Bucket:
 			err = createStateBucket(ctx, cfg, item.Name, item.Region)
 		case itemDynamoDBTable:
-			err = createDynamoDBLockTable(ctx, cfg, p.Env, p.out)
+			err = requestLockTable(ctx, cfg, p.Env, p.out)
 		}
 		if err != nil {
 			return fmt.Errorf("creating %s: %w", item.Name, err)
 		}
-		fmt.Fprintf(p.out, "Created %s\n", item.Name)
 		return nil
 	}
-	if claim != nil {
-		first := missing[0]
-		if err := claim(func() error { return create(first) }); err != nil {
+	for i, item := range missing {
+		if i == 0 && claim != nil {
+			err = claim(func() error { return create(item) })
+		} else {
+			err = create(item)
+		}
+		if err != nil {
 			return err
 		}
-		missing = missing[1:]
-	}
-	for _, item := range missing {
-		if err := create(item); err != nil {
-			return err
+		// Not in the claim, which keeps every writer of a YAML waiting.
+		if item.Kind == itemDynamoDBTable {
+			if err := waitForLockTable(ctx, cfg, p.Env, p.out); err != nil {
+				return fmt.Errorf("creating %s: %w", item.Name, err)
+			}
 		}
+		fmt.Fprintf(p.out, "Created %s\n", item.Name)
 	}
 	return nil
+}
+
+// refusedByAWS reports an error in which AWS itself says that it did not do
+// what it was asked. After any other error the request can have been done.
+func refusedByAWS(err error) bool {
+	var answer smithy.APIError
+	var response *awshttp.ResponseError
+	return errors.As(err, &answer) && errors.As(err, &response) && response.HTTPStatusCode()/100 == 4
 }
 
 // terraformRunError is a Terraform command that failed, with what it said.
@@ -976,7 +994,7 @@ func (e *terraformRunError) Error() string {
 		lines = append(lines, strings.TrimSpace(d.Summary+". "+d.Detail))
 	}
 	if len(lines) == 0 {
-		lines = append(lines, lastLines(strings.Join(e.Run.Output, "\n"), 12))
+		lines = append(lines, lastLines(withoutCredentials(strings.Join(e.Run.Output, "\n")), 12))
 	}
 	return fmt.Sprintf("terraform %s failed: %s", e.Command, redactSecrets(withoutCredentials(strings.Join(lines, "\n"))))
 }

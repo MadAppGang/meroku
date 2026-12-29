@@ -47,10 +47,12 @@ func textOf(node map[string]interface{}, key string) string {
 // Terraform files that share the root of main.tf.
 func customTerraformBlocks(env string) map[string]bool {
 	files := customTerraformFiles(env)
-	beside, _ := filepath.Glob(filepath.Join("env", env, "*.tf"))
-	for _, file := range beside {
-		if filepath.Base(file) != "main.tf" {
-			files = append(files, file)
+	for _, pattern := range []string{"*.tf", "*.tf.json"} {
+		beside, _ := filepath.Glob(filepath.Join("env", env, pattern))
+		for _, file := range beside {
+			if filepath.Base(file) != "main.tf" {
+				files = append(files, file)
+			}
 		}
 	}
 	blocks := map[string]bool{}

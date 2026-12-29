@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	hcljson "github.com/hashicorp/hcl/v2/json"
 )
 
 // Root-level names env/main.hbs declares for the capability modules.
@@ -142,22 +143,30 @@ func rootBlockAddresses(filename string) []string {
 	if err != nil {
 		return nil
 	}
-	file, _ := hclsyntax.ParseConfig(data, filename, hcl.InitialPos)
-	if file == nil {
+	parse := hcljson.Parse
+	if !strings.HasSuffix(filename, ".json") {
+		parse = func(data []byte, filename string) (*hcl.File, hcl.Diagnostics) {
+			return hclsyntax.ParseConfig(data, filename, hcl.InitialPos)
+		}
+	}
+	file, _ := parse(data, filename)
+	if file == nil || file.Body == nil {
 		return nil
 	}
-	body, ok := file.Body.(*hclsyntax.Body)
-	if !ok {
+	content, _, _ := file.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "resource", LabelNames: []string{"type", "name"}},
+		{Type: "module", LabelNames: []string{"name"}},
+	}})
+	if content == nil {
 		return nil
 	}
 	var addresses []string
-	for _, block := range body.Blocks {
-		switch {
-		case block.Type == "resource" && len(block.Labels) == 2:
-			addresses = append(addresses, strings.Join(block.Labels, "."))
-		case block.Type == "module" && len(block.Labels) == 1:
-			addresses = append(addresses, "module."+block.Labels[0])
+	for _, block := range content.Blocks {
+		address := strings.Join(block.Labels, ".")
+		if block.Type == "module" {
+			address = "module." + address
 		}
+		addresses = append(addresses, address)
 	}
 	return addresses
 }

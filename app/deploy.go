@@ -579,6 +579,22 @@ func applyTemplate(env string) error { return applyTemplateWith(env, renderOverr
 
 // applyTemplateWith is applyTemplate with values that replace the YAML's.
 func applyTemplateWith(env string, overrides renderOverrides) error {
+	return applyTemplateFrom(env, overrides, func() (string, map[string]interface{}, error) {
+		// Resolved rather than assumed to be at the working-directory root: this
+		// is the same order loadEnvWithMigration uses, so a project laid out as
+		// project/<env>.yaml generates exactly where it already deploys.
+		envFile, err := resolveEnvFilePath(env)
+		if err != nil {
+			return "", nil, err
+		}
+		envMap, err := loadEnvToMap(envFile)
+		return envFile, envMap, err
+	})
+}
+
+// applyTemplateFrom is applyTemplateWith for the YAML that load returns, with
+// its path seen from the working directory.
+func applyTemplateFrom(env string, overrides renderOverrides, load func() (envFile string, envMap map[string]interface{}, err error)) error {
 	// Before anything is migrated or rendered: an infrastructure/ older than
 	// this binary drops new settings silently. See checkInfrastructureVersion.
 	if err := checkInfrastructureVersion(); err != nil {
@@ -591,17 +607,9 @@ func applyTemplateWith(env string, overrides renderOverrides) error {
 		return fmt.Errorf("reading template %s: %w", templateFile, err)
 	}
 
-	// Resolved rather than assumed to be at the working-directory root: this is
-	// the same order loadEnvWithMigration uses, so a project laid out as
-	// project/<env>.yaml generates exactly where it already deploys.
-	envFile, err := resolveEnvFilePath(env)
+	envFile, envMap, err := load()
 	if err != nil {
-		return stepErr("migration", fmt.Errorf("loading environment: %w", err))
-	}
-
-	envMap, err := loadEnvToMap(envFile)
-	if err != nil {
-		return stepErr("migration", fmt.Errorf("loading environment %s: %w", envFile, err))
+		return stepErr("migration", fmt.Errorf("%s: %w", strings.TrimSpace("loading environment "+envFile), err))
 	}
 
 	if err := validateConfigBeforePreprocess(env, envMap); err != nil {

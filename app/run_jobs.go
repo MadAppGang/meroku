@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -216,7 +215,7 @@ func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stag
 	})
 	r.recordDiagnostics(found)
 	if err != nil {
-		return nil, terraformFailure(ctx, r, p, "plan", run, "", err)
+		return nil, terraformFailure(ctx, r, p, "plan", run, leftOut{}, err)
 	}
 
 	data, err := showPlanJSON(ctx, p.Dir, o.PlanFile)
@@ -230,6 +229,14 @@ func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stag
 	if uploads, err = uploadsOfPlan(p.Dir, data); err != nil {
 		return nil, err
 	}
+	uploads = slices.DeleteFunc(uploads, func(u planUpload) bool {
+		if u.Path != "" {
+			return false
+		}
+		p.Warnings = append(p.Warnings, fmt.Sprintf("only the apply knows the path in %s of %s, so meroku cannot check whether that file is there, or changes before the deploy.",
+			u.Attribute, r.mask.address(u.Address)))
+		return true
+	})
 	for i := range uploads {
 		uploads[i].Address = r.mask.address(uploads[i].Address)
 	}
@@ -469,7 +476,27 @@ func (r *runHandle) giveBackPlan() error {
 // applyItems does a stage that has no Terraform plan, and records the items
 // that were done.
 func applyItems(ctx context.Context, r *runHandle, p *preparedEnv, s stage, claim func(change func() error) error) error {
-	applyErr := applyStage(ctx, p, s, stageRunner{Claim: claim})
+	refused := false
+	applyErr := applyStage(ctx, p, s, stageRunner{Claim: func(change func() error) error {
+		return claim(func() error {
+			err := change()
+			refused = refusedByAWS(err)
+			return err
+		})
+	}})
+	if refused {
+		if err := r.giveBackPlan(); err != nil {
+			return errors.Join(applyErr, err)
+		}
+		var known *toolError
+		errors.As(awsToolError(p.Env, applyErr), &known)
+		failed := *known
+		failed.Message = strings.TrimRight(failed.Message, ". \n") + ". Nothing was changed, and the plan can still be deployed."
+		if failed.NextStep == "" {
+			failed.NextStep = "Correct the cause, then send the same call again."
+		}
+		return &failed
+	}
 	if !r.info().Claimed {
 		return p.toolError(applyErr)
 	}
@@ -555,24 +582,31 @@ type planApply struct {
 	total int
 	// quiet are the changes that Terraform makes without reporting them.
 	quiet []appliedResource
-	// makesSecrets: the apply creates sensitive values that nobody knows yet.
-	makesSecrets bool
+	// newSecrets are the resources that get sensitive values which nobody knows
+	// before the apply. True is one that the plan creates.
+	newSecrets map[string]bool
+	// unsaved are those of newSecrets whose new values the state does not have.
+	unsaved map[string]bool
 
 	done    int
+	changed map[string]bool   // created or updated, by address
 	open    map[string]string // action by address, started and not ended
 	failed  []appliedResource
 	found   []DiagnosticInfo
-	said    []string
+	said    []saidLine
 	started bool
 }
+
+// saidLine is a line of Terraform about a resource, or about none.
+type saidLine struct{ Address, Text string }
 
 func newPlanApply(ctx context.Context, r *runHandle, p *preparedEnv, planFile string) (*planApply, error) {
 	data, err := showPlanJSON(ctx, p.Dir, planFile)
 	if err != nil {
 		return nil, err
 	}
-	a := &planApply{r: r, p: p, planFile: planFile, open: map[string]string{}}
-	if a.makesSecrets, err = r.maskPlan(data); err != nil {
+	a := &planApply{r: r, p: p, planFile: planFile, open: map[string]string{}, changed: map[string]bool{}}
+	if a.newSecrets, err = r.maskPlan(data); err != nil {
 		return nil, err
 	}
 	plan, err := decodePlan(data, planFile)
@@ -616,29 +650,21 @@ func (a *planApply) run(ctx context.Context, o planOptions) error {
 	defer stop()
 
 	// The apply can have made secrets, and its messages can quote them.
-	state, known := a.learnSecrets(after, run)
-	withheld := ""
-	if a.makesSecrets && !known {
-		a.found, a.said = withoutTexts(a.found), nil
-		if err != nil && !isStateLockRefusal(run) { // that one has a message of meroku
-			withheld = a.keepOutput()
-			a.said = []string{withheld}
-		}
+	state := a.learnSecrets(after, run)
+	left := leftOut{hides: a.hides}
+	if err != nil && left.anyOf(run) && !isStateLockRefusal(run) { // that one has a message of meroku
+		left.note = a.keepOutput(after)
 	}
-	a.r.say(a.said)
-	a.r.recordDiagnostics(a.found)
+	a.r.say(a.shownLines(left.note))
+	a.r.recordDiagnostics(left.diagnostics(a.found))
 	a.recordQuiet(state)
 
 	if err := a.p.checkStateSaved(after); err != nil {
 		return err
 	}
 	if slices.ContainsFunc(run.Errors, isStateNotSaved) {
-		text := withheld
-		if text == "" {
-			text = failureText(run)
-		}
 		return &toolError{Code: codeStateNotSaved,
-			Message:  fmt.Sprintf("Terraform could not store the state of %s after the apply: %s", a.p.Name, text),
+			Message:  fmt.Sprintf("Terraform could not store the state of %s after the apply: %s", a.p.Name, left.withNote(left.text(run))),
 			NextStep: "A person has to compare the state with AWS before anything else is planned: it lacks what this run has changed."}
 	}
 	if err == nil {
@@ -650,24 +676,83 @@ func (a *planApply) run(ctx context.Context, o planOptions) error {
 			return err
 		}
 	}
-	return a.failure(after, run, withheld, err)
+	return a.failure(after, run, left, err)
+}
+
+// hides reports that a text about address can quote a secret that nobody
+// knows. A text about no resource can be about any of them.
+func (a *planApply) hides(address string) bool {
+	if address == "" {
+		return len(a.unsaved) > 0
+	}
+	return a.unsaved[address]
+}
+
+// shownLines are the lines for the log, with note at the end if it is not empty.
+func (a *planApply) shownLines(note string) []string {
+	var out []string
+	for _, l := range a.said {
+		if a.hides(l.Address) {
+			l.Text = strings.TrimPrefix(l.Address+": "+textLeftOut, ": ")
+		}
+		out = append(out, l.Text)
+	}
+	if note != "" {
+		out = append(out, note)
+	}
+	return out
 }
 
 // keepOutput keeps the output that nobody can mask for a person, and says so.
-func (a *planApply) keepOutput() string {
-	const why = "What Terraform said is left out: the apply makes sensitive values, and the state does not have them, so they cannot be masked."
-	path, err := a.r.store.keepUnmaskedOutput(a.r.info().ID)
+func (a *planApply) keepOutput(ctx context.Context) string {
+	const why = "What Terraform said is left out where it can quote a new sensitive value: the state does not have the value, so it cannot be masked."
+	path, err := a.r.store.keepUnmaskedOutput(ctx, a.r.info().ID)
 	if err != nil {
-		return why + " The output could not be kept either."
+		return fmt.Sprintf("%s The output was not kept either: %v", why, err)
 	}
-	return fmt.Sprintf("%s A person can read all of it in %s in the project directory. The file can hold secrets, and meroku deletes it after a day.", why, path)
+	return fmt.Sprintf("%s A person can read all of it in %s in the project directory. The file can hold secrets. meroku deletes it once it is a day old, but only when the next plan, deploy or destroy of %s or the MCP server starts.",
+		why, path, a.p.Name)
 }
 
-// withoutTexts are the errors and warnings without what the provider wrote.
-func withoutTexts(found []DiagnosticInfo) []DiagnosticInfo {
-	out := make([]DiagnosticInfo, 0, len(found))
-	for _, d := range found {
-		out = append(out, DiagnosticInfo{Severity: d.Severity, Summary: "(left out)", Address: d.Address, Range: d.Range})
+const textLeftOut = "(left out)"
+
+// leftOut is what may not be shown of a failed command. The zero value is
+// nothing.
+type leftOut struct {
+	hides func(address string) bool
+	// note stands for the errors that are left out, and is empty without any.
+	note string
+}
+
+// anyOf reports whether an error of run is left out. What Terraform wrote to
+// stderr is an error about no resource.
+func (l leftOut) anyOf(run tfRun) bool {
+	if len(run.Errors) == 0 {
+		return l.hides("") && strings.TrimSpace(run.Stderr) != ""
+	}
+	return slices.ContainsFunc(run.Errors, func(d DiagnosticInfo) bool { return l.hides(d.Address) })
+}
+
+// text is what Terraform said about a failure, without what is left out.
+func (l leftOut) text(run tfRun) string {
+	if l.note != "" {
+		run.Errors = slices.DeleteFunc(slices.Clone(run.Errors), func(d DiagnosticInfo) bool { return l.hides(d.Address) })
+		if len(run.Errors) == 0 {
+			return ""
+		}
+	}
+	return failureText(run)
+}
+
+func (l leftOut) withNote(text string) string { return strings.TrimSpace(text + "\n" + l.note) }
+
+// diagnostics are the errors and warnings, some without what the provider wrote.
+func (l leftOut) diagnostics(found []DiagnosticInfo) []DiagnosticInfo {
+	out := slices.Clone(found)
+	for i, d := range out {
+		if l.hides != nil && l.hides(d.Address) {
+			out[i] = DiagnosticInfo{Severity: d.Severity, Summary: textLeftOut, Address: d.Address, Range: d.Range}
+		}
 	}
 	return out
 }
@@ -678,7 +763,11 @@ func (a *planApply) onEvent(msg TerraformJSONMessage) {
 		return
 	}
 	if msg.Type != tfEventText && msg.Type != "apply_progress" && msg.Message != "" {
-		a.said = append(a.said, msg.Message)
+		line := saidLine{Text: msg.Message}
+		if msg.Hook != nil && msg.Hook.Resource != nil {
+			line.Address = msg.Hook.Resource.Addr
+		}
+		a.said = append(a.said, line)
 	}
 	if msg.Hook == nil || msg.Hook.Resource == nil {
 		return
@@ -704,6 +793,7 @@ func (a *planApply) onEvent(msg TerraformJSONMessage) {
 			a.failed = append(a.failed, appliedResource{address, started})
 		} else {
 			a.done++
+			a.changed[address] = a.changed[address] || started != "delete"
 		}
 	default:
 		return
@@ -714,31 +804,40 @@ func (a *planApply) onEvent(msg TerraformJSONMessage) {
 }
 
 // learnSecrets makes the run mask the secrets of the state as it is after the
-// apply. known is false when no state can be read that has them: there is none,
-// it is the one from before the apply, or Terraform did not get to store it.
-func (a *planApply) learnSecrets(ctx context.Context, run tfRun) (state []byte, known bool) {
-	texts := [][]byte{}
-	if data, read, err := readTerraformStateObject(ctx, a.p.Env); err == nil {
-		state = data
-		changed := read.Exists != a.before.Exists || read.Serial != a.before.Serial || read.Lineage != a.before.Lineage
-		known = read.Exists && !read.Empty && changed && run.ExitCode >= 0 && !slices.ContainsFunc(run.Errors, isStateNotSaved)
-		texts = append(texts, data)
+// apply, and finds the resources whose new ones are in no state.
+func (a *planApply) learnSecrets(ctx context.Context, run tfRun) (state []byte) {
+	a.unsaved = map[string]bool{}
+	for address := range a.newSecrets {
+		a.unsaved[address] = true
 	}
-	switch data, err := os.ReadFile(filepath.Join(a.p.Dir, "errored.tfstate")); {
-	case err == nil:
-		state, known = data, true
-		texts = append(texts, data)
-	case !errors.Is(err, fs.ErrNotExist):
-		known = false
-	}
-	for _, text := range texts {
-		secrets, err := secretsOfState(text)
+	// last: data is the state that Terraform had at its end.
+	learn := func(data []byte, last bool) {
+		secrets, err := secretsOfState(data)
 		if err != nil {
-			return nil, false
+			return
 		}
+		inState, err := terraformStateAddresses(data)
+		if err != nil {
+			return
+		}
+		state = data
 		a.r.mask.add(secrets)
+		for address, created := range a.newSecrets {
+			// The state had an object that is only changed before, with its old
+			// values.
+			if inState[address] && (created || last && a.changed[address]) {
+				delete(a.unsaved, address)
+			}
+		}
 	}
-	return state, known
+	if data, read, err := readTerraformStateObject(ctx, a.p.Env); err == nil {
+		changed := read.Exists != a.before.Exists || read.Serial != a.before.Serial || read.Lineage != a.before.Lineage
+		learn(data, changed && run.ExitCode >= 0 && !slices.ContainsFunc(run.Errors, isStateNotSaved))
+	}
+	if data, err := os.ReadFile(filepath.Join(a.p.Dir, "errored.tfstate")); err == nil {
+		learn(data, true)
+	}
+	return state
 }
 
 // recordQuiet records the imports and releases that the new state shows.
@@ -758,10 +857,9 @@ func (a *planApply) recordQuiet(state []byte) {
 }
 
 // failure is the error of an apply that did not succeed: Terraform's message,
-// what it failed on and what was done before that. withheld stands for the
-// message when nobody may see it.
-func (a *planApply) failure(ctx context.Context, run tfRun, withheld string, err error) error {
-	err = terraformFailure(ctx, a.r, a.p, "apply", run, withheld, err)
+// what it failed on and what was done before that.
+func (a *planApply) failure(ctx context.Context, run tfRun, left leftOut, err error) error {
+	err = terraformFailure(ctx, a.r, a.p, "apply", run, left, err)
 	var known *toolError
 	if !errors.As(err, &known) || known.Code != codeTerraformFailed {
 		return err
@@ -778,8 +876,8 @@ func (a *planApply) failure(ctx context.Context, run tfRun, withheld string, err
 		known.Details["unfinished"] = a.changes(unfinished)
 	}
 	known.NextStep = "What was applied stays. Correct the cause that Terraform names. " + planAgain(a.r.info()) + " It shows what is left."
-	if withheld != "" {
-		known.NextStep = "What was applied stays. A person has to read the cause in Terraform's output, which the message names. After it is corrected: " + planAgain(a.r.info())
+	if left.note != "" {
+		known.NextStep = "What was applied stays. A person has to read what is left out in Terraform's output, as the message says. After every cause is corrected: " + planAgain(a.r.info())
 	}
 	owner := ""
 	if n := normalizeNeon(a.p.Env.Neon); n != nil {
@@ -837,7 +935,7 @@ func failureText(run tfRun) string {
 		lines = append(lines, strings.TrimSpace(strings.TrimRight(d.Summary, ". ")+". "+strings.TrimSpace(d.Detail)))
 	}
 	if len(lines) == 0 {
-		if tail := strings.TrimSpace(lastLines(run.Stderr, 12)); tail != "" {
+		if tail := strings.TrimSpace(lastLines(withoutCredentials(run.Stderr), 12)); tail != "" {
 			lines = append(lines, tail)
 		} else if run.ExitCode < 0 {
 			lines = append(lines, "it was ended by a signal")
@@ -862,9 +960,8 @@ func isStateNotSaved(d DiagnosticInfo) bool {
 }
 
 // terraformFailure is the error for a Terraform command that failed. err is
-// what running it returned. withheld, when set, stands for every text that
-// Terraform wrote.
-func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command string, run tfRun, withheld string, err error) error {
+// what running it returned.
+func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command string, run tfRun, left leftOut, err error) error {
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
 		return err // it did not run, or was not started after a cancel request
@@ -885,17 +982,15 @@ func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command
 	}):
 		err := awsToolError(p.Env, errors.New(text))
 		var login *toolError
-		if withheld != "" && errors.As(err, &login) {
-			login.Message = "Terraform could not log in to AWS. " + withheld
+		if left.note != "" && errors.As(err, &login) {
+			login.Message = "Terraform could not log in to AWS. " + left.note
 		}
 		return err
 	}
-	errs := run.Errors
-	if withheld != "" {
-		text, errs = withheld, withoutTexts(errs)
-	}
+	errs := left.diagnostics(run.Errors)
+	text = cutText(r.mask.text(stripAnsiEscapeCodes(left.text(run))), failureMessageChars)
 	e := &toolError{Code: codeTerraformFailed, Details: map[string]interface{}{},
-		Message: fmt.Sprintf("terraform %s failed: %s", command, cutText(r.mask.text(stripAnsiEscapeCodes(text)), failureMessageChars))}
+		Message: fmt.Sprintf("terraform %s failed: %s", command, left.withNote(text))}
 	shown := []runDiagnostic{}
 	for _, d := range errs[:min(len(errs), diagnosticsShown)] {
 		shown = append(shown, r.shownDiagnostic(d))
@@ -1215,10 +1310,13 @@ func (t *terraformSecrets) module(m planModuleValues) {
 }
 
 // maskPlan makes the run mask the secrets in the output of terraform show
-// -json. makesSecrets reports a plan whose apply creates sensitive values.
-func (r *runHandle) maskPlan(data []byte) (makesSecrets bool, err error) {
+// -json. newSecrets are the resources that get sensitive values which only the
+// apply makes, true for one that the plan creates.
+func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]bool, err error) {
 	type change struct {
-		Change struct {
+		Address string `json:"address"`
+		Change  struct {
+			Actions         []string    `json:"actions"`
 			Before          interface{} `json:"before"`
 			After           interface{} `json:"after"`
 			BeforeSensitive interface{} `json:"before_sensitive"`
@@ -1249,8 +1347,9 @@ func (r *runHandle) maskPlan(data []byte) (makesSecrets bool, err error) {
 		OutputChanges   map[string]json.RawMessage `json:"output_changes"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return false, errors.New("Terraform's description of the plan is not valid JSON")
+		return nil, errors.New("Terraform's description of the plan is not valid JSON")
 	}
+	newSecrets = map[string]bool{}
 	var t terraformSecrets
 	for name, v := range doc.Variables {
 		if doc.Configuration.RootModule.Variables[name].Sensitive {
@@ -1262,18 +1361,20 @@ func (r *runHandle) maskPlan(data []byte) (makesSecrets bool, err error) {
 	for _, c := range slices.Concat(doc.ResourceChanges, doc.ResourceDrift) {
 		t.resource(c.Change.Before, c.Change.BeforeSensitive)
 		t.resource(c.Change.After, c.Change.AfterSensitive)
-		makesSecrets = makesSecrets || bothTrue(c.Change.AfterUnknown, c.Change.AfterSensitive)
+		if action := classifyActions(c.Change.Actions); action != planNone && bothTrue(c.Change.AfterUnknown, c.Change.AfterSensitive) {
+			newSecrets[c.Address] = action == planCreate
+		}
 	}
 	for name, raw := range doc.OutputChanges {
 		var c change
 		if err := json.Unmarshal(raw, &c.Change); err != nil {
-			return false, errors.New("Terraform's description of the plan has an output that is not valid")
+			return nil, errors.New("Terraform's description of the plan has an output that is not valid")
 		}
 		t.marked(name, c.Change.Before, c.Change.BeforeSensitive)
 		t.marked(name, c.Change.After, c.Change.AfterSensitive)
 	}
 	r.mask.add(t.all())
-	return makesSecrets, nil
+	return newSecrets, nil
 }
 
 // bothTrue reports a place that two masks of the same value both mark.

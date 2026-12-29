@@ -38,7 +38,8 @@ const (
 	runsKept     = 20
 	planLifetime = 24 * time.Hour
 	// unmaskedOutputKept is how long a person can read output that could not be
-	// masked. It goes at the next run after that.
+	// masked. It is deleted at the first cleanup after that: when a run of its
+	// environment or the server starts.
 	unmaskedOutputKept = 24 * time.Hour
 	runPollInterval    = 100 * time.Millisecond
 	// runStartGrace is how long a run may take from its creation until its
@@ -894,13 +895,17 @@ func (s *runStore) cancel(id string) (st runState, requested bool, err error) {
 	return st, true, err
 }
 
-// prepareRunsDir creates the directory of the runs, makes git ignore it, and
-// refuses to go on when git already tracks something in it.
-func (s *runStore) prepareRunsDir(ctx context.Context) error {
+// prepareRunsDir makes the directory of the runs ready for files that hold
+// secrets.
+func (s *runStore) prepareRunsDir(ctx context.Context) error { return s.preparePrivateDir(ctx, "runs") }
+
+// preparePrivateDir creates the directory name in .meroku, makes git ignore it,
+// and refuses to go on when git already tracks something in it.
+func (s *runStore) preparePrivateDir(ctx context.Context, name string) error {
 	if _, err := ensureMerokuDir(s.root); err != nil {
 		return err
 	}
-	dir := s.runsDir()
+	dir, shown := filepath.Join(s.root, ".meroku", name), ".meroku/"+name
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("creating %s: %w", dir, err)
 	}
@@ -916,7 +921,7 @@ func (s *runStore) prepareRunsDir(ctx context.Context) error {
 
 	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
-	cmd := exec.CommandContext(ctx, "git", "ls-files", "--", ".meroku/runs")
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "--", shown)
 	cmd.Dir = s.root
 	cmd.Env = childEnv()
 	out, err := cmd.Output()
@@ -930,8 +935,8 @@ func (s *runStore) prepareRunsDir(ctx context.Context) error {
 	if files := strings.Fields(string(out)); len(files) > 0 {
 		return &toolError{
 			Code:     codeRunsDirTracked,
-			Message:  fmt.Sprintf("git tracks %d file(s) in .meroku/runs, where meroku keeps plans that hold secrets", len(files)),
-			NextStep: "A person has to run this in the project directory and commit the result: git rm -r --cached .meroku/runs",
+			Message:  fmt.Sprintf("git tracks %d file(s) in %s, where meroku keeps files that hold secrets", len(files), shown),
+			NextStep: "A person has to run this in the project directory and commit the result: git rm -r --cached " + shown,
 		}
 	}
 	return nil
@@ -1046,15 +1051,18 @@ func runFileExists(dir, name string) bool {
 	return err == nil
 }
 
+const unmaskedDirName = "unmasked"
+
 // unmaskedOutputPath is where the output of Terraform goes that run id could not
 // mask. It is not with the runs, whose files are for tools to read.
 func (s *runStore) unmaskedOutputPath(id string) string {
-	return filepath.Join(s.root, ".meroku", "unmasked", id+".log")
+	return filepath.Join(s.root, ".meroku", unmaskedDirName, id+".log")
 }
 
 // keepUnmaskedOutput keeps Terraform's raw output of run id for a person to
-// read, and returns its path from the project directory.
-func (s *runStore) keepUnmaskedOutput(id string) (string, error) {
+// read, and returns its path from the project directory. It keeps nothing where
+// git could take it.
+func (s *runStore) keepUnmaskedOutput(ctx context.Context, id string) (string, error) {
 	dir, err := s.dir(id)
 	if err != nil {
 		return "", err
@@ -1067,13 +1075,10 @@ func (s *runStore) keepUnmaskedOutput(id string) (string, error) {
 		}
 		output = append(output, data...)
 	}
-	if _, err := ensureMerokuDir(s.root); err != nil {
+	if err := s.preparePrivateDir(ctx, unmaskedDirName); err != nil {
 		return "", err
 	}
 	path := s.unmaskedOutputPath(id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
 	if err := writePrivateFile(path, output); err != nil {
 		return "", err
 	}

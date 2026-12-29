@@ -52,7 +52,8 @@ var (
 type planUpload struct {
 	Address   string
 	Attribute string
-	// Path is absolute, or seen from the working directory of this process.
+	// Path is absolute, or seen from the working directory of this process. It
+	// is empty when only the apply knows it.
 	Path string
 	// Sensitive: the plan marks the path so, and nothing may show it.
 	Sensitive bool
@@ -61,6 +62,8 @@ type planUpload struct {
 	Sent bool
 	// Built: something in the plan can build the file before it is sent.
 	Built bool
+	// Archived: a data source has written the file while the plan was made.
+	Archived bool
 	// Hash is the hash of the content that the plan has, or nil.
 	Hash []byte
 }
@@ -85,6 +88,44 @@ type plannedUploadChange struct {
 		BeforeSensitive interface{}            `json:"before_sensitive"`
 		AfterSensitive  interface{}            `json:"after_sensitive"`
 	} `json:"change"`
+}
+
+// archivesOf adds the archives that data sources of m have written, by path.
+// The value is the hash of the content, or nil.
+func (m plannedModule) archivesOf(dir string, out map[string][]byte) {
+	for _, r := range m.Resources {
+		path, _ := r.Values["output_path"].(string)
+		if r.Mode != "data" || r.Type != "archive_file" || path == "" {
+			continue
+		}
+		sum, _ := r.Values["output_base64sha256"].(string)
+		out[uploadPath(dir, path)] = contentHash(sum, []int{sha256.Size})
+	}
+	for _, child := range m.ChildModules {
+		child.archivesOf(dir, out)
+	}
+}
+
+type plannedModule struct {
+	Resources []struct {
+		Mode   string                 `json:"mode"`
+		Type   string                 `json:"type"`
+		Values map[string]interface{} `json:"values"`
+	} `json:"resources"`
+	ChildModules []plannedModule `json:"child_modules"`
+}
+
+// uploadPath is path as the AWS provider finds it when Terraform runs in dir.
+func uploadPath(dir, path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[1:])
+		}
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(dir, path)
 }
 
 type configuredModule struct {
@@ -122,12 +163,23 @@ func uploadsOfPlan(dir string, data []byte) ([]planUpload, error) {
 		Configuration   struct {
 			RootModule configuredModule `json:"root_module"`
 		} `json:"configuration"`
+		PlannedValues struct {
+			RootModule plannedModule `json:"root_module"`
+		} `json:"planned_values"`
+		PriorState struct {
+			Values struct {
+				RootModule plannedModule `json:"root_module"`
+			} `json:"values"`
+		} `json:"prior_state"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, errors.New("Terraform's description of the plan is not valid JSON")
 	}
 	provisioned := map[string]bool{}
 	doc.Configuration.RootModule.provisioned("", provisioned)
+	archives := map[string][]byte{}
+	doc.PriorState.Values.RootModule.archivesOf(dir, archives)
+	doc.PlannedValues.RootModule.archivesOf(dir, archives)
 
 	var out []planUpload
 	for _, rc := range doc.ResourceChanges {
@@ -135,8 +187,13 @@ func uploadsOfPlan(dir string, data []byte) ([]planUpload, error) {
 		if !ok {
 			continue
 		}
-		if !filepath.IsAbs(u.Path) {
-			u.Path = filepath.Join(dir, u.Path)
+		if u.Path == "" {
+			out = append(out, u)
+			continue
+		}
+		u.Path = uploadPath(dir, u.Path)
+		if sum, ok := archives[u.Path]; ok {
+			u.Archived, u.Hash = true, sum
 		}
 		for _, other := range doc.ResourceChanges {
 			if _, uploads := uploadKinds[other.Type]; !uploads && other.canBuild(dir, u.Path, provisioned) {
@@ -152,7 +209,7 @@ func uploadsOfPlan(dir string, data []byte) ([]planUpload, error) {
 func uploadOf(rc plannedUploadChange) (planUpload, bool) {
 	kind, uploads := uploadKinds[rc.Type]
 	path, _ := rc.Change.After[kind.path].(string)
-	if !uploads || path == "" {
+	if !uploads || path == "" && rc.Change.AfterUnknown[kind.path] != true {
 		return planUpload{}, false
 	}
 	u := planUpload{Address: rc.Address, Attribute: kind.path, Path: path}
@@ -213,13 +270,8 @@ func (rc plannedUploadChange) canBuild(dir, path string, provisioned map[string]
 		}
 	}
 	for _, v := range rc.Change.After {
-		if text, ok := v.(string); ok && text != "" {
-			if !filepath.IsAbs(text) {
-				text = filepath.Join(dir, text)
-			}
-			if filepath.Clean(text) == filepath.Clean(path) {
-				return true
-			}
+		if text, ok := v.(string); ok && text != "" && uploadPath(dir, text) == path {
+			return true
 		}
 	}
 	return false
@@ -292,8 +344,8 @@ func (in *planInputs) addUpload(key, path string) (fileDigests, error) {
 
 // addUploads adds the files that the plan uploads. before is what was there when
 // Terraform started to plan, at since. replaced are the files that somebody
-// changed after the plan had read them: the plan has the hash of another
-// content.
+// changed after that: the plan has no hash of them, or the one of another
+// content. What the plan itself writes is not replaced.
 //
 // A hash that never was the one of the content looks the same, because a module
 // may use the attribute for a checksum of its own. So a file that did not
@@ -319,14 +371,14 @@ func (in *planInputs) addUploads(root string, uploads []planUpload, before planI
 			}
 			continue
 		}
-		if u.Hash == nil || string(digests[len(u.Hash)]) == string(u.Hash) {
+		if u.Hash == nil && (u.Built || u.Archived) || u.Hash != nil && string(digests[len(u.Hash)]) == string(u.Hash) {
 			continue
 		}
 		if was := before.sumAt(key); was != "" {
 			if was == hex.EncodeToString(digests[sha256.Size]) {
 				continue
 			}
-		} else if info, err := os.Stat(u.Path); err == nil && info.ModTime().Before(since.Add(-mtimeSlack)) {
+		} else if info, err := os.Stat(u.Path); err == nil && !writtenSince(info.ModTime(), since) {
 			continue
 		}
 		replaced = append(replaced, shown)
@@ -334,8 +386,14 @@ func (in *planInputs) addUploads(root string, uploads []planUpload, before planI
 	return replaced, nil
 }
 
-// mtimeSlack covers file systems that keep times in seconds.
-const mtimeSlack = 2 * time.Second
+// writtenSince reports a file with the time modified that was written at since
+// or later. A file system that keeps whole seconds rounds the time down.
+func writtenSince(modified, since time.Time) bool {
+	if modified.Nanosecond() == 0 {
+		since = since.Truncate(time.Second)
+	}
+	return !modified.Before(since)
+}
 
 func missingUploadError(u planUpload, shown string) *toolError {
 	e := &toolError{Code: codeValidationFailed,

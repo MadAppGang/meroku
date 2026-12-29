@@ -51,6 +51,9 @@ type fakeAWS struct {
 	buckets  []string
 	tables   []string
 	calls    []string
+	// create answers CreateTable, and called hears of every table call.
+	create func(w http.ResponseWriter, table string)
+	called func(operation string)
 }
 
 var reAccessKey = regexp.MustCompile(`Credential=([^/]+)/`)
@@ -72,6 +75,9 @@ func (a *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		key = m[1]
 	}
 	target := r.Header.Get("X-Amz-Target")
+	if _, operation, ok := strings.Cut(target, "."); ok && a.called != nil {
+		a.called(operation)
+	}
 	switch {
 	case strings.Contains(string(body), "Action=GetCallerIdentity"):
 		a.calls = append(a.calls, "GetCallerIdentity "+key)
@@ -91,6 +97,10 @@ func (a *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fmt.Fprintf(w, `{"Table":{"TableName":%q,"TableStatus":"ACTIVE"}}`, in.TableName)
+	case strings.HasSuffix(target, ".CreateTable") && a.create != nil:
+		var in struct{ TableName string }
+		_ = json.Unmarshal(body, &in)
+		a.create(w, in.TableName)
 	case r.Method == http.MethodGet && r.URL.Path == "/":
 		var list strings.Builder
 		for _, b := range a.buckets {

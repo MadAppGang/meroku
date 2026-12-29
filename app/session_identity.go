@@ -220,8 +220,9 @@ func needsAWSLogin(err error) bool { return isAWSLoginExpired(err) || credential
 // quotedCredentials starts the part of an AWS error that repeats credentials.
 // The SDK quotes all that a credential_process printed when it cannot parse it.
 // A service that refuses a signature can quote the request it expected, and the
-// session token is one of its headers.
-var quotedCredentials = regexp.MustCompile(`(?s)(parse failed of process output:|The Canonical String for this request).*`)
+// session token is one of its headers. Terraform wraps long lines, and can put
+// a frame before each.
+var quotedCredentials = regexp.MustCompile(`(?s)(parse[\s│]+failed[\s│]+of[\s│]+process[\s│]+output:|The[\s│]+Canonical[\s│]+String[\s│]+for[\s│]+this[\s│]+request).*`)
 
 // withoutCredentials is the text of an AWS error with no credentials in it.
 // Where the quoted part ends is not known, so the rest of the text goes too.

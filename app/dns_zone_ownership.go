@@ -41,7 +41,10 @@ type hostedZone struct {
 type stateZone struct {
 	Known  bool
 	ZoneID string
-	Err    error
+	// Delegates: the state has the record of module.dns_delegation in the root
+	// zone.
+	Delegates bool
+	Err       error
 }
 
 // zoneChoice is the zone the pre-flight checks and what must happen to state
@@ -245,7 +248,11 @@ var stateZoneLookup = func(e Env) stateZone {
 	if err != nil {
 		return stateZone{Err: err}
 	}
-	return stateZone{Known: true, ZoneID: id}
+	addresses, err := terraformStateAddresses(data)
+	if err != nil {
+		return stateZone{Err: err}
+	}
+	return stateZone{Known: true, ZoneID: id, Delegates: addresses[delegationRecordAddress]}
 }
 
 // zoneIDOfState is the ID of the zone at address in a state document, or "" when
@@ -302,7 +309,7 @@ func terraformStateZone(e Env) stateZone {
 	if m == nil {
 		return stateZone{}
 	}
-	return stateZone{Known: true, ZoneID: m[1]}
+	return stateZone{Known: true, ZoneID: m[1], Delegates: stateHasAddress(list, delegationRecordAddress)}
 }
 
 func stateHasAddress(list, address string) bool {

@@ -62,8 +62,8 @@ const (
 	// checks instead of creating another one.
 	dnsPlanAdopt
 
-	// dnsPlanApplyCreates - module.dns_delegation creates the zone and its
-	// delegation. Normal apply, with nothing to do before it.
+	// dnsPlanApplyCreates - module.dns_delegation creates the delegation, and the
+	// zone if there is none yet. Normal apply, with nothing to do before it.
 	dnsPlanApplyCreates
 )
 
@@ -252,6 +252,9 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	}
 	var zoneID string
 	var zoneNS []string
+	// applyDelegates: the zone is the one of module.dns_delegation, and the state
+	// does not have the record in the root zone, so the apply creates that record.
+	applyDelegates := false
 	switch {
 	case len(zones) == 0:
 	case owner == zoneLookedUp:
@@ -263,7 +266,8 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 		if owner == zoneOfDelegation {
 			choose = chooseDelegatedZone
 		}
-		choice := choose(stateZoneLookup(e), zones, delegatedNS)
+		state := stateZoneLookup(e)
+		choice := choose(state, zones, delegatedNS)
 		if choice.Blocked != "" {
 			res.Plan = dnsPlanMissingZone
 			res.Reason = choice.Blocked
@@ -271,6 +275,7 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 		}
 		zoneID, zoneNS = choice.Zone.ID, choice.Zone.Nameservers
 		res.StrayZones = choice.Strays
+		applyDelegates = owner == zoneOfDelegation && state.ZoneID != "" && state.ZoneID == zoneID && !state.Delegates
 		if choice.Adopt {
 			res.ZoneID, res.ZoneNameservers = zoneID, zoneNS
 			res.Plan = dnsPlanAdopt
@@ -327,19 +332,24 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	// TTL allows. Where we know which zone should carry the record, read that
 	// zone instead — the deploy is about to spend twenty minutes on a certificate
 	// that depends on the answer being true rather than merely cached.
+	notInParent := "" // the reason, when the parent zone has no record at all
 	if profile, ok := cachedParentProfile(res.ParentDomain); ok && res.ParentDomain != "" {
 		if parentZoneID, _, zErr := findHostedZoneByName(ctx, profile, res.ParentDomain); zErr == nil && parentZoneID != "" {
 			if check, cErr := verifyDelegationInParentZone(ctx, profile, parentZoneID, res.ZoneName, zoneNS); cErr == nil && !(check.Present && check.Matches) {
-				res.Plan = dnsPlanBlocked
 				res.Reason = describeDelegationCheck(check, res.ZoneName, res.ParentDomain)
-				return res, nil
+				if check.Present || !applyDelegates {
+					res.Plan = dnsPlanBlocked
+					return res, nil
+				}
+				notInParent = res.Reason
 			}
 		}
 	}
 
 	// The registry's own delegation, read without a resolver cache (directly, or
 	// over RDAP where port 53 is intercepted), outranks a resolver's answer.
-	if registryNS, rErr := delegationLookup(res.ZoneName); rErr == nil && len(registryNS) > 0 {
+	registryNS, rErr := delegationLookup(res.ZoneName)
+	if rErr == nil && len(registryNS) > 0 {
 		switch {
 		case !nameserverSetsMatch(zoneNS, registryNS):
 			res.Plan = dnsPlanBlocked
@@ -362,6 +372,17 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	}
 
 	switch {
+	// No answer is no proof: the record can point to another zone.
+	case applyDelegates && len(res.PublicNameservers) == 0 && len(registryNS) == 0 && (rErr == nil || notInParent != ""):
+		res.Plan = dnsPlanApplyCreates
+		res.Reason = fmt.Sprintf(
+			"zone %s (%s) is not delegated yet, and the apply adds the delegation to the root zone %s",
+			res.ZoneName, zoneID, e.Domain.RootZoneID)
+
+	case notInParent != "":
+		res.Plan = dnsPlanBlocked
+		res.Reason = notInParent
+
 	case nameserverSetsMatch(zoneNS, res.PublicNameservers):
 		res.Plan = dnsPlanNormal
 		res.Reason = fmt.Sprintf("zone %s is delegated to this account's Route53 zone %s", res.ZoneName, zoneID)
@@ -405,7 +426,11 @@ func describeDNSPlan(res dnsPreflightResult) string {
 		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
 		return b.String()
 	case dnsPlanApplyCreates:
-		b.WriteString("🌐 DNS: the apply creates the zone and its delegation\n")
+		if res.ZoneID == "" {
+			b.WriteString("🌐 DNS: the apply creates the zone and its delegation\n")
+		} else {
+			b.WriteString("🌐 DNS: the apply creates the delegation of the zone\n")
+		}
 		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
 		return b.String()
 	case dnsPlanNormal:

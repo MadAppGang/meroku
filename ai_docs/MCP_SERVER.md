@@ -375,13 +375,15 @@ as the YAML did here:
 | `plan_file` | The saved plan itself |
 
 The YAML is checked for the last time right before the first change, and nothing of meroku can save it until Terraform
-has started. A setting saved after that belongs to the next plan. If Terraform does not start, the plan can be used
-again.
+has started. A setting saved after that belongs to the next plan. If Terraform does not start, or AWS refuses to create
+the first part of the state backend, nothing was changed and the plan can be used again.
 
 A file to upload must be there when the plan is made, unless the plan itself builds it. A missing one makes `plan`
-fail with `validation_failed`, and `details` names the resource and the attribute. When the plan has a hash of the
-content, such as `source_code_hash` or `etag`, a file that was replaced while the plan ran makes it `plan_stale`.
-Where Terraform marks the path as sensitive, answers name the attribute instead of the path.
+fail with `validation_failed`, and `details` names the resource and the attribute. A file that was replaced while the
+plan ran makes it `plan_stale`, unless the plan itself writes it. When only the apply knows the path, the plan has the
+warning `not_checked` with the name of the resource, because meroku cannot check that file. Where Terraform marks the
+path as sensitive, answers name the attribute instead of the path. A path that starts with `~/` is in your home
+directory, as for the AWS provider.
 
 Call `plan` again and show the person the new plan, because it can differ from the one they agreed to.
 
@@ -465,10 +467,13 @@ out of Git. The server refuses to start a run with `runs_dir_tracked` if Git alr
 environment the last 20 runs are kept.
 
 `worker.log` gets the output of `terraform init` and `plan` when they have ended, because a secret can go over several
-lines. An apply that fails before it stores the state can quote a secret that meroku does not know. Then the answers and
-`worker.log` leave out what the provider wrote and keep the resources and the counts, and the message names the file in
-`unmasked/` with the whole output. It is for a person: it can hold secrets, only your user can read it, and meroku
-deletes it after a day.
+lines. An error of an apply can quote a new secret that meroku does not know, because the state does not have it: the
+password of a database that could not be created, for example. Answers and `worker.log` then say `(left out)` for the
+errors of that resource, and for those that name no resource. The errors of other resources stay, such as an
+`AccessDenied` for a bucket. The message names the file in `unmasked/` with the whole output. It is for a person: it can
+hold secrets, only your user can read it, and a `.gitignore` keeps it out of Git. If Git already tracks files there, the
+output is not kept, and the message says so. meroku deletes the file once it is a day old, but only when the next plan,
+deploy or destroy of the environment or the MCP server starts. Delete it yourself if you want it gone earlier.
 
 ### Locks
 
@@ -593,8 +598,9 @@ Keep real secrets in SSM Parameter Store, where the YAML does not hold them:
 
 ## Limits
 
-- **The visual web editor can undo an agent's change.** It saves the whole file and does not tell the server which
-  version it read. A page that was open before the change overwrites it on the next save, so reload the page first. A
+- **The visual web editor and an agent can change the same setting.** The page tells the server which version of the
+  file it read. When the file has changed since, it loads the file again and saves its own change on top. If both
+  changed the same value or the same list, the agent's change stays, and the page says that its own was not saved. A
   save there that removes settings with comments makes a backup. The page then shows a notice with the comments and the
   path of the backup until it is closed.
 - **Windows:** `deploy` and `destroy` answer `unsupported_platform`. The other tools work, `plan` included.
@@ -603,6 +609,8 @@ Keep real secrets in SSM Parameter Store, where the YAML does not hold them:
 - **Custom modules:** a file that a module reads from outside `infrastructure/`, `custom/` and `env/<env>/` can
   change without making a plan stale, unless the plan names it as an upload of a Lambda function, a Lambda layer or an
   S3 object.
+- **Files to upload:** a file that is replaced between the last check of a deploy and the moment when Terraform's
+  provider reads it is uploaded as it is then, and meroku cannot prevent that.
 - **File names:** an environment is a `.yaml` file in the project directory or in `project/`. A `.yml` file is
   listed with a problem and not read.
 

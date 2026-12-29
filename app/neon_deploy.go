@@ -101,7 +101,7 @@ func terraformOutputRunner(ctx context.Context, purpose tfPurpose, dir string, a
 		if len(args) > 0 {
 			name += " " + args[0]
 		}
-		if tail := strings.TrimSpace(lastLines(stderr.String(), 8)); tail != "" {
+		if tail := strings.TrimSpace(lastLines(withoutCredentials(stderr.String()), 8)); tail != "" {
 			return out, fmt.Errorf("%s: %w\n%s", name, err, redactSecrets(tail))
 		}
 		return out, fmt.Errorf("%s: %w", name, err)

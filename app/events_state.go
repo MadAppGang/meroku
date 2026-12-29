@@ -86,7 +86,7 @@ func pullTerraformState(ctx context.Context, dir, profile, region string) ([]byt
 	if err != nil {
 		// Enough lines to keep the "Error:" line of a diagnostic with its
 		// source excerpt and detail.
-		if tail := strings.TrimSpace(lastLines(stderr.String(), 20)); tail != "" {
+		if tail := strings.TrimSpace(lastLines(withoutCredentials(stderr.String()), 20)); tail != "" {
 			return nil, fmt.Errorf("terraform state pull: %w\n%s", err, redactSecrets(tail))
 		}
 		return nil, fmt.Errorf("terraform state pull: %w", err)

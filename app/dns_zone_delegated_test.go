@@ -106,6 +106,53 @@ func TestPreflightOfADelegatedSubdomain(t *testing.T) {
 	}
 }
 
+// An apply that stopped between the zone and its record in the root zone can be
+// repeated, because the next one writes the record.
+func TestPreflightOfAZoneThatIsNotDelegatedYet(t *testing.T) {
+	existingZone(t)
+	public := publicNSLookup
+	t.Cleanup(func() { publicNSLookup = public })
+	none := func(string) ([]string, error) { return nil, nil }
+	fails := func(string) ([]string, error) { return nil, errors.New("no answer") }
+	another := func(string) ([]string, error) { return zoneB.Nameservers, nil }
+
+	record := `{"module":"module.dns_delegation","mode":"managed","type":"aws_route53_record","name":"delegation_ns","instances":[{"attributes":{}}]}`
+	withRecord := strings.Replace(stateWithDelegatedZone(zoneA.ID), `"resources":[`, `"resources":[`+record+",", 1)
+	e := Env{Env: "dev", AWSProfile: "example-dev", Domain: domainOf(t, ", root_zone_id: ZROOT, root_account_id: \"000000000000\"")}
+	own := Env{Env: "dev", AWSProfile: "example-dev", Domain: domainOf(t, "")}
+	for _, test := range []struct {
+		name             string
+		env              Env
+		state            string
+		registry, public func(string) ([]string, error)
+		plan             dnsPlan
+	}{
+		{"no delegation", e, stateWithDelegatedZone(zoneA.ID), none, fails, dnsPlanApplyCreates},
+		{"the state has the record", e, withRecord, none, fails, dnsPlanBlocked},
+		{"delegated to another zone", e, stateWithDelegatedZone(zoneA.ID), another, another, dnsPlanBlocked},
+		{"resolvers know another zone", e, stateWithDelegatedZone(zoneA.ID), none, another, dnsPlanBlocked},
+		{"nobody answers", e, stateWithDelegatedZone(zoneA.ID), fails, fails, dnsPlanBlocked},
+		{"a zone of module.domain", own, stateWithZone(zoneA.ID), none, fails, dnsPlanBlocked},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			readsState(t, test.state, nil)
+			delegationLookup, publicNSLookup = test.registry, test.public
+			res, err := checkDNSPreflight(t.Context(), test.env)
+			if err != nil || res.Plan != test.plan {
+				t.Fatalf("%s: %+v, %v", res.Plan, res, err)
+			}
+			_, due, err := (&preparedEnv{Name: "dev", Env: test.env}).dnsStage(t.Context())
+			if due || (err == nil) != (test.plan == dnsPlanApplyCreates) {
+				t.Errorf("stage %t, %v", due, err)
+			}
+			if test.plan == dnsPlanApplyCreates && !strings.Contains(describeDNSPreflight(res), "adds the delegation to the root zone ZROOT") {
+				t.Errorf("the reason does not say what happens: %s", describeDNSPreflight(res))
+			}
+		})
+	}
+}
+
 // An initialised environment is asked through Terraform.
 func TestDelegatedZoneInTheStateOfTerraform(t *testing.T) {
 	p := newJobsProject(t, map[string]any{"resources": []map[string]any{

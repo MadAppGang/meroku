@@ -20,6 +20,10 @@ const zoneTargetAddress = "module.domain.aws_route53_zone.domain[0]"
 // with its delegation, before the certificate.
 const delegatedZoneAddress = "module.dns_delegation.aws_route53_zone.subdomain"
 
+// delegationRecordAddress is the address of the record in the root zone that
+// delegates to that zone.
+const delegationRecordAddress = "module.dns_delegation.aws_route53_record.delegation_ns"
+
 // apexNSTargetAddress is the record that republishes the new zone's own NS set
 // at a 300s TTL instead of the 172800s Route53 creates it with.
 //

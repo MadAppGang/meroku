@@ -26,6 +26,9 @@ func TestDependentSettingsThatDeploy(t *testing.T) {
 		"a topic beside main.tf": {
 			yaml: "extensions: {sqs_queues: [{name: work, sns_subscriptions: [orders]}]}",
 			file: "env/dev/topics.tf", text: "resource \"aws_sns_topic\" \"ext_orders\" {\n  name = \"orders\"\n}\n"},
+		"a topic beside main.tf in JSON": {
+			yaml: "extensions: {sqs_queues: [{name: work, sns_subscriptions: [orders]}]}",
+			file: "env/dev/topics.tf.json", text: `{"resource": {"aws_sns_topic": {"ext_orders": {"name": "orders"}}}}`},
 		"a domain module of custom Terraform": {
 			yaml: "cloudfront_distributions: [{name: web, enabled: true, domain_aliases: [www.example.com], " + origins + "}]",
 			file: "custom/terraform/dev/domain.tf", text: "module \"domain\" {\n  source = \"./zone\"\n}\n"},
@@ -54,8 +57,9 @@ func TestDependentSettingsThatDeploy(t *testing.T) {
 	}
 }
 
-// A zone without its id is refused when a record goes into it, and a topic that
-// only an older main.tf declares is not there.
+// A zone without its id is refused when a record goes into it. A topic that only
+// an older main.tf declares is not there, and neither is one in a JSON file of
+// custom/terraform, which generate does not read.
 func TestDependentSettingsThatCannotDeploy(t *testing.T) {
 	const web = "cloudfront_distributions: [{name: web, enabled: true, domain_aliases: [www.example.net], additional_zones: [{domain: example.net}], " +
 		"origins: [{name: a, type: custom, domain_name: example.org}]}]"
@@ -66,6 +70,12 @@ func TestDependentSettingsThatCannotDeploy(t *testing.T) {
 	} {
 		writeDevYAML(t, fmt.Sprintf(minimalEnvYAML, CurrentSchemaVersion)+yaml+"\n")
 		if err := os.WriteFile("env/dev/main.tf", []byte("resource \"aws_sns_topic\" \"ext_5\" {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll("custom/terraform/dev", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("custom/terraform/dev/topics.tf.json", []byte(`{"resource": {"aws_sns_topic": {"ext_5": {}}}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		envMap, err := loadEnvToMap("dev.yaml")

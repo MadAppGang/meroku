@@ -44,7 +44,8 @@ type tfLine struct {
 type tfRun struct {
 	// ExitCode is -1 when the child did not start or was killed by a signal.
 	ExitCode int
-	// Output is the end of stdout and stderr, as lines in order of arrival.
+	// Output is the end of stdout and stderr, as lines in order of arrival. It
+	// and Stderr stop where Terraform quotes credentials.
 	Output []string
 	// Stderr is the end of stderr, as written.
 	Stderr string
@@ -304,13 +305,14 @@ func runTerraformChild(ctx context.Context, purpose tfPurpose, dir string, args 
 	}
 
 	var mu sync.Mutex
+	var both, onlyErr outputTail
 	lines := func(stderr bool) *lineSplitter {
 		return &lineSplitter{emit: func(text string) {
 			mu.Lock()
 			defer mu.Unlock()
-			run.Output = append(run.Output, text)
-			if over := len(run.Output) - tfRunOutputLines; over > 0 {
-				run.Output = append([]string(nil), run.Output[over:]...)
+			both.add(text)
+			if stderr {
+				onlyErr.add(text)
 			}
 			if onLine != nil {
 				onLine(tfLine{Text: text, Stderr: stderr})
@@ -351,7 +353,10 @@ func runTerraformChild(ctx context.Context, purpose tfPurpose, dir string, args 
 	}
 	outLines.flush()
 	errLines.flush()
-	run.Stderr = errTail.String()
+	run.Output, run.Stderr = both.lines, errTail.String()
+	if onlyErr.ended {
+		run.Stderr = strings.Join(onlyErr.lines, "\n")
+	}
 	run.ExitCode = cmd.ProcessState.ExitCode()
 	if cmd.ProcessState.Success() {
 		// Wait also reports a context that ended while the child was already
@@ -368,6 +373,30 @@ func interruptProcess(p *os.Process) error {
 		return p.Kill()
 	}
 	return p.Signal(os.Interrupt)
+}
+
+// outputTail is the last lines of an output, without credentials. It looks at
+// every line, because the text that shows that credentials follow can be further
+// up than the lines that are kept. Where they end is not known, so the output
+// ends there.
+type outputTail struct {
+	lines []string
+	ended bool
+}
+
+func (t *outputTail) add(line string) {
+	if t.ended {
+		return
+	}
+	t.lines = append(t.lines, line)
+	from := max(0, len(t.lines)-2) // the text can be wrapped
+	last := strings.Join(t.lines[from:], "\n")
+	if clean := withoutCredentials(last); clean != last {
+		t.lines, t.ended = append(t.lines[:from], strings.Split(clean, "\n")...), true
+	}
+	if over := len(t.lines) - tfRunOutputLines; over > 0 {
+		t.lines = append([]string(nil), t.lines[over:]...)
+	}
 }
 
 // lineSplitter is an io.Writer that calls emit for each complete line, of any

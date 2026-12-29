@@ -65,10 +65,17 @@ func checkDynamoDBTableForEnvWithRetry(env Env, isRetry bool) error {
 // createDynamoDBLockTable creates env's state lock table and waits until it
 // can be used.
 func createDynamoDBLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
-	client := dynamodb.NewFromConfig(cfg)
+	if err := requestLockTable(ctx, cfg, env, out); err != nil {
+		return err
+	}
+	return waitForLockTable(ctx, cfg, env, out)
+}
+
+// requestLockTable has AWS begin to create env's state lock table.
+func requestLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
 	fmt.Fprintf(out, "📝 Creating DynamoDB lock table: %s\n", env.StateLockTable)
 
-	_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
+	_, err := dynamodb.NewFromConfig(cfg).CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName:   aws.String(env.StateLockTable),
 		BillingMode: types.BillingModePayPerRequest, // On-demand pricing
 		KeySchema: []types.KeySchemaElement{
@@ -110,13 +117,16 @@ func createDynamoDBLockTable(ctx context.Context, cfg aws.Config, env Env, out i
 	if err != nil {
 		return fmt.Errorf("failed to create DynamoDB table %s: %w", env.StateLockTable, err)
 	}
+	return nil
+}
 
-	// Wait for table to become active
+// waitForLockTable waits up to a minute until env's state lock table is active.
+func waitForLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
 	fmt.Fprintf(out, "⏳ Waiting for table to become active...\n")
-	waiter := dynamodb.NewTableExistsWaiter(client)
-	err = waiter.Wait(ctx, &dynamodb.DescribeTableInput{
+	waiter := dynamodb.NewTableExistsWaiter(dynamodb.NewFromConfig(cfg))
+	err := waiter.Wait(ctx, &dynamodb.DescribeTableInput{
 		TableName: aws.String(env.StateLockTable),
-	}, 60*time.Second) // Wait up to 60 seconds
+	}, 60*time.Second)
 
 	if err != nil {
 		return fmt.Errorf("timeout waiting for DynamoDB table %s to become active: %v", env.StateLockTable, err)
