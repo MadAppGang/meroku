@@ -76,7 +76,7 @@ export function rolloutCommand(
 	config: YamlInfrastructureConfig,
 	service: string,
 ): string {
-	return `aws ecs update-service --cluster ${config.project}_cluster_${config.env} --service ${service} --task-definition ${service}`;
+	return `aws ecs update-service --cluster ${config.project}_cluster_${config.env} --service ${service} --task-definition ${service} --force-new-deployment`;
 }
 
 /** Why a service cannot do without API Gateway, or null when it can. */

@@ -387,7 +387,8 @@ deploy, for example:
 
 ```
 aws ecs update-service --cluster <project>_cluster_<env> \
-  --service <project>_service_<env> --task-definition <project>_service_<env>
+  --service <project>_service_<env> --task-definition <project>_service_<env> \
+  --force-new-deployment
 ```
 
 A family name without a revision means its latest active one. Forwarding image

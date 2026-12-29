@@ -171,7 +171,7 @@ test("Workflow examples roll out the newest version without the deploy function"
 		await expect(page.getByText(/No workflow example is shown/)).toBeVisible();
 		await expect(
 			page.getByText(
-				"aws ecs update-service --cluster myapp_cluster_dev --service myapp_service_dev --task-definition myapp_service_dev",
+				"aws ecs update-service --cluster myapp_cluster_dev --service myapp_service_dev --task-definition myapp_service_dev --force-new-deployment",
 			),
 		).toBeVisible();
 		await expect(workflow).toHaveCount(0);
