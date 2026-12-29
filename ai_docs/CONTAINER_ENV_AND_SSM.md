@@ -48,6 +48,18 @@ the **upper-cased last segment** of the parameter name:
 
 `/dev/myapp/orders/database_url` reaches the container as `DATABASE_URL`.
 
+Terraform finds these parameters by reading the path, normally while it plans. A
+parameter that another module writes in the same apply would be missed then:
+the password of a new database (`modules/postgres`,
+`/<env>/<project>/backend/pg_database_password`) or a Neon `database_url`
+(`modules/neon_ssm`). So `env/main.hbs` passes `modules/workloads` a token for
+each of them in `ssm_dependencies`: the parameter's name and version. While the
+version is not known yet, only the read of that one workload's path waits until
+the parameter is written, and the task definition of the same apply has the
+secret. For a parameter that does not change, the token is known and the read
+happens at plan. A parameter that something outside Terraform writes is found by
+the next plan.
+
 A parameter's value is read when a task starts. Changing it needs no Terraform
 apply and no new task-definition revision. Restart the tasks (force a new
 deployment) and they get the new value.
@@ -107,3 +119,5 @@ deleting the parameter is possible.
 - `go test ./app/ -run TestReservedEnv`
 - `terraform -chdir=modules/env_secret_check test`
 - `terraform -chdir=modules/workloads test -filter=tests/env_secret_collision.tftest.hcl`
+- `terraform -chdir=modules/workloads test -filter=tests/ssm_dependencies.tftest.hcl` and
+  `go test ./app/ -run TestSSMDependencies`: a parameter that is written in the same apply
