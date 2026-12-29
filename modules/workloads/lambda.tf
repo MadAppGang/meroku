@@ -10,6 +10,11 @@
 # provider during Create/Update.
 
 locals {
+  # Everything in this file that belongs to the function is created only while this is
+  # true. module.ci_identifiers and the locals are not gated: they create nothing, and
+  # ecr_events.tf reads them to forward image pushes to other accounts.
+  deploy_function_enabled = !var.remove_deploy_function
+
   ci_lambda_src_dir   = "${path.module}/ci_lambda"
   ci_lambda_build_dir = "${path.module}/ci_lambda/.build/${var.env}"
   ci_lambda_zip       = "${path.module}/ci_lambda/.build/${var.env}/ci_lambda.zip"
@@ -69,6 +74,8 @@ locals {
 }
 
 resource "null_resource" "build_ci_lambda" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   triggers = {
     src       = local.ci_lambda_src_sha
     goos      = local.ci_lambda_goos
@@ -202,6 +209,8 @@ module "ci_identifiers" {
 # ============================================================================
 
 data "aws_iam_policy_document" "lambda_deploy_assume_role" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement {
     effect = "Allow"
 
@@ -215,10 +224,12 @@ data "aws_iam_policy_document" "lambda_deploy_assume_role" {
 }
 
 resource "aws_iam_role" "lambda_deploy_iam" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   # IAM role names are account-global: a second meroku project deployed into the
   # same AWS account collides unless the name carries ${var.project}.
   name               = module.naming.names["lambda_deploy_role"]
-  assume_role_policy = data.aws_iam_policy_document.lambda_deploy_assume_role.json
+  assume_role_policy = data.aws_iam_policy_document.lambda_deploy_assume_role[0].json
 
   tags = {
     Name        = module.naming.names["lambda_deploy_role"]
@@ -231,7 +242,9 @@ resource "aws_iam_role" "lambda_deploy_iam" {
 
 
 resource "aws_iam_role_policy_attachment" "lambda_basic_esecution" {
-  role       = aws_iam_role.lambda_deploy_iam.name
+  count = local.deploy_function_enabled ? 1 : 0
+
+  role       = aws_iam_role.lambda_deploy_iam[0].name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
@@ -240,6 +253,8 @@ resource "aws_iam_role_policy_attachment" "lambda_basic_esecution" {
 # "/aws/lambda/<function_name>" or the Lambda writes to an untracked group —
 # so this name and aws_lambda_function.lambda_deploy.function_name move together.
 resource "aws_cloudwatch_log_group" "lambda_deploy" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   name              = "/aws/lambda/${var.project}_ci_lambda_${var.env}"
   retention_in_days = coalesce(var.log_retention_days, 7)
 
@@ -258,10 +273,12 @@ resource "aws_cloudwatch_log_group" "lambda_deploy" {
 
 # Lambda function names are account+region-global — see the log group above.
 resource "aws_lambda_function" "lambda_deploy" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   filename      = local.ci_lambda_zip
   function_name = module.naming.names["ci_lambda"]
   handler       = "bootstrap"
-  role          = aws_iam_role.lambda_deploy_iam.arn
+  role          = aws_iam_role.lambda_deploy_iam[0].arn
   runtime       = "provided.al2"
   architectures = [local.ci_lambda_goarch]
 
@@ -277,7 +294,7 @@ resource "aws_lambda_function" "lambda_deploy" {
   # on the first apply of an environment. The maps used to provide that edge
   # as environment variables; they no longer appear there, so this line is the
   # only one that does. boundary/lambdatf_guard_test.go asserts it.
-  source_code_hash = sha1("${null_resource.build_ci_lambda.triggers.src}:${null_resource.build_ci_lambda.triggers.targets}")
+  source_code_hash = sha1("${null_resource.build_ci_lambda[0].triggers.src}:${null_resource.build_ci_lambda[0].triggers.targets}")
 
   # Disable KMS encryption for environment variables
   kms_key_arn = null
@@ -336,6 +353,8 @@ resource "aws_lambda_function" "lambda_deploy" {
 
 
 data "aws_iam_policy_document" "lambda_ecs" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   # ecs:ListTaskDefinitions is deliberately absent: the Lambda hands ECS a bare
   # family name and lets ECS resolve the latest ACTIVE revision.
   statement {
@@ -374,10 +393,12 @@ data "aws_iam_policy_document" "lambda_ecs" {
 }
 
 resource "aws_iam_policy" "lambda_ecs" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   # IAM policy names are account-global. ("Dev" in the old name was a misnomer —
   # it was applied to every environment.)
   name   = "LambdaECSPolicy_${var.project}_${var.env}"
-  policy = data.aws_iam_policy_document.lambda_ecs.json
+  policy = data.aws_iam_policy_document.lambda_ecs[0].json
 
   tags = {
     Name        = "LambdaECSPolicy_${var.project}_${var.env}"
@@ -389,12 +410,16 @@ resource "aws_iam_policy" "lambda_ecs" {
 }
 
 resource "aws_iam_role_policy_attachment" "lambda_ecs" {
-  role       = aws_iam_role.lambda_deploy_iam.name
-  policy_arn = aws_iam_policy.lambda_ecs.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  role       = aws_iam_role.lambda_deploy_iam[0].name
+  policy_arn = aws_iam_policy.lambda_ecs[0].arn
 }
 
 # KMS policy for decrypting environment variables
 data "aws_iam_policy_document" "lambda_kms" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement {
     effect = "Allow"
     actions = [
@@ -406,9 +431,11 @@ data "aws_iam_policy_document" "lambda_kms" {
 }
 
 resource "aws_iam_policy" "lambda_kms" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   # IAM policy names are account-global.
   name   = "LambdaKMSPolicy_${var.project}_${var.env}"
-  policy = data.aws_iam_policy_document.lambda_kms.json
+  policy = data.aws_iam_policy_document.lambda_kms[0].json
 
   tags = {
     Name        = "LambdaKMSPolicy_${var.project}_${var.env}"
@@ -420,8 +447,10 @@ resource "aws_iam_policy" "lambda_kms" {
 }
 
 resource "aws_iam_role_policy_attachment" "lambda_kms" {
-  role       = aws_iam_role.lambda_deploy_iam.name
-  policy_arn = aws_iam_policy.lambda_kms.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  role       = aws_iam_role.lambda_deploy_iam[0].name
+  policy_arn = aws_iam_policy.lambda_kms[0].arn
 }
 
 # ============================================================================
@@ -587,7 +616,7 @@ resource "aws_cloudwatch_event_rule" "ci_ecr_push" {
   # No repositories in this account (ecr_strategy = "cross_account" with no
   # locally built services) means no ECR event can ever fire, and an empty
   # repository-name list is not a valid pattern.
-  count = length(local.ci_ecr_repos) > 0 ? 1 : 0
+  count = local.deploy_function_enabled && length(local.ci_ecr_repos) > 0 ? 1 : 0
 
   name          = module.naming.names["ci_ecr_rule"]
   description   = "CI/CD: image pushed to a repository this project deploys from"
@@ -627,19 +656,19 @@ resource "aws_cloudwatch_event_rule" "ci_ecr_push" {
 }
 
 resource "aws_cloudwatch_event_target" "ci_ecr_push" {
-  count = length(local.ci_ecr_repos) > 0 ? 1 : 0
+  count = local.deploy_function_enabled && length(local.ci_ecr_repos) > 0 ? 1 : 0
 
   rule      = aws_cloudwatch_event_rule.ci_ecr_push[0].name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "ci_ecr_push" {
-  count = length(local.ci_ecr_repos) > 0 ? 1 : 0
+  count = local.deploy_function_enabled && length(local.ci_ecr_repos) > 0 ? 1 : 0
 
   statement_id  = "AllowEventBridgeECR"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.ci_ecr_push[0].arn
 }
@@ -648,6 +677,8 @@ resource "aws_lambda_permission" "ci_ecr_push" {
 # service ARNs is what stops a second project in the same account producing
 # Slack noise here.
 resource "aws_cloudwatch_event_rule" "ci_ecs_state" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   name        = module.naming.names["ci_ecs_rule"]
   description = "CI/CD: ECS deployment state changes for this cluster"
   event_pattern = jsonencode({
@@ -666,20 +697,26 @@ resource "aws_cloudwatch_event_rule" "ci_ecs_state" {
 }
 
 resource "aws_cloudwatch_event_target" "ci_ecs_state" {
-  rule      = aws_cloudwatch_event_rule.ci_ecs_state.name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  rule      = aws_cloudwatch_event_rule.ci_ecs_state[0].name
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "ci_ecs_state" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement_id  = "AllowEventBridgeECS"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.ci_ecs_state.arn
+  source_arn    = aws_cloudwatch_event_rule.ci_ecs_state[0].arn
 }
 
 resource "aws_cloudwatch_event_rule" "ci_ssm_change" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   name        = module.naming.names["ci_ssm_rule"]
   description = "CI/CD: SSM parameter changes under this project's path"
   event_pattern = jsonencode({
@@ -726,17 +763,21 @@ resource "aws_cloudwatch_event_rule" "ci_ssm_change" {
 }
 
 resource "aws_cloudwatch_event_target" "ci_ssm_change" {
-  rule      = aws_cloudwatch_event_rule.ci_ssm_change.name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  rule      = aws_cloudwatch_event_rule.ci_ssm_change[0].name
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "ci_ssm_change" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement_id  = "AllowEventBridgeSSM"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.ci_ssm_change.arn
+  source_arn    = aws_cloudwatch_event_rule.ci_ssm_change[0].arn
 }
 
 # Manual deploys on an environment-scoped source carry NO detail filter,
@@ -751,6 +792,8 @@ resource "aws_lambda_permission" "ci_ssm_change" {
 # here in the first place. Cross-project separation for a legacy payload is the
 # handler's project check, which can only act on fields the payload carries.
 resource "aws_cloudwatch_event_rule" "ci_manual_deploy" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   name        = module.naming.names["ci_manual_rule"]
   description = "CI/CD: manual deployment triggers on an environment-scoped source"
   event_pattern = jsonencode({
@@ -768,17 +811,21 @@ resource "aws_cloudwatch_event_rule" "ci_manual_deploy" {
 }
 
 resource "aws_cloudwatch_event_target" "ci_manual_deploy" {
-  rule      = aws_cloudwatch_event_rule.ci_manual_deploy.name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  rule      = aws_cloudwatch_event_rule.ci_manual_deploy[0].name
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "ci_manual_deploy" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement_id  = "AllowEventBridgeManual"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.ci_manual_deploy.arn
+  source_arn    = aws_cloudwatch_event_rule.ci_manual_deploy[0].arn
 }
 
 # Manual deploys on an environment-agnostic source DO carry a detail filter —
@@ -792,6 +839,8 @@ resource "aws_lambda_permission" "ci_manual_deploy" {
 # cannot be filtered without breaking existing pipelines, and this one cannot be
 # left unfiltered without recreating the defect.
 resource "aws_cloudwatch_event_rule" "ci_manual_deploy_global" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   name        = module.naming.names["ci_manual_global_rule"]
   description = "CI/CD: manual deployment triggers on an environment-agnostic source, scoped by detail"
   event_pattern = jsonencode({
@@ -813,17 +862,21 @@ resource "aws_cloudwatch_event_rule" "ci_manual_deploy_global" {
 }
 
 resource "aws_cloudwatch_event_target" "ci_manual_deploy_global" {
-  rule      = aws_cloudwatch_event_rule.ci_manual_deploy_global.name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  count = local.deploy_function_enabled ? 1 : 0
+
+  rule      = aws_cloudwatch_event_rule.ci_manual_deploy_global[0].name
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "ci_manual_deploy_global" {
+  count = local.deploy_function_enabled ? 1 : 0
+
   statement_id  = "AllowEventBridgeManualGlobal"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.ci_manual_deploy_global.arn
+  source_arn    = aws_cloudwatch_event_rule.ci_manual_deploy_global[0].arn
 }
 
 # ============================================================================
@@ -835,7 +888,7 @@ resource "aws_lambda_permission" "ci_manual_deploy_global" {
 # rule at all and could never trigger anything.
 
 resource "aws_cloudwatch_event_rule" "s3_env_file_change_rule" {
-  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file }
+  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file if local.deploy_function_enabled }
 
   # Account+region-global, and PutRule is an upsert — so two projects declaring
   # the same bucket/key silently shared one rule. The name is derived from the
@@ -865,15 +918,15 @@ resource "aws_cloudwatch_event_rule" "s3_env_file_change_rule" {
 }
 
 resource "aws_cloudwatch_event_target" "lambda_target" {
-  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file }
+  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file if local.deploy_function_enabled }
 
   rule      = aws_cloudwatch_event_rule.s3_env_file_change_rule[each.key].name
-  target_id = aws_lambda_function.lambda_deploy.function_name
-  arn       = aws_lambda_function.lambda_deploy.arn
+  target_id = aws_lambda_function.lambda_deploy[0].function_name
+  arn       = aws_lambda_function.lambda_deploy[0].arn
 }
 
 resource "aws_lambda_permission" "allow_eventbridge" {
-  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file }
+  for_each = { for file in local.all_env_files_s3 : "${file.bucket}-${file.key}" => file if local.deploy_function_enabled }
 
   # AddPermission caps StatementId at 100 characters. each.key is
   # "${bucket}-${key}", which is unbounded: a 35-char bucket plus a 44-char
@@ -887,7 +940,7 @@ resource "aws_lambda_permission" "allow_eventbridge" {
   # the digest is hex.
   statement_id  = "AllowEventBridgeS3_${module.naming.names["s3_env_rule_${each.key}"]}"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.s3_env_file_change_rule[each.key].arn
 }
@@ -1011,4 +1064,117 @@ locals {
     ECR_REPO_MAP       = jsonencode(module.ci_identifiers.ecr_repo_ids)
     SSM_SERVICE_MAP    = jsonencode(module.ci_identifiers.ssm_prefix_ids)
   })
+}
+
+# ============================================================================
+# CI Lambda — moved addresses
+# ============================================================================
+#
+# These resources gained count when remove_deploy_function was added; the moved blocks
+# keep each environment's existing, unindexed object instead of replacing it. Keep them
+# for as long as any environment may still hold the unindexed address.
+
+moved {
+  from = null_resource.build_ci_lambda
+  to   = null_resource.build_ci_lambda[0]
+}
+
+moved {
+  from = aws_iam_role.lambda_deploy_iam
+  to   = aws_iam_role.lambda_deploy_iam[0]
+}
+
+moved {
+  from = aws_iam_role_policy_attachment.lambda_basic_esecution
+  to   = aws_iam_role_policy_attachment.lambda_basic_esecution[0]
+}
+
+moved {
+  from = aws_cloudwatch_log_group.lambda_deploy
+  to   = aws_cloudwatch_log_group.lambda_deploy[0]
+}
+
+moved {
+  from = aws_lambda_function.lambda_deploy
+  to   = aws_lambda_function.lambda_deploy[0]
+}
+
+moved {
+  from = aws_iam_policy.lambda_ecs
+  to   = aws_iam_policy.lambda_ecs[0]
+}
+
+moved {
+  from = aws_iam_role_policy_attachment.lambda_ecs
+  to   = aws_iam_role_policy_attachment.lambda_ecs[0]
+}
+
+moved {
+  from = aws_iam_policy.lambda_kms
+  to   = aws_iam_policy.lambda_kms[0]
+}
+
+moved {
+  from = aws_iam_role_policy_attachment.lambda_kms
+  to   = aws_iam_role_policy_attachment.lambda_kms[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_rule.ci_ecs_state
+  to   = aws_cloudwatch_event_rule.ci_ecs_state[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_target.ci_ecs_state
+  to   = aws_cloudwatch_event_target.ci_ecs_state[0]
+}
+
+moved {
+  from = aws_lambda_permission.ci_ecs_state
+  to   = aws_lambda_permission.ci_ecs_state[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_rule.ci_ssm_change
+  to   = aws_cloudwatch_event_rule.ci_ssm_change[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_target.ci_ssm_change
+  to   = aws_cloudwatch_event_target.ci_ssm_change[0]
+}
+
+moved {
+  from = aws_lambda_permission.ci_ssm_change
+  to   = aws_lambda_permission.ci_ssm_change[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_rule.ci_manual_deploy
+  to   = aws_cloudwatch_event_rule.ci_manual_deploy[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_target.ci_manual_deploy
+  to   = aws_cloudwatch_event_target.ci_manual_deploy[0]
+}
+
+moved {
+  from = aws_lambda_permission.ci_manual_deploy
+  to   = aws_lambda_permission.ci_manual_deploy[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_rule.ci_manual_deploy_global
+  to   = aws_cloudwatch_event_rule.ci_manual_deploy_global[0]
+}
+
+moved {
+  from = aws_cloudwatch_event_target.ci_manual_deploy_global
+  to   = aws_cloudwatch_event_target.ci_manual_deploy_global[0]
+}
+
+moved {
+  from = aws_lambda_permission.ci_manual_deploy_global
+  to   = aws_lambda_permission.ci_manual_deploy_global[0]
 }

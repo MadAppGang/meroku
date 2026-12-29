@@ -24,6 +24,9 @@ const (
 // validateALBConfigMap, which returns early with the ALB off, and the remove
 // check must run exactly then.
 //
+// With the ALB off as well, the API has no public address from meroku. That is
+// allowed for a project with a gateway of its own, and recorded as a warning.
+//
 // ssl_policy, deregistration_delay and the grace period are not refused while the
 // ALB is off: modules/workloads ignores them there, and an operator may set them
 // before turning the ALB on.
@@ -60,11 +63,21 @@ func validateALBSettingsConfigMap(envMap map[string]interface{}) error {
 
 	if raw, present := alb["remove_api_gateway"]; present && raw != nil {
 		remove, isBool := raw.(bool)
+		enabled := alb["enabled"]
+		_, enabledIsBool := enabled.(bool)
 		if !isBool {
 			problems = append(problems, fmt.Sprintf(
 				"alb: remove_api_gateway is %v; it must be true or false", raw))
+		} else if remove && enabled != nil && !enabledIsBool {
+			// The template renders any non-empty string as on, "false" too, so
+			// whether the ALB takes over is not known.
+			problems = append(problems, fmt.Sprintf(
+				"alb.enabled is %q; with alb.remove_api_gateway on it must be true or false, without quotes", fmt.Sprint(enabled)))
 		} else if remove {
-			problems = append(problems, removeAPIGatewayProblems(envMap, alb)...)
+			problems = append(problems, removeAPIGatewayProblems(envMap)...)
+			if apiHasNoIngress(envMap) {
+				addGenerateWarning(envMap, apiNoPublicAddressWarning())
+			}
 		}
 	}
 
@@ -74,15 +87,37 @@ func validateALBSettingsConfigMap(envMap map[string]interface{}) error {
 	return nil
 }
 
+// apiHasNoIngress reports whether meroku creates neither an API Gateway nor a
+// load balancer.
+func apiHasNoIngress(envMap map[string]interface{}) bool {
+	alb, _ := yamlSubMap(envMap, "alb")
+	remove, _ := alb["remove_api_gateway"].(bool)
+	enabled, _ := alb["enabled"].(bool)
+	return remove && !enabled
+}
+
+// apiNoPublicAddressWarning is the warning for an environment without an API
+// Gateway and without a load balancer.
+func apiNoPublicAddressWarning() ConfigWarning {
+	return ConfigWarning{
+		Code:  warnCodeAPINoPublicAddress,
+		Item:  envItem(),
+		Title: "the API has no public address from meroku",
+		Detail: "alb.remove_api_gateway is true and the load balancer is off, so meroku creates\n" +
+			"neither an API Gateway nor a load balancer. The API has no public address from meroku.\n\n" +
+			"If this environment served its API through the load balancer, that address is gone\n" +
+			"with the next deploy.\n\n" +
+			"Turn the load balancer on (alb.enabled: true), or remove alb.remove_api_gateway,\n" +
+			"unless the project has a gateway of its own.",
+		Docs: docsLink("ai_docs/ALB_SETTINGS.md#with-the-load-balancer-off"),
+	}
+}
+
 // removeAPIGatewayProblems lists what still needs API Gateway when
 // alb.remove_api_gateway is true.
-func removeAPIGatewayProblems(envMap, alb map[string]interface{}) []string {
+func removeAPIGatewayProblems(envMap map[string]interface{}) []string {
 	var problems []string
-
-	if enabled, _ := alb["enabled"].(bool); !enabled {
-		problems = append(problems,
-			"alb: remove_api_gateway needs alb.enabled: true. With the ALB off, API Gateway is the only way in. Turn the ALB on, or remove the key")
-	}
+	noIngress := apiHasNoIngress(envMap)
 
 	if services, ok := envMap["services"].([]interface{}); ok {
 		for i, raw := range services {
@@ -90,16 +125,25 @@ func removeAPIGatewayProblems(envMap, alb map[string]interface{}) []string {
 			if !ok {
 				continue
 			}
-			if access, _ := service["network_access"].(string); access != NetworkAccessFullOpen {
-				continue
-			}
 			name, _ := service["name"].(string)
 			if name == "" {
 				name = fmt.Sprintf("#%d", i+1)
 			}
-			problems = append(problems, fmt.Sprintf(
-				"service '%s': network_access: full_open always has an API Gateway route, so alb.remove_api_gateway cannot be on. Set network_access: public, which serves it from the ALB",
-				name))
+			access, _ := service["network_access"].(string)
+			switch {
+			case access == NetworkAccessFullOpen && noIngress:
+				problems = append(problems, fmt.Sprintf(
+					"service '%s': network_access: full_open always has an API Gateway route, so alb.remove_api_gateway cannot be on. Set network_access: internal or none, or remove alb.remove_api_gateway",
+					name))
+			case access == NetworkAccessFullOpen:
+				problems = append(problems, fmt.Sprintf(
+					"service '%s': network_access: full_open always has an API Gateway route, so alb.remove_api_gateway cannot be on. Set network_access: public, which serves it from the ALB",
+					name))
+			case noIngress && (access == "" || access == NetworkAccessPublic):
+				problems = append(problems, fmt.Sprintf(
+					"service '%s': network_access is public, the default, but with alb.remove_api_gateway on and the ALB off nothing serves it. Set network_access: internal or none, turn on alb.enabled, or remove alb.remove_api_gateway",
+					name))
+			}
 		}
 	}
 
@@ -121,6 +165,15 @@ func removeAPIGatewayProblems(envMap, alb map[string]interface{}) []string {
 					"extensions.sns_topics '%s': its webhooks are delivered to the API Gateway URL, so alb.remove_api_gateway cannot be on. Remove the webhooks, or keep the gateway",
 					name))
 			}
+		}
+	}
+
+	if noIngress && amplifyDomainEnabled(envMap) {
+		domain, _ := yamlSubMap(envMap, "domain")
+		if prefix := scalarText(domain["api_domain_prefix"]); prefix != "" {
+			problems = append(problems, fmt.Sprintf(
+				"domain: api_domain_prefix is %q, which makes meroku create the API's address, but with alb.remove_api_gateway on and the ALB off nothing answers there. Remove domain.api_domain_prefix, turn on alb.enabled, or remove alb.remove_api_gateway",
+				prefix))
 		}
 	}
 

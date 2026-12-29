@@ -12,6 +12,7 @@ import {
 	shadowingService,
 } from "../utils/amplifyRewrites";
 import { amplifyAppHost, workloadApiHost } from "../utils/envDomain";
+import { hasPublicAddress, NO_PUBLIC_ADDRESS } from "../utils/optionalParts";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -106,6 +107,11 @@ function ruleErrors(
 		if (!rule.path && source && !source.startsWith("/")) {
 			errors.push(
 				"This source is not a path, so set the path on the workload.",
+			);
+		}
+		if (!hasPublicAddress(config)) {
+			errors.push(
+				`${NO_PUBLIC_ADDRESS} A rule cannot send requests to a workload then.`,
 			);
 		}
 		if (config.alb?.enabled && !config.domain?.enabled) {

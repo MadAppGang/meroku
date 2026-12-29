@@ -31,7 +31,7 @@ var configGroups = []struct {
 	Name configGroup
 	Keys []string
 }{
-	{groupEnvironment, []string{"is_prod", "auto_deploy", "aws_profile", "ecr_strategy", "ecr_account_id",
+	{groupEnvironment, []string{"is_prod", "auto_deploy", "remove_deploy_function", "aws_profile", "ecr_strategy", "ecr_account_id",
 		"ecr_account_region", "ecr_image_events", "ecr_trusted_accounts", "log_retention_days",
 		"manage_dns_records", "xray"}},
 	{groupNetwork, []string{"use_default_vpc", "vpc_cidr", "allow_vpc_cidr_override", "egress_strategy", "alb", "domain"}},

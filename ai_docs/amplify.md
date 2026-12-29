@@ -172,6 +172,7 @@ A rule sets exactly one of:
 | `alb.enabled: true` | `domain.enabled` (required) | `https://<api domain>` |
 | `alb.enabled: false` | `domain.enabled` and `domain.api_domain_prefix` set | `https://<api domain>` |
 | `alb.enabled: false` | otherwise | the API Gateway execute-api endpoint, with its stage |
+| `alb.enabled: false` and `alb.remove_api_gateway: true` | any | none: generate refuses a `workload` rule |
 
 `<api domain>` is `<api_domain_prefix>.<env domain>`, or the env domain itself
 when the prefix is empty. In ALB mode its alias record and certificate always
@@ -206,6 +207,9 @@ only concatenates `workload_urls[workload] + target_path`:
 - `path` is set on a `target` rule, or does not start with `/`;
 - a workload rule's `source` is not a path (a regex such as `</^...$/>`) and no `path` is set;
 - a workload rule is used with `alb.enabled: true` and `domain.enabled: false`;
+- a workload rule is used with `alb.remove_api_gateway: true` and the ALB off, because meroku
+  then creates no public address for the API. Set `target` to the URL of the project's own
+  gateway instead;
 - the resolved API host is the host of an Amplify app (`subdomain_prefix.<env domain>`
   or `custom_domain`), because the rewrite would send the app's requests back to itself;
 - a `backend` rule's target path is `/<s>`, starts with `/<s>/`, or is `/<s><*>`, where

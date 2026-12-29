@@ -37,7 +37,7 @@ export function amplifyAppHost(
  * The API host a workload rewrite targets: the API domain in ALB mode, and in
  * API Gateway mode when an API prefix is set. Null means the API Gateway
  * execute-api endpoint, which is only known after deploy and is never an
- * Amplify app's host.
+ * Amplify app's host, or no address when the gateway is removed.
  */
 export function workloadApiHost(
 	config: YamlInfrastructureConfig,

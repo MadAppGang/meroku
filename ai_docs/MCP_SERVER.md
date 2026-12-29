@@ -134,7 +134,7 @@ Each group of settings has its own tool. Send only what changes, below the same 
 
 | Tool | Top-level keys |
 |---|---|
-| `config_set_environment` | `is_prod`, `auto_deploy`, `aws_profile`, `ecr_*`, `log_retention_days`, `manage_dns_records`, `xray` |
+| `config_set_environment` | `is_prod`, `auto_deploy`, `remove_deploy_function`, `aws_profile`, `ecr_*`, `log_retention_days`, `manage_dns_records`, `xray` |
 | `config_set_network` | `use_default_vpc`, `vpc_cidr`, `allow_vpc_cidr_override`, `egress_strategy`, `alb`, `domain` |
 | `config_set_backend` | `workload` |
 | `config_set_services` | `services` |

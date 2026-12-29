@@ -11,12 +11,12 @@ locals {
   #   internal   no                no                  the VPC CIDR
   #   none       no                no                  nobody
   #
-  # API Gateway route: never while remove_api_gateway is on with the ALB
+  # API Gateway route: never while remove_api_gateway is on
   # (local.api_gateway_enabled in api_gateway.tf), whatever the value.
   #
   # "ALB rule + LB" is the listener rule and the service's load_balancer block.
   # The target group is NOT in this table: it exists for every service while
-  # enable_alb is on, whatever network_access says (MTL-359, see
+  # enable_alb is on, whatever network_access says (see
   # aws_lb_target_group.services below).
   #
   # The API Gateway column is the one that is easy to miss. The services' routes
@@ -156,7 +156,7 @@ locals {
 # local.service_bridge[k] is false and this renders today's set.
 #
 # Gated on var.enable_alb, not local.service_on_alb: the target group outlives
-# the service's time on the ALB (MTL-359). When moving a service to internal or
+# the service's time on the ALB. When moving a service to internal or
 # none deleted it in the same apply, Terraform deleted it BEFORE the
 # UpdateService that drops load_balancer, because the service's stored-state
 # dependency orders the update after the destroy. ECS then never stopped the
@@ -215,7 +215,7 @@ resource "aws_lb_target_group" "services" {
 # follows the registration with no further change, and ec2_capacity.tf's instance
 # security group opens 32768-65535 from the ALB for exactly this.
 #
-# Gated on var.enable_alb for the same reason as the "ip" group above (MTL-359).
+# Gated on var.enable_alb for the same reason as the "ip" group above.
 resource "aws_lb_target_group" "services_instance" {
   for_each = { for k, v in local.service_names : k => v if var.enable_alb && local.service_bridge[k] }
 
@@ -618,9 +618,11 @@ resource "aws_lambda_invocation" "services_revision" {
   # local.ci_service_auto_deploy (lambda.tf) is the same map that becomes
   # AUTO_DEPLOY_MAP, so what gates this resource and what the Lambda reports are
   # one derivation rather than two readings of service.auto_deploy.
-  for_each = toset([for name, enabled in local.ci_service_auto_deploy : name if enabled])
+  #
+  # Without the function there is nothing to invoke.
+  for_each = toset([for name, enabled in local.ci_service_auto_deploy : name if enabled && local.deploy_function_enabled])
 
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
 
   # The revision, not the ARN: it is the number that changes exactly when the
   # rendered content did, so an apply that re-renders identical content invokes

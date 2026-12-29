@@ -12,6 +12,11 @@ import type {
 	ServiceNetworkAccess,
 	YamlInfrastructureConfig,
 } from "../types/yamlConfig";
+import {
+	autoDeployNote,
+	gatewayCreated,
+	serviceGatewayProblem,
+} from "../utils/optionalParts";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import {
@@ -31,6 +36,7 @@ import {
 	SelectValue,
 } from "./ui/select";
 import { Separator } from "./ui/separator";
+import { StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 
 const NETWORK_ACCESS_OPTIONS: Array<{
@@ -121,6 +127,12 @@ export function ServiceProperties({
 		);
 	}
 
+	const autoDeploy = serviceConfig.auto_deploy ?? config.auto_deploy ?? false;
+	const deployNote = autoDeployNote(config, autoDeploy);
+	const gatewayProblem = gatewayCreated(config)
+		? null
+		: serviceGatewayProblem(config, serviceConfig);
+
 	return (
 		<Card className="w-full">
 			<CardHeader>
@@ -171,7 +183,8 @@ export function ServiceProperties({
 					</div>
 					<Switch
 						id={`${uid}-auto-deploy`}
-						checked={serviceConfig.auto_deploy ?? config.auto_deploy ?? false}
+						checked={autoDeploy}
+						disabled={!autoDeploy && deployNote !== null}
 						onCheckedChange={(checked) =>
 							handleServiceChange({ auto_deploy: checked })
 						}
@@ -179,7 +192,13 @@ export function ServiceProperties({
 					/>
 				</div>
 
-				{!(serviceConfig.auto_deploy ?? config.auto_deploy ?? false) && (
+				{deployNote && (
+					<StatusNote tone={deployNote.tone}>
+						<p>{deployNote.text}</p>
+					</StatusNote>
+				)}
+
+				{!autoDeploy && !deployNote && (
 					<Alert className="border-blue-600 bg-blue-900/20">
 						<Info className="h-4 w-4 text-blue-400" />
 						<AlertDescription className="text-xs text-gray-300">
@@ -229,6 +248,11 @@ export function ServiceProperties({
 						}{" "}
 						Outbound traffic is the same in every mode.
 					</p>
+					{gatewayProblem && (
+						<StatusNote tone="error">
+							<p role="alert">{gatewayProblem}</p>
+						</StatusNote>
+					)}
 				</div>
 
 				{(serviceConfig.network_access === "internal" ||

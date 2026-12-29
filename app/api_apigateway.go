@@ -88,6 +88,9 @@ func getAPIGatewayInfo(w http.ResponseWriter, r *http.Request) {
 
 	if foundAPI == nil {
 		info.Error = fmt.Sprintf("API Gateway '%s' not found. Run terraform apply first.", apiName)
+		if envConfig.ALB.RemoveAPIGateway {
+			info.Error = "This environment has no API Gateway, because alb.remove_api_gateway is true."
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(info)
 		return

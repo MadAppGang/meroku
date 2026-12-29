@@ -207,9 +207,12 @@ func TestALBSettingsRefusals(t *testing.T) {
 		want    []string
 	}{
 		{
-			name:    "remove_api_gateway with the ALB off",
-			overlay: albSettingsOverlay{alb: map[interface{}]interface{}{"enabled": false, "remove_api_gateway": true}},
-			want:    []string{"remove_api_gateway", "alb.enabled"},
+			name: "remove_api_gateway refuses a public service with the ALB off",
+			overlay: albSettingsOverlay{
+				alb:      map[interface{}]interface{}{"enabled": false, "remove_api_gateway": true},
+				services: []interface{}{albSettingsService("catalog", "public", true)},
+			},
+			want: []string{"remove_api_gateway", "catalog"},
 		},
 		{
 			name: "remove_api_gateway with an enabled full_open service",

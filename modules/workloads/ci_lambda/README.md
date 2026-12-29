@@ -55,7 +55,7 @@ says which it used: `"targets_source": "bundle"` or `"environment"`.
 To read the maps a deployed environment ships:
 
 ```
-terraform state show module.workloads.null_resource.build_ci_lambda   # the `targets` trigger
+terraform state show 'module.workloads.null_resource.build_ci_lambda[0]'   # the `targets` trigger
 # or the artifact itself
 aws lambda get-function --function-name "$FN" --query Code.Location --output text \
   | xargs curl -s -o /tmp/ci_lambda.zip && unzip -p /tmp/ci_lambda.zip targets.json
@@ -372,6 +372,30 @@ each of them twice more — an unbootable Lambda is a permanent retry storm acro
 every rule the project owns. A bad configuration serves `ignored` and logs
 `event=configuration_invalid` at ERROR on every invocation instead.
 
+## Running without the function
+
+With `remove_deploy_function: true` none of this exists: no function, role, log
+group, event rules or `aws_lambda_invocation`, and no build, so `terraform apply`
+does not need Go.
+
+**Nothing rolls out a new version to a service that already runs then.** The
+services ignore `task_definition` in Terraform, so an apply registers a new task
+definition and the service keeps running the old one. Only a service that the
+apply creates starts with the task definition of that apply. Pushing an image or
+changing an SSM parameter does nothing either. The project's own pipeline has to
+deploy. Right after an apply:
+
+```
+aws ecs update-service --cluster <project>_cluster_<env> \
+  --service <project>_service_<env> --task-definition <project>_service_<env> \
+  --force-new-deployment
+```
+
+A family name without a revision means its latest active one, even one the
+service was rolled back from. For a new image, roll out a copy of the running
+revision instead: `ai_docs/DEPLOY_FUNCTION.md` has the commands. Forwarding image
+pushes to other accounts (`modules/workloads/ecr_events.tf`) is separate and stays.
+
 ## Build
 
 Terraform builds the binary at apply time; it is never committed.
@@ -386,7 +410,7 @@ go run ./tools/mkzip -in .build/<env>/bootstrap -add .build/<env>/targets.json -
 0644.
 
 - **A Go toolchain (1.22+) is required on every machine that runs
-  `terraform apply`**, including CI runners. The provisioner pre-flights `go` and
+  `terraform apply`**, including CI runners, unless `remove_deploy_function` is on. The provisioner pre-flights `go` and
   fails with an actionable message if it is missing. It will never substitute a
   placeholder: a placeholder deploys green and then fails every invocation with
   `Runtime.InvalidEntrypoint`.

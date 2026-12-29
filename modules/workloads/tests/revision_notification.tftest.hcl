@@ -227,7 +227,7 @@ run "auto_deployable_targets_are_notified" {
   # boundary/lambdatf_guard_test.go asserts the reference exists in the text;
   # this asserts it still resolves to the same function once evaluated.
   assert {
-    condition     = aws_lambda_invocation.backend_revision[0].function_name == aws_lambda_function.lambda_deploy.function_name
+    condition     = aws_lambda_invocation.backend_revision[0].function_name == aws_lambda_function.lambda_deploy[0].function_name
     error_message = "The invocation must name aws_lambda_function.lambda_deploy through the resource. It is the only thing ordering the invocation after the ECS service on the first apply of a new environment; without it the Lambda answers ServiceNotFoundException, which retry.go classifies non-retryable and the handler reports as \"ignored\" with a nil error — a green apply that deployed nothing."
   }
 }
@@ -275,25 +275,25 @@ run "opting_out_leaves_the_target_in_every_map" {
   # expected "", and nothing compared them; a literal here would be a third place
   # for that to happen again.
   assert {
-    condition     = contains(keys(jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["ECS_SERVICE_MAP"])), jsondecode(file("${path.module}/ci_lambda/contract/contract.json")).backend_id)
-    error_message = "backend_auto_deploy = false must not remove the backend from ECS_SERVICE_MAP. The flag travels to the Lambda as data so it can say why it did nothing; removing the entry makes it say the target is unknown instead. Got: ${jsondecode(null_resource.build_ci_lambda.triggers.targets)["ECS_SERVICE_MAP"]}"
+    condition     = contains(keys(jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["ECS_SERVICE_MAP"])), jsondecode(file("${path.module}/ci_lambda/contract/contract.json")).backend_id)
+    error_message = "backend_auto_deploy = false must not remove the backend from ECS_SERVICE_MAP. The flag travels to the Lambda as data so it can say why it did nothing; removing the entry makes it say the target is unknown instead. Got: ${jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["ECS_SERVICE_MAP"]}"
   }
 
   assert {
-    condition     = jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["AUTO_DEPLOY_MAP"])[jsondecode(file("${path.module}/ci_lambda/contract/contract.json")).backend_id] == false
-    error_message = "AUTO_DEPLOY_MAP must carry the backend's policy as false, not omit the backend. config.SelfCheck asserts this map's key set against ECS_SERVICE_MAP and SCHEDULED_TASK_MAP, so an omission fails at runtime instead of quietly defaulting. Got: ${jsondecode(null_resource.build_ci_lambda.triggers.targets)["AUTO_DEPLOY_MAP"]}"
+    condition     = jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["AUTO_DEPLOY_MAP"])[jsondecode(file("${path.module}/ci_lambda/contract/contract.json")).backend_id] == false
+    error_message = "AUTO_DEPLOY_MAP must carry the backend's policy as false, not omit the backend. config.SelfCheck asserts this map's key set against ECS_SERVICE_MAP and SCHEDULED_TASK_MAP, so an omission fails at runtime instead of quietly defaulting. Got: ${jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["AUTO_DEPLOY_MAP"]}"
   }
 
   # And the same for the service that opted out, which is still in var.services
   # from the file-level variables block.
   assert {
-    condition     = jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["AUTO_DEPLOY_MAP"])["billing"] == false
-    error_message = "AUTO_DEPLOY_MAP must carry billing => false. Got: ${jsondecode(null_resource.build_ci_lambda.triggers.targets)["AUTO_DEPLOY_MAP"]}"
+    condition     = jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["AUTO_DEPLOY_MAP"])["billing"] == false
+    error_message = "AUTO_DEPLOY_MAP must carry billing => false. Got: ${jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["AUTO_DEPLOY_MAP"]}"
   }
 
   assert {
-    condition     = contains(keys(jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["ECS_SERVICE_MAP"])), "billing")
-    error_message = "billing has auto_deploy = false and must still be in ECS_SERVICE_MAP, so a push to its repository is logged as \"auto_deploy is disabled\" rather than as an unmapped repository. Got: ${jsondecode(null_resource.build_ci_lambda.triggers.targets)["ECS_SERVICE_MAP"]}"
+    condition     = contains(keys(jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["ECS_SERVICE_MAP"])), "billing")
+    error_message = "billing has auto_deploy = false and must still be in ECS_SERVICE_MAP, so a push to its repository is logged as \"auto_deploy is disabled\" rather than as an unmapped repository. Got: ${jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["ECS_SERVICE_MAP"]}"
   }
 }
 

@@ -546,9 +546,11 @@ resource "aws_lambda_invocation" "backend_revision" {
   # turning off automatic deploys in prod must not also take away the button
   # that deploys prod. Without this count an apply would therefore roll a
   # backend whose operator explicitly opted out.
-  count = var.backend_auto_deploy ? 1 : 0
+  #
+  # Without the function there is nothing to invoke.
+  count = var.backend_auto_deploy && local.deploy_function_enabled ? 1 : 0
 
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
 
   triggers = {
     revision = aws_ecs_task_definition.backend.revision

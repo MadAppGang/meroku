@@ -542,6 +542,11 @@ func validateALBConfigMap(envMap map[string]interface{}) error {
 		return nil
 	}
 
+	withoutALB := "to serve this environment through API Gateway."
+	if remove, _ := alb["remove_api_gateway"].(bool); remove {
+		withoutALB = "and remove alb.remove_api_gateway to serve this environment through API Gateway."
+	}
+
 	return errors.New(
 		"alb.enabled is true but domain.enabled is false.\n\n" +
 			"The ALB terminates TLS: port 80 redirects to 443, and the 443 listener needs the\n" +
@@ -549,7 +554,7 @@ func validateALBConfigMap(envMap map[string]interface{}) error {
 			"certificate, and AWS rejects the listener with \"A certificate must be specified\n" +
 			"for HTTPS listeners\" — part-way through the apply, once the ALB already exists.\n\n" +
 			"Either set domain.enabled: true and configure a domain, or set alb.enabled: false\n" +
-			"to serve this environment through API Gateway.")
+			withoutALB)
 }
 
 // validateUseDefaultVPCMap refuses a use_default_vpc that is not a boolean.

@@ -1,9 +1,9 @@
 locals {
-  # remove_api_gateway takes effect only with the ALB on; with the ALB off it is ignored,
-  # because the gateway is then the only ingress. Every gateway resource's count ANDs
-  # this into its own condition, so each [0] reference is safe from that resource's
-  # count alone.
-  api_gateway_enabled = !(var.enable_alb && var.remove_api_gateway)
+  # remove_api_gateway works with the ALB on or off. With the ALB off the gateway is the
+  # only ingress, so removing it leaves the backend and the services without a public
+  # address from this module. Every gateway resource's count ANDs this into its own
+  # condition, so each [0] reference is safe from that resource's count alone.
+  api_gateway_enabled = !var.remove_api_gateway
 }
 
 # The API and the backend VPC Link gained count when remove_api_gateway was added; the

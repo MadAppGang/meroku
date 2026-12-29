@@ -3,16 +3,17 @@
 # enable_alb is a single in-place UPSERT of this record: the name never stops resolving,
 # which it did when each mode had its own record and the switch was a delete then a create.
 locals {
-  # Each mode's condition exactly as it was when the two modes had separate records.
+  # With the ALB off the record points at the gateway's domain name, so it needs the
+  # gateway too.
   api_domain_record_enabled = var.api_domain != "" && (
-    var.enable_alb ? true : (var.enable_custom_domain && var.create_api_domain_record)
+    var.enable_alb ? true : (local.api_gateway_enabled && var.enable_custom_domain && var.create_api_domain_record)
   )
 }
 
 # On the API Gateway branch the record's count implies the domain name's count
-# (enable_custom_domain && !enable_alb && api_domain != ""), so [0] exists there; on the
-# ALB branch data.aws_lb.alb has count = enable_alb. A plain conditional, not try(), so the
-# reference gives Terraform the dependency edge.
+# (api_gateway_enabled && enable_custom_domain && !enable_alb && api_domain != ""), so [0]
+# exists there; on the ALB branch data.aws_lb.alb has count = enable_alb. A plain
+# conditional, not try(), so the reference gives Terraform the dependency edge.
 resource "aws_route53_record" "backend" {
   count   = local.api_domain_record_enabled ? 1 : 0
   name    = var.api_domain

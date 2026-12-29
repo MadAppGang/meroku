@@ -1,6 +1,6 @@
 # ALB settings
 
-Four optional keys tune the ALB ingress path. Every one defaults to what meroku has
+Four optional keys tune how the API is reached. Every one defaults to what meroku has
 always done. An environment that sets none of them generates the same `main.tf` as
 before and plans no change. None of them needs a schema migration.
 
@@ -23,9 +23,10 @@ Absent keys render nothing into `env/<env>/main.tf`. The defaults live once, in 
 | `alb.ssl_policy` | `alb_ssl_policy` | `ELBSecurityPolicy-2016-08` | `ssl_policy` of the HTTPS listener (`aws_lb_listener.https`) |
 | `alb.deregistration_delay` | `alb_deregistration_delay` | `300` | `deregistration_delay` of every ALB target group: backend, backend_instance, services, services_instance |
 | `workload.backend_health_check_grace_period` | `backend_health_check_grace_period` | `0` | `health_check_grace_period_seconds` of `aws_ecs_service.backend`, only while the ALB is on and the value is above 0; otherwise null |
-| `alb.remove_api_gateway` | `remove_api_gateway` | `false` | With the ALB on, the API Gateway resources below are not created |
+| `alb.remove_api_gateway` | `remove_api_gateway` | `false` | The API Gateway resources below are not created, with the ALB on or off |
 
-All four change existing resources in place. None replaces a resource.
+The first three change existing resources in place. `remove_api_gateway` deletes the
+resources listed below.
 
 ## `ssl_policy`
 
@@ -54,31 +55,98 @@ not refused. It can be set before `alb.enabled` is turned on.
 
 ## `remove_api_gateway`
 
-With `alb.enabled: true` and `remove_api_gateway: true`, these are not created:
+With `remove_api_gateway: true`, whether the ALB is on or off, these are not created:
 
 - `aws_apigatewayv2_api.api_gateway` (the execute-api URL)
 - `aws_apigatewayv2_stage.backend`
 - `aws_cloudwatch_log_group.api_gateway_logs` (API Gateway access logs)
-- `aws_apigatewayv2_vpc_link.backend`
+- `aws_apigatewayv2_vpc_link.backend`, the backend's integration and route
 - every service's API Gateway VPC Link, integration and route
+- the gateway's custom domain name and its mapping
 
-The backend's Cloud Map service, the backend service's `service_registries` and the
-backend security group are not touched.
+These stay, so that a gateway of the project's own can reach the backend:
+
+- the backend's Cloud Map service, and the backend service's `service_registries`
+- the backend security group, which accepts the container port from inside the VPC
+- the `modules/workloads` outputs `backend_cloud_map_arn` and
+  `backend_workload.security_group_id`
+
+### With the load balancer off
+
+With `remove_api_gateway: true` and `alb.enabled` not true, meroku creates neither an
+API Gateway nor a load balancer. **The API has no public address from meroku.** Use this
+only when the project has a gateway of its own.
+
+**An environment that has `remove_api_gateway: true` and turns the load balancer off
+loses its API address with the next deploy.** The load balancer is deleted and no API
+Gateway takes over. To go back to API Gateway, remove `remove_api_gateway` in the same
+change.
+
+`meroku generate`, the web UI and the terminal UI's deploy show the warning
+`api_no_public_address` for as long as both are off. It does not stop the deploy.
+
+With `domain.enabled: true` and no `api_domain_prefix`, the zone and the certificates are
+still created, and a gateway of the project's own can use them
+(`local.bridge.domain_zone_id`, `local.bridge.api_certificate_arn`).
+
+### A gateway of the project's own
+
+Put it in `custom/terraform/<env>/`, for example `custom/terraform/dev/gateway.tf`:
+
+```hcl
+resource "aws_apigatewayv2_api" "own" {
+  name          = "myapp-own-dev"
+  protocol_type = "HTTP"
+}
+
+resource "aws_apigatewayv2_vpc_link" "own" {
+  name               = "myapp-own-dev"
+  subnet_ids         = local.bridge.subnet_ids
+  security_group_ids = [module.workloads.backend_workload.security_group_id]
+}
+
+resource "aws_apigatewayv2_integration" "backend" {
+  api_id             = aws_apigatewayv2_api.own.id
+  integration_type   = "HTTP_PROXY"
+  integration_method = "ANY"
+  integration_uri    = local.bridge.backend_cloud_map_arn
+  connection_type    = "VPC_LINK"
+  connection_id      = aws_apigatewayv2_vpc_link.own.id
+}
+
+resource "aws_apigatewayv2_route" "backend" {
+  api_id    = aws_apigatewayv2_api.own.id
+  route_key = "$default"
+  target    = "integrations/${aws_apigatewayv2_integration.backend.id}"
+}
+
+resource "aws_apigatewayv2_stage" "own" {
+  api_id      = aws_apigatewayv2_api.own.id
+  name        = "$default"
+  auto_deploy = true
+}
+```
 
 ### Refused at `meroku generate`
 
 | Situation | Why | Fix |
 |---|---|---|
-| `alb.enabled` is not true | With the ALB off, API Gateway is the only way in | Turn the ALB on, or remove the key |
-| A service has `network_access: full_open` | full_open always has an API Gateway route | Set the service to `network_access: public`, which serves it from the ALB |
+| A service has `network_access: full_open` | full_open always has an API Gateway route | ALB on: `network_access: public`, which serves it from the ALB. ALB off: `internal` or `none` |
+| ALB off, and a service has `network_access: public` or none set (public is the default) | Nothing serves it | `network_access: internal` or `none`, or turn the ALB on |
 | An `extensions.sns_topics[]` entry has `webhooks` | The webhooks are delivered to the API Gateway URL | Remove the webhooks, or keep the gateway |
+| ALB off, `domain.enabled: true` and `domain.api_domain_prefix` is set | The prefix makes meroku create the API's address, and nothing answers there | Remove `api_domain_prefix`, or turn the ALB on |
+| ALB off, and an `amplify_apps[].custom_rules` entry has `workload` | The rule proxies to the API's public address | Set `target` to the URL of the project's own gateway, or turn the ALB on |
+
+A value that is not `true` or `false` is refused too. With `remove_api_gateway: true` the same
+holds for `alb.enabled`, for example a quoted `"false"`.
 
 Disabled services (`enabled: false`) are not checked. The rules live in
-`app/alb_settings.go` (`validateALBSettingsConfigMap`), called from `preprocessEnvMap`.
+`app/alb_settings.go` (`validateALBSettingsConfigMap`) and, for the Amplify rules,
+`app/amplify_rewrites.go`. Both are called from `preprocessEnvMap`.
 
 Every service that existed before schema v30 was pinned to `full_open` by the v30
-migration, so most older environments must move their services to `public` first.
-That change narrows each service's security group from the internet to the ALB's
+migration, so most older environments must first move their services to `public` (ALB on)
+or `internal` (ALB off). With `public`, that change narrows each service's security group from the internet to the ALB's
 security group. Apply it on its own, before turning on `remove_api_gateway`.
 
 ### What becomes empty
@@ -89,8 +157,14 @@ With the gateway removed:
 - so are the env outputs built from them, and `api_gateway_id` in the bridge passed to
   custom modules (`app/deploy.go`).
 
-Anything that used the execute-api URL or the API id must be moved to `api_domain`
-first: an external client, a custom module, or a webhook configured outside meroku.
+Anything that used the execute-api URL must be moved first: an external client, a custom
+module, or a webhook configured outside meroku.
+
+- **ALB on:** move it to `api_domain`, which the load balancer serves.
+- **ALB off:** meroku serves no name. Move it to the project's own gateway.
+
+In both cases, Terraform code that needs an API id has to use an API of the project's own. A
+domain name does not replace an id.
 
 ### It is destructive and not cleanly reversible
 
@@ -102,7 +176,11 @@ old URL does not come back.
 
 ## The api_domain record during the switch
 
-`api_domain` is served by one Route 53 record, `aws_route53_record.backend` in
+This section is about a switch between API Gateway and the load balancer, where one of
+them serves `api_domain` before and after. With the ALB on that needs `domain.enabled`,
+with API Gateway also `domain.api_domain_prefix`.
+
+`api_domain` is then served by one Route 53 record, `aws_route53_record.backend` in
 `modules/workloads/domain.tf`, in both ingress modes. Only its alias target differs:
 API Gateway's custom domain with the ALB off, the ALB with it on. Flipping
 `alb.enabled` is therefore one in-place UPSERT of that record, and the name keeps
@@ -116,6 +194,10 @@ During the switch from API Gateway to the ALB, Terraform may delete the API Gate
 custom domain before it updates the record. For those seconds the record still
 exists but points at a domain that no longer answers. This is a short window of
 errors, not a name that fails to resolve.
+
+With `remove_api_gateway: true`, turning the ALB off deletes the record instead, because
+nothing is left to serve the name. Move clients to the project's own gateway before that
+deploy.
 
 ## Address changes and `moved` blocks
 

@@ -173,10 +173,10 @@ run "ci_lambda_environment_stays_far_below_the_4kb_limit" {
 
   assert {
     condition = sum([
-      for k, v in aws_lambda_function.lambda_deploy.environment[0].variables :
+      for k, v in aws_lambda_function.lambda_deploy[0].environment[0].variables :
       length(k) + length(v)
     ]) < 2048
-    error_message = "The CI Lambda's environment measures ${sum([for k, v in aws_lambda_function.lambda_deploy.environment[0].variables : length(k) + length(v)])} bytes with 40 services and 5 scheduled tasks; it must stay under 2048 (Lambda refuses more than 4096 at apply). Per-target data does not belong in environment variables."
+    error_message = "The CI Lambda's environment measures ${sum([for k, v in aws_lambda_function.lambda_deploy[0].environment[0].variables : length(k) + length(v)])} bytes with 40 services and 5 scheduled tasks; it must stay under 2048 (Lambda refuses more than 4096 at apply). Per-target data does not belong in environment variables."
   }
 }
 
@@ -188,25 +188,25 @@ run "the_maps_travel_in_the_build_trigger" {
   command = plan
 
   assert {
-    condition = sort(keys(jsondecode(null_resource.build_ci_lambda.triggers.targets))) == sort([
+    condition = sort(keys(jsondecode(null_resource.build_ci_lambda[0].triggers.targets))) == sort([
       "ECS_SERVICE_MAP", "SCHEDULED_TASK_MAP", "S3_SERVICE_MAP",
       "AUTO_DEPLOY_MAP", "ECR_REPO_MAP", "SSM_SERVICE_MAP",
     ])
-    error_message = "targets.json must carry exactly the six per-target maps config.Load reads. Got: ${jsonencode(keys(jsondecode(null_resource.build_ci_lambda.triggers.targets)))}"
+    error_message = "targets.json must carry exactly the six per-target maps config.Load reads. Got: ${jsonencode(keys(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)))}"
   }
 
   assert {
-    condition     = length(jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["ECS_SERVICE_MAP"])) == 41
+    condition     = length(jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["ECS_SERVICE_MAP"])) == 41
     error_message = "ECS_SERVICE_MAP in targets.json must name the backend and all 40 services."
   }
 
   assert {
-    condition     = length(jsondecode(jsondecode(null_resource.build_ci_lambda.triggers.targets)["SCHEDULED_TASK_MAP"])) == 5
+    condition     = length(jsondecode(jsondecode(null_resource.build_ci_lambda[0].triggers.targets)["SCHEDULED_TASK_MAP"])) == 5
     error_message = "SCHEDULED_TASK_MAP in targets.json must name all 5 scheduled tasks."
   }
 
   assert {
-    condition     = aws_lambda_function.lambda_deploy.source_code_hash == sha1("${null_resource.build_ci_lambda.triggers.src}:${null_resource.build_ci_lambda.triggers.targets}")
+    condition     = aws_lambda_function.lambda_deploy[0].source_code_hash == sha1("${null_resource.build_ci_lambda[0].triggers.src}:${null_resource.build_ci_lambda[0].triggers.targets}")
     error_message = "source_code_hash must cover the targets trigger, or a changed map never reaches the deployed code."
   }
 }

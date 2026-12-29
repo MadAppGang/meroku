@@ -48,6 +48,10 @@ type replacementRule struct {
 	// BlockOptional says that a missing block means the defaults of its
 	// settings, so adding or removing the block can change them.
 	BlockOptional bool
+	// CountsWhenOff says that the setting counts while the block it is in is
+	// switched off. Without it, a block that is off before or after the change
+	// has nothing in AWS that its settings could change.
+	CountsWhenOff bool
 	// If narrows the rule. before and after are the whole configurations, and
 	// was and now are the two values of the setting.
 	If func(before, after yamlMapping, was, now string) bool
@@ -97,6 +101,16 @@ var replacementRules = []replacementRule{
 	{Path: "ecr_strategy", When: Changed, Effect: Deletes, Default: "local", Loses: "every image in the environment's own repositories",
 		If:   func(_, _ yamlMapping, was, _ string) bool { return was == "local" },
 		Text: "The environment's own image repositories are deleted together with their images."},
+
+	{Path: "remove_deploy_function", When: Changed, Effect: Deletes, Default: "false", Loses: "the deploy function's logs", If: turnedOn,
+		Text: "The deploy function, its role and its event rules are deleted. From then on an apply registers a new version of a service but does not roll it out to one that already runs; the project's own pipeline has to."},
+	{Path: "alb.remove_api_gateway", When: Changed, Effect: Deletes, Default: "false", BlockOptional: true, CountsWhenOff: true, Loses: "the gateway's address and its access logs", If: turnedOn,
+		Text: "The API Gateway is deleted. When the setting is turned off again, the new gateway has another address."},
+	{Path: "alb.enabled", When: Removed, Effect: Deletes, Loses: "the API's public address",
+		If: func(_, after yamlMapping, _, _ string) bool {
+			return settingText(after, "alb.remove_api_gateway") == "true"
+		},
+		Text: "The load balancer is deleted, and alb.remove_api_gateway leaves no API Gateway to take over, so the API has no public address from meroku."},
 
 	{Path: "postgres.enabled", When: Removed, Effect: Deletes, Loses: "the database and its data",
 		Text: "The database is deleted. With deletion_protection on, AWS refuses it and the apply fails."},
@@ -225,6 +239,8 @@ const (
 	subscriptionOrderedText = "The subscription moves to the workload's other queue. A queue that no subscription fills any more is deleted, unless queue.fifo_retired keeps a FIFO queue."
 )
 
+func turnedOn(_, _ yamlMapping, _, now string) bool { return now == "true" }
+
 func ownVPC(before, after yamlMapping, _, _ string) bool {
 	return settingText(before, "use_default_vpc") != "true" && settingText(after, "use_default_vpc") != "true"
 }
@@ -344,7 +360,7 @@ func (r *replacementRun) walk(s replacementStep, rest []string) {
 	now, isThere := asYAMLMapping(updated)
 	wasOff, isOff := switchedOff(s.at.t, key, was), switchedOff(s.at.t, key, now)
 	isSwitch := len(rest) == 2 && rest[1] == "enabled"
-	if !isSwitch && (wasOff || isOff) {
+	if !isSwitch && !r.rule.CountsWhenOff && (wasOff || isOff) {
 		return
 	}
 	r.walk(replacementStep{

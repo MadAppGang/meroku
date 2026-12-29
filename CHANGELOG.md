@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `remove_deploy_function: true` leaves out the deploy function with its role, logs, event
+  rules and Go build. **An apply then rolls nothing out to a service that already runs**; the
+  project's own pipeline has to, for example with `aws ecs update-service`. A service the apply
+  creates does start. `meroku generate` refuses it together with
+  `auto_deploy: true`, `workload.slack_webhook` or `ecr_image_events: true`. Turning it on
+  deletes the function and its logs. See `ai_docs/DEPLOY_FUNCTION.md`.
+- The configuration warning `api_no_public_address`, for an environment with neither an API
+  Gateway nor a load balancer.
+
+### Changed
+- `alb.remove_api_gateway: true` also works with the load balancer off, for a project with a
+  gateway of its own. The API then has no public address from meroku. **An environment that has
+  the key and turns `alb.enabled` off loses its API address with the next deploy**; before,
+  `meroku generate` refused this. It refuses a `public` or `full_open` service, SNS webhooks,
+  `domain.api_domain_prefix` and Amplify workload rules in such an environment. See
+  `ai_docs/ALB_SETTINGS.md`.
+
 ## v6.18.1
 
 ### Added

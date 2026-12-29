@@ -1,18 +1,34 @@
 import { Check, Copy, GitBranch, Zap } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import {
+	deployFunctionCreated,
+	EVENT_WITHOUT_DEPLOY_FUNCTION,
+	imageRolloutCommands,
+	NEWEST_VERSION_NOTE,
+	removeDeployFunctionProblems,
+	rolloutCommand,
+} from "../utils/optionalParts";
+import { Card } from "./ui/card";
+import { Label } from "./ui/label";
+import { NoteCode, NoteDetail, StatusNote } from "./ui/status-note";
+import { Switch } from "./ui/switch";
 
 interface ServiceCICDConfigurationProps {
 	config: YamlInfrastructureConfig;
 	serviceName: string;
 	serviceType?: string;
+	onConfigChange?: (config: Partial<YamlInfrastructureConfig>) => void;
 }
 
 export default function ServiceCICDConfiguration({
 	config,
 	serviceName,
 	serviceType,
+	onConfigChange,
 }: ServiceCICDConfigurationProps) {
+	const uid = useId();
+	const functionCreated = deployFunctionCreated(config);
 	const [copied, setCopied] = useState(false);
 
 	const env = config.env || "dev";
@@ -89,6 +105,14 @@ export default function ServiceCICDConfiguration({
 			: isTask
 				? `${project}_task_${serviceName}`
 				: `${project}_service_${serviceName}`;
+
+	const rolloutOf = (image: string) =>
+		imageRolloutCommands(config, {
+			cluster: `${project}_cluster_${env}`,
+			service: ecsServiceName,
+			region,
+			image,
+		});
 
 	// Generate the GitHub Actions workflow based on ECR strategy
 	const generateWorkflow = () => {
@@ -173,11 +197,7 @@ jobs:
       - name: Deploy to ECS
         run: |
           echo "Deploying ${serviceName} with image: ${customImageUri}"
-          aws ecs update-service \\
-            --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\
-            --force-new-deployment \\
-            --region ${region}
+${rolloutOf(customImageUri)}
 
       - name: Wait for service stability
         run: |
@@ -306,11 +326,7 @@ jobs:
       - name: Deploy to ECS
         run: |
           echo "Deploying ${serviceName} to ECS..."
-          aws ecs update-service \\
-            --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\
-            --force-new-deployment \\
-            --region ${region}
+${rolloutOf(`"\${{ steps.login-ecr.outputs.registry }}/${ecrRepoName}:\${{ github.sha }}"`)}
 
       - name: Wait for service stability
         run: |
@@ -333,6 +349,64 @@ jobs:
 
 	return (
 		<div className="space-y-6">
+			{serviceType === "backend" && (
+				<Card size="compact">
+					<div className="flex items-center justify-between gap-4">
+						<div className="space-y-1">
+							<Label htmlFor={`${uid}-deploy-function`}>Deploy function</Label>
+							<NoteDetail>
+								Rolls out new versions of the backend and every service in this
+								environment. Turn it off only if your own pipeline does that.
+							</NoteDetail>
+						</div>
+						<Switch
+							id={`${uid}-deploy-function`}
+							checked={functionCreated}
+							onCheckedChange={(checked) =>
+								onConfigChange?.({
+									remove_deploy_function: checked ? undefined : true,
+								})
+							}
+							disabled={!onConfigChange}
+						/>
+					</div>
+					{!functionCreated &&
+						removeDeployFunctionProblems(config).map((problem) => (
+							<StatusNote key={problem} tone="error">
+								<p role="alert">{problem}</p>
+							</StatusNote>
+						))}
+				</Card>
+			)}
+
+			{!functionCreated &&
+				(serviceType === "backend" || serviceType === "service") && (
+					<StatusNote tone="warning">
+						<p>
+							The deploy function is off. A deploy of the infrastructure
+							registers a new version but does not roll it out: your own
+							pipeline has to do that.
+						</p>
+						<NoteDetail>
+							Right after such a deploy, run{" "}
+							<NoteCode>{rolloutCommand(config, ecsServiceName)}</NoteCode>{" "}
+							{NEWEST_VERSION_NOTE}
+						</NoteDetail>
+						{!isCrossAccountECR && (
+							<NoteDetail>
+								The workflow below only brings in a new image. It keeps the
+								settings of the version that runs now, also after a rollback.
+							</NoteDetail>
+						)}
+					</StatusNote>
+				)}
+
+			{!functionCreated && isCrossAccountECR && (
+				<StatusNote tone="warning">
+					<p>{EVENT_WITHOUT_DEPLOY_FUNCTION}</p>
+				</StatusNote>
+			)}
+
 			{/* Strategy Badge */}
 			<div className="flex items-center gap-3">
 				<div
@@ -364,42 +438,44 @@ jobs:
 			</div>
 
 			{/* Workflow File */}
-			<div>
-				<div className="flex items-center justify-between mb-3">
-					<h3 className="text-sm font-semibold text-slate-200">
-						Workflow File
-					</h3>
-					<button
-						type="button"
-						onClick={handleCopy}
-						className="flex items-center gap-2 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded-lg text-sm text-slate-200 transition-colors"
-					>
-						{copied ? (
-							<>
-								<Check className="w-4 h-4 text-green-400" />
-								Copied!
-							</>
-						) : (
-							<>
-								<Copy className="w-4 h-4" />
-								Copy Workflow
-							</>
-						)}
-					</button>
-				</div>
-
-				<div className="bg-slate-900 border border-slate-700 rounded-lg p-4 overflow-x-auto">
-					<div className="text-xs text-slate-500 mb-2 font-mono">
-						.github/workflows/{serviceName}-{env}.yml
+			{(functionCreated || !isCrossAccountECR) && (
+				<div>
+					<div className="flex items-center justify-between mb-3">
+						<h3 className="text-sm font-semibold text-slate-200">
+							Workflow File
+						</h3>
+						<button
+							type="button"
+							onClick={handleCopy}
+							className="flex items-center gap-2 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded-lg text-sm text-slate-200 transition-colors"
+						>
+							{copied ? (
+								<>
+									<Check className="w-4 h-4 text-green-400" />
+									Copied!
+								</>
+							) : (
+								<>
+									<Copy className="w-4 h-4" />
+									Copy Workflow
+								</>
+							)}
+						</button>
 					</div>
-					<pre className="text-sm text-slate-300 font-mono whitespace-pre">
-						{workflow}
-					</pre>
+
+					<div className="bg-slate-900 border border-slate-700 rounded-lg p-4 overflow-x-auto">
+						<div className="text-xs text-slate-500 mb-2 font-mono">
+							.github/workflows/{serviceName}-{env}.yml
+						</div>
+						<pre className="text-sm text-slate-300 font-mono whitespace-pre">
+							{workflow}
+						</pre>
+					</div>
 				</div>
-			</div>
+			)}
 
 			{/* Additional Resources */}
-			{isCrossAccountECR && (
+			{isCrossAccountECR && functionCreated && (
 				<div className="bg-slate-800/50 border border-slate-700 rounded-lg p-4">
 					<h3 className="text-sm font-semibold text-slate-200 mb-3">
 						EventBridge Event Schema

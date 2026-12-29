@@ -8,9 +8,11 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { gatewayCreated, NO_PUBLIC_ADDRESS } from "../utils/optionalParts";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { Label } from "./ui/label";
+import { NoteDetail, StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 
 interface ALBNodePropertiesProps {
@@ -78,6 +80,20 @@ export function ALBNodeProperties({
 							onCheckedChange={handleALBToggle}
 						/>
 					</div>
+
+					{!isALBEnabled && !gatewayCreated(config) && (
+						<StatusNote tone="warning">
+							<p>{NO_PUBLIC_ADDRESS}</p>
+							<p>
+								If the load balancer served the API until now, that address is
+								gone with the next deploy.
+							</p>
+							<NoteDetail>
+								To give it one, turn the ALB on, or turn on "Create API Gateway"
+								in the API Gateway panel.
+							</NoteDetail>
+						</StatusNote>
+					)}
 
 					{isALBEnabled && (
 						<div className="pl-4 pt-2 border-l-2 border-blue-500 space-y-3">

@@ -100,7 +100,7 @@ run "no_settings_keep_existing_periods" {
   }
 
   assert {
-    condition     = aws_cloudwatch_log_group.lambda_deploy.retention_in_days == 7
+    condition     = aws_cloudwatch_log_group.lambda_deploy[0].retention_in_days == 7
     error_message = "Expected lambda_deploy to keep logs for 7 days."
   }
 
@@ -144,7 +144,7 @@ run "all_groups_inherit_90_days" {
   }
 
   assert {
-    condition     = aws_cloudwatch_log_group.lambda_deploy.retention_in_days == 90
+    condition     = aws_cloudwatch_log_group.lambda_deploy[0].retention_in_days == 90
     error_message = "Expected lambda_deploy to keep logs for 90 days."
   }
 
@@ -188,7 +188,7 @@ run "all_groups_inherit_7_days" {
   }
 
   assert {
-    condition     = aws_cloudwatch_log_group.lambda_deploy.retention_in_days == 7
+    condition     = aws_cloudwatch_log_group.lambda_deploy[0].retention_in_days == 7
     error_message = "Expected lambda_deploy to keep logs for 7 days."
   }
 
@@ -233,7 +233,7 @@ run "overrides_without_environment" {
   }
 
   assert {
-    condition     = aws_cloudwatch_log_group.lambda_deploy.retention_in_days == 7
+    condition     = aws_cloudwatch_log_group.lambda_deploy[0].retention_in_days == 7
     error_message = "Expected lambda_deploy to keep logs for 7 days."
   }
 
@@ -279,7 +279,7 @@ run "overrides_with_environment" {
   }
 
   assert {
-    condition     = aws_cloudwatch_log_group.lambda_deploy.retention_in_days == 90
+    condition     = aws_cloudwatch_log_group.lambda_deploy[0].retention_in_days == 90
     error_message = "Expected lambda_deploy to keep logs for 90 days."
   }
 

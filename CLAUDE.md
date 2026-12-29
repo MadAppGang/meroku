@@ -238,9 +238,13 @@ The API Gateway API and the Cloud Map service exist in both modes. The ALB (`mod
 One Route 53 record (`aws_route53_record.backend`, `domain.tf`) serves `api_domain` in both
 modes, so flipping `alb.enabled` updates its alias in place. Optional keys `alb.ssl_policy`,
 `alb.deregistration_delay`, `workload.backend_health_check_grace_period` and
-`alb.remove_api_gateway` (drops the API Gateway API, stage, log group and VPC Link; refused with
-the ALB off, a `full_open` service or SNS webhooks) default to today's behaviour.
+`alb.remove_api_gateway` (drops the whole API Gateway, with the ALB on or off; with it off the API
+has no public address from meroku; refused while a service, an SNS webhook, the API domain or an
+Amplify rule needs the gateway) default to today's behaviour.
 [ALB Settings](./ai_docs/ALB_SETTINGS.md).
+
+`remove_deploy_function: true` leaves out the CI Lambda, its event rules and its Go build; an apply
+then rolls no new version out to a running service. [Deploy Function](./ai_docs/DEPLOY_FUNCTION.md).
 
 ## AWS Resource Naming Conventions
 

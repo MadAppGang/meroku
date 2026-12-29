@@ -343,6 +343,13 @@ variable "auto_deploy" {
   default     = false
 }
 
+variable "remove_deploy_function" {
+  description = "Do not create the CI/CD Lambda, its role, log group, event rules or build. An apply then registers new task definitions but does not roll them out to services that already run."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "ecr_url" {
   default = ""
 }
@@ -518,9 +525,10 @@ variable "backend_health_check_grace_period" {
 }
 
 variable "remove_api_gateway" {
-  description = "With enable_alb on, do not create the API Gateway API, stage, access-log group or backend VPC Link. Ignored while enable_alb is off."
+  description = "Do not create the API Gateway: no API, stage, access-log group, VPC Links, integrations, routes, domain name or mapping. Works with enable_alb on or off; with it off, the backend and the services have no public address from this module."
   type        = bool
   default     = false
+  nullable    = false
 }
 
 
