@@ -114,6 +114,8 @@ type planFingerprint struct {
 	StateExists  bool   `json:"state_exists"`
 	StateSerial  int64  `json:"state_serial"`
 	StateLineage string `json:"state_lineage,omitempty"`
+	// TerraformVersion is the version the environment needs.
+	TerraformVersion string `json:"terraform_version,omitempty"`
 	// Items is the SHA-256 of the item list of a stage without a plan file.
 	Items         string `json:"items,omitempty"`
 	MerokuVersion string `json:"meroku_version,omitempty"`
@@ -135,9 +137,12 @@ type runRecord struct {
 	// Destroy is the intent, kept through every stage of a destroy.
 	Destroy bool `json:"destroy,omitempty"`
 	// AllowCommentLoss lets a plan write a migration that drops comments.
-	AllowCommentLoss bool      `json:"allow_comment_loss,omitempty"`
-	Status           runStatus `json:"status"`
-	Stage            planStage `json:"stage,omitempty"`
+	AllowCommentLoss bool `json:"allow_comment_loss,omitempty"`
+	// Confirmed: a person has agreed to what the plan replaces, deletes or
+	// releases.
+	Confirmed bool      `json:"confirmed,omitempty"`
+	Status    runStatus `json:"status"`
+	Stage     planStage `json:"stage,omitempty"`
 	// AppliesRun is the run of the plan that a deploy applies.
 	AppliesRun string `json:"applies_run,omitempty"`
 	// Claimed is set once a deploy has used up its plan, right before its
@@ -707,6 +712,8 @@ type runRequest struct {
 	Destroy bool
 	// AllowCommentLoss is runRecord.AllowCommentLoss.
 	AllowCommentLoss bool
+	// Confirmed is runRecord.Confirmed.
+	Confirmed bool
 	// AppliesRun is the run of the plan to deploy.
 	AppliesRun string
 }
@@ -742,7 +749,7 @@ func (s *runStore) start(ctx context.Context, req runRequest) (runState, error) 
 	now := s.now()
 	rec := runRecord{
 		Format: runFormat, ID: newRunID(req.Env, now), Env: req.Env, Kind: req.Kind, Destroy: req.Destroy,
-		AllowCommentLoss: req.AllowCommentLoss, AppliesRun: req.AppliesRun,
+		AllowCommentLoss: req.AllowCommentLoss, Confirmed: req.Confirmed, AppliesRun: req.AppliesRun,
 		Status: runStarting, Version: s.version, StartedAt: now.UTC(),
 	}
 	if _, _, ok := parseRunID(rec.ID); !ok {

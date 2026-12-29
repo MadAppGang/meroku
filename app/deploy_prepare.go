@@ -60,6 +60,9 @@ type preparedEnv struct {
 	Name string
 	Dir  string // env/<env>, absolute
 	Env  Env
+	// YAML is the environment's file as it was right before prepareEnv loaded
+	// Env from it.
+	YAML envFile
 	// Migrated: the YAML was brought to the current schema, with MigrationNotes.
 	Migrated       bool
 	MigrationNotes []migrationNote
@@ -339,25 +342,61 @@ func (p *preparedEnv) migrate() error {
 		return &toolError{Code: codeValidationFailed, Message: err.Error()}
 	}
 	if m.Change.changed() {
+		masked, err := maskedComments(f, p.Name, m.Change.Lost)
+		if err != nil {
+			return err
+		}
 		if len(m.Change.Lost) > 0 && !p.policy.AllowCommentLoss {
 			lost := make([]map[string]interface{}, 0, len(m.Change.Lost))
-			for _, c := range m.Change.Lost {
-				lost = append(lost, map[string]interface{}{"line": c.Line, "text": c.Text})
+			for i, c := range m.Change.Lost {
+				lost = append(lost, map[string]interface{}{"line": c.Line, "text": masked[i]})
 			}
 			return &toolError{Code: codeCommentsWouldBeLost,
 				Message:  fmt.Sprintf("the migration of %s to the current schema would drop %d comment(s). Nothing was written.", f.Path, len(lost)),
 				Details:  map[string]interface{}{"comments": lost},
 				NextStep: "Send the call again with allow_comment_loss: true. The backup keeps the comments."}
 		}
-		if _, err := migrateEnvFile(f.Path, p.out); err != nil {
+		// It names the comments that are lost.
+		var said strings.Builder
+		_, err = migrateEnvFile(f.Path, &said)
+		text := said.String()
+		for i, c := range m.Change.Lost {
+			text = strings.ReplaceAll(text, c.Text+"\n", masked[i]+"\n")
+		}
+		fmt.Fprint(p.out, text)
+		if err != nil {
 			return err
 		}
 		p.Migrated, p.MigrationNotes = true, m.Notes
+	}
+	if p.YAML, err = readEnvFileInside(p.Root, p.Name); err != nil {
+		return err
 	}
 	if p.Env, err = loadEnvOfRoot(p.Root, p.Name); err != nil {
 		return &toolError{Code: codeValidationFailed, Message: err.Error()}
 	}
 	return nil
+}
+
+// maskedComments are the texts of comments of f. A comment can hold a setting
+// that was switched off, and its value.
+func maskedComments(f envFile, env string, comments []yamledit.LostComment) ([]string, error) {
+	if len(comments) == 0 {
+		return nil, nil
+	}
+	secrets, keep, err := envFileSecrets(f.Data, env)
+	if err != nil {
+		return nil, envFileError(env, f.Data)
+	}
+	masked, err := maskEnvText(f.Data, newTextMask(secrets, keep...))
+	if err != nil {
+		return nil, envFileError(env, f.Data)
+	}
+	out := make([]string, 0, len(comments))
+	for _, c := range comments {
+		out = append(out, masked.comment(c.Line, c.Text))
+	}
+	return out, nil
 }
 
 // checkTarget refuses an environment whose account, region or workspace is not

@@ -1,0 +1,1063 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// The jobs of a run: planning the next stage of a deploy or a destroy, and
+// applying a plan that was made. Both hold the environment's lock, which their
+// worker has taken.
+
+func init() {
+	runJobs[runPlan] = planJob
+	runJobs[runDeploy] = deployJob
+	checkPlanBeforeRun = checkPlanCurrent
+}
+
+const (
+	codePlanTooLarge = "plan_too_large"
+
+	// planAnswerChars is the largest answer about a plan. A client that cuts it
+	// would hide changes.
+	planAnswerChars = 400_000
+
+	diagnosticsShown     = 20
+	diagnosticChars      = 4_000
+	failureMessageChars  = 6_000
+	runAfterApplyTimeout = 2 * time.Minute
+)
+
+// planJob plans the first stage that is due and records what the plan was made
+// from. The plan_id exists only once the summary is complete.
+func planJob(ctx context.Context, r *runHandle) error {
+	rec, root := r.info(), r.store.root
+	if err := r.phase("preparing"); err != nil {
+		return err
+	}
+	// Generating reads these directories, so their state comes first.
+	var made planInputs
+	if err := made.readSources(root, rec.Env); err != nil {
+		return err
+	}
+	p, err := prepareEnv(ctx, root, rec.Env, deployPolicy{Destroy: rec.Destroy, AllowCommentLoss: rec.AllowCommentLoss, Child: r.terraform()}, os.Stdout)
+	defer p.Close()
+	if len(p.YAML.Data) > 0 {
+		if maskErr := r.maskEnvFile(p.YAML.Data); maskErr != nil {
+			return maskErr
+		}
+	}
+	if err != nil {
+		return p.toolError(err)
+	}
+	made.YAML = yamlSum(root, p.YAML)
+	if err := made.readEnvDir(root, rec.Env); err != nil {
+		return err
+	}
+	fp, err := readPlanTarget(p.Env)
+	if err != nil {
+		return p.toolError(err)
+	}
+	read, err := r.readState(ctx, p)
+	if err != nil {
+		return p.toolError(err)
+	}
+	if err := fp.recordState(read); err != nil {
+		return p.toolError(err)
+	}
+
+	if err := r.phase("finding the next stage"); err != nil {
+		return err
+	}
+	s, err := nextStage(ctx, p, rec.Destroy)
+	if err != nil {
+		return p.toolError(err)
+	}
+	if err := r.update(func(rec *runRecord) { rec.Stage = s.Name }); err != nil {
+		return err
+	}
+	var withStage planInputs
+	if err := withStage.readEnvDir(root, rec.Env); err != nil {
+		return err
+	}
+	made.Stage = withStage.Stage
+
+	summary := runPlanSummary{}
+	summary.MoreStages, summary.Migrated, summary.MigrationNotes = s.More, p.Migrated, p.MigrationNotes
+	if appliesTerraformPlan(s.Name) {
+		if err := r.phase("planning"); err != nil {
+			return err
+		}
+		if err := planWithTerraform(ctx, r, p, s, &summary); err != nil {
+			return err
+		}
+		if fp.PlanFile, err = sumOfFile(r.planFile()); err != nil {
+			return err
+		}
+	} else {
+		fp.Items = itemsDigest(s.Items)
+		for _, item := range s.Items {
+			item.Name = r.mask.address(item.Name)
+			summary.Items = append(summary.Items, item)
+		}
+	}
+	summary.NeedsConfirm = summary.NeedsConfirm || s.Confirm
+	if err := addWarnings(r, p, rec.Destroy, &summary); err != nil {
+		return err
+	}
+	if err := checkAnswerSize(rec.Env, summary); err != nil {
+		return err
+	}
+
+	now, err := readPlanInputs(root, rec.Env)
+	if err != nil {
+		return err
+	}
+	made.Archives = now.Archives
+	if changed, files := now.changedSince(made); len(changed) > 0 {
+		return planStaleError(rec, changed, files, nil)
+	}
+	rec.Fingerprint = fp
+	if err := checkPlanTarget(ctx, p, rec); err != nil {
+		return err
+	}
+	made.record(&fp)
+
+	if err := r.saveInputs(made); err != nil {
+		return err
+	}
+	if err := r.update(func(rec *runRecord) {
+		rec.Fingerprint, rec.NeonPhase, rec.NeonConnections = fp, s.NeonPhase, p.NeonConnections
+	}); err != nil {
+		return err
+	}
+	if err := r.checkCancel(); err != nil {
+		return err
+	}
+	_, err = r.saveSummary(summary)
+	return err
+}
+
+// readState returns the version of the state, and makes the run mask the
+// secrets that the state holds.
+func (r *runHandle) readState(ctx context.Context, p *preparedEnv) (stateVersionRead, error) {
+	data, read, err := readTerraformStateObject(ctx, p.Env)
+	if err != nil {
+		return read, err
+	}
+	secrets, err := secretsOfState(data)
+	if err != nil {
+		return read, err
+	}
+	r.mask.add(secrets)
+	return read, nil
+}
+
+// appliesTerraformPlan reports a stage that applies a saved Terraform plan. The
+// others do what their items say.
+func appliesTerraformPlan(s planStage) bool { return s != stageStateBackend && s != stageNeonRelease }
+
+func itemsDigest(items []stageItem) string {
+	data, _ := json.Marshal(items) // strings only
+	return sumOf(data)
+}
+
+// planWithTerraform saves the Terraform plan of s in the run's directory and
+// adds what it does to summary.
+func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stage, summary *runPlanSummary) error {
+	if len(p.NeonConnections) > 0 {
+		ctx = withNeonCredentials(ctx, true)
+	}
+	o := s.planOptions(p.Dir)
+	o.PlanFile, o.JSON, o.tfChildOptions = r.planFile(), true, r.terraform()
+
+	var found []DiagnosticInfo
+	refreshed := 0
+	run, err := runPlanProcess(ctx, o, func(l tfLine) {
+		if l.Stderr {
+			fmt.Println(l.Text)
+			return
+		}
+		msg := decodeTerraformEvent(l.Text)
+		if msg.Diagnostic != nil {
+			found = append(found, *msg.Diagnostic)
+			return
+		}
+		if msg.Type == "refresh_complete" && msg.Hook != nil && msg.Hook.Resource != nil {
+			refreshed++
+			_ = r.progress(refreshed, 0, msg.Hook.Resource.Addr) // shown only
+		}
+		fmt.Println(msg.Message)
+	})
+	r.recordDiagnostics(found)
+	if err != nil {
+		return terraformFailure(ctx, r, p, "plan", run, err)
+	}
+
+	data, err := showPlanJSON(ctx, p.Dir, o.PlanFile)
+	if err != nil {
+		return err
+	}
+	if _, err := r.maskPlan(data); err != nil {
+		return err
+	}
+	plan, err := decodePlan(data, o.PlanFile)
+	if err != nil {
+		return err
+	}
+	r.mask.plan(&plan)
+	summary.planReport = summarizePlan(plan)
+	summary.Values = valuesOfPlan(plan, summary.Details)
+	return nil
+}
+
+// valuesOfPlan are the values of the changed attributes, one entry for each of
+// details. The plan is masked.
+func valuesOfPlan(plan TerraformPlanVisual, details []planChangeDetail) []planResourceValues {
+	byAddress := make(map[string]ResourceChange, len(plan.ResourceChanges))
+	for _, rc := range plan.ResourceChanges {
+		byAddress[planAddress(rc)] = rc
+	}
+	out := make([]planResourceValues, 0, len(details))
+	for _, d := range details {
+		change := byAddress[d.Address].Change
+		v := planResourceValues{Address: d.Address, Attributes: []planAttributeValues{}}
+		for _, name := range change.Changed {
+			v.Attributes = append(v.Attributes, planAttributeValues{
+				Name: name, Before: change.Before[name], After: change.After[name], AfterUnknown: hasTrue(change.AfterUnknown[name]),
+			})
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// addWarnings adds what generate would warn about, and the checks that could
+// not be made.
+func addWarnings(r *runHandle, p *preparedEnv, destroy bool, summary *runPlanSummary) error {
+	if !destroy {
+		report := collectEnvConfigWarnings(p.Name, defaultWarningInputs(p.Name))
+		if report.ConfigError != "" {
+			return &toolError{Code: codeValidationFailed, Message: report.ConfigError}
+		}
+		summary.Warnings = report.Warnings
+	}
+	for _, text := range p.Warnings {
+		summary.Warnings = append(summary.Warnings, ConfigWarning{Code: "not_checked", Item: WarningItem{Kind: WarningKindEnv},
+			Title: "A check could not be made", Detail: text})
+	}
+	for i := range summary.Warnings {
+		w := &summary.Warnings[i]
+		w.Title, w.Detail = r.mask.text(w.Title), r.mask.text(w.Detail)
+	}
+	return nil
+}
+
+// checkAnswerSize refuses a plan with more changes than a client can show.
+func checkAnswerSize(env string, summary runPlanSummary) error {
+	answer := summary.planResult
+	answer.Details = answer.Details[:min(len(answer.Details), planDetailsShown)]
+	data, err := json.Marshal(answer)
+	if err != nil {
+		return err
+	}
+	if size := utf8.RuneCount(data); size > planAnswerChars {
+		return &toolError{Code: codePlanTooLarge,
+			Message:  fmt.Sprintf("the summary of this plan has %d characters, and an agent can be shown %d", size, planAnswerChars),
+			NextStep: fmt.Sprintf("A person can deploy %s with meroku in a terminal, which shows every change.", env)}
+	}
+	return nil
+}
+
+// deployJob applies the plan of an earlier run, if everything it was made from
+// is still the same.
+func deployJob(ctx context.Context, r *runHandle) error {
+	rec, root := r.info(), r.store.root
+	plan, err := r.store.read(rec.AppliesRun)
+	if err != nil || plan.Env != rec.Env {
+		return planNotFound()
+	}
+	if err := r.store.checkPlanUsable(plan, rec.Destroy); err != nil {
+		return err
+	}
+	var summary runPlanSummary
+	if _, err := r.store.summary(plan.ID, &summary); err != nil {
+		return err
+	}
+	if (summary.NeedsConfirm || plan.Destroy) && !rec.Confirmed {
+		// The plan_id stays out: whoever reads this run may not know the plan.
+		e := confirmationRequired("", plan.Destroy, summary)
+		e.NextStep = "Show the user what is listed here. When they agree, send the call again with confirm true."
+		return e
+	}
+	if err := r.update(func(rec *runRecord) { rec.Stage = plan.Stage }); err != nil {
+		return err
+	}
+	if err := r.phase("checking the plan"); err != nil {
+		return err
+	}
+	if err := checkPlanFiles(root, plan); err != nil {
+		return err
+	}
+	p, err := loadPreparedEnv(ctx, root, rec.Env, plan.NeonConnections, deployPolicy{Destroy: plan.Destroy, Child: r.terraform()}, os.Stdout)
+	defer p.Close()
+	if err != nil {
+		return p.toolError(err)
+	}
+	if err := checkPlanTarget(ctx, p, plan); err != nil {
+		return err
+	}
+	if _, err := r.readState(ctx, p); err != nil {
+		return p.toolError(err)
+	}
+	s, err := plannedStage(ctx, p, plan)
+	if err != nil {
+		return err
+	}
+
+	claim := func() error {
+		if err := checkPlanFiles(root, plan); err != nil {
+			return err
+		}
+		if err := checkPlanTarget(ctx, p, plan); err != nil {
+			return err
+		}
+		if err := r.phase("applying"); err != nil {
+			return err
+		}
+		if !appliesTerraformPlan(s.Name) {
+			// Its steps are short, and cutting one off leaves a mess. So this is
+			// the last moment for a cancel request.
+			if err := r.checkCancel(); err != nil {
+				return err
+			}
+			r.settle()
+			if ctx.Err() != nil {
+				return errRunCancelled
+			}
+		}
+		return r.consume()
+	}
+	if !appliesTerraformPlan(s.Name) {
+		return applyItems(ctx, r, p, s, claim)
+	}
+
+	planFile, err := r.store.planFile(plan.ID)
+	if err != nil {
+		return err
+	}
+	a, err := newPlanApply(ctx, r, p, planFile)
+	if err != nil {
+		return err
+	}
+	err = applyStage(ctx, p, s, stageRunner{Claim: claim, Terraform: a.run})
+	return p.toolError(err)
+}
+
+// plannedStage is the stage that plan was made for, if it still consists of the
+// same items.
+func plannedStage(ctx context.Context, p *preparedEnv, plan runRecord) (stage, error) {
+	s := stage{Name: plan.Stage, NeonPhase: plan.NeonPhase}
+	switch s.Name {
+	case stageStateBackend:
+		s.Items = p.BackendMissing
+	case stageNeonRelease:
+		var err error
+		if s.Items, err = neonReleaseItems(ctx, p, plan.NeonPhase); err != nil {
+			return s, p.toolError(err)
+		}
+	default:
+		if len(p.BackendMissing) > 0 {
+			return s, planStaleError(plan, []string{staleState}, nil, []string{p.BackendMissing[0].Name + " of the state backend is gone"})
+		}
+		// Terraform wants the variable with the credentials exactly if the plan
+		// had it. These stages set it also when there are no connections.
+		if p.neon != nil && len(plan.NeonConnections) == 0 && (s.Name == stageMain || s.Name == stageDestroy) {
+			return s, p.toolError(p.neon.useConnections(ctx, nil))
+		}
+		return s, nil
+	}
+	if itemsDigest(s.Items) != plan.Fingerprint.Items {
+		return s, planStaleError(plan, []string{staleStage}, nil, nil)
+	}
+	return s, nil
+}
+
+// giveBackPlan undoes consume. It is for a run that has made sure that nothing
+// was changed. The environment's lock keeps other runs from the plan meanwhile.
+func (r *runHandle) giveBackPlan() error {
+	dir, err := r.store.dir(r.info().AppliesRun)
+	if err != nil {
+		return err
+	}
+	if err := removeFile(filepath.Join(dir, runConsumedFile)); err != nil {
+		return err
+	}
+	return r.update(func(rec *runRecord) { rec.Claimed = false })
+}
+
+// applyItems does a stage that has no Terraform plan, and records the items
+// that were done.
+func applyItems(ctx context.Context, r *runHandle, p *preparedEnv, s stage, claim func() error) error {
+	applyErr := applyStage(ctx, p, s, stageRunner{Claim: claim})
+	if !r.info().Claimed {
+		return p.toolError(applyErr)
+	}
+	after, stop := context.WithTimeout(context.WithoutCancel(ctx), runAfterApplyTimeout)
+	defer stop()
+
+	action, done := "create", s.Items
+	if s.Name == stageNeonRelease {
+		action = string(planForget)
+	}
+	if applyErr != nil {
+		var err error
+		if done, err = itemsDone(after, r, p, s); err != nil {
+			done = nil
+			_ = r.event(runEvent{Type: runEventNote, Message: fmt.Sprintf("It is not known which items were done: %v", err)})
+		}
+	}
+	for _, item := range done {
+		if err := r.event(runEvent{Type: runEventResource, Address: item.Name, Action: action, State: runResourceDone}); err != nil {
+			return errors.Join(applyErr, err)
+		}
+	}
+	if err := p.checkStateSaved(after); err != nil {
+		return err
+	}
+	if applyErr == nil {
+		return nil
+	}
+
+	err := p.toolError(applyErr)
+	var known *toolError
+	if !errors.As(err, &known) {
+		if s.Name == stageStateBackend {
+			errors.As(awsToolError(p.Env, err), &known)
+		} else {
+			known = &toolError{Code: codeTerraformFailed, Message: err.Error()}
+		}
+	}
+	failed := *known
+	failed.Message = fmt.Sprintf("%s. %d of %d items were done before that.", strings.TrimRight(failed.Message, ". \n"), len(done), len(s.Items))
+	if failed.NextStep == "" {
+		failed.NextStep = planAgain(r.info()) + " It shows what is left."
+	}
+	return &failed
+}
+
+// itemsDone are the items of s that are done, from what AWS or the state says
+// now.
+func itemsDone(ctx context.Context, r *runHandle, p *preparedEnv, s stage) ([]stageItem, error) {
+	var left func(stageItem) bool
+	if s.Name == stageStateBackend {
+		missing, err := missingStateBackend(ctx, p.Env)
+		if err != nil {
+			return nil, err
+		}
+		left = func(item stageItem) bool { return slices.Contains(missing, item) }
+	} else {
+		data, _, err := readTerraformStateObject(ctx, p.Env)
+		if err != nil {
+			return nil, err
+		}
+		inState, err := terraformStateAddresses(data)
+		if err != nil {
+			return nil, err
+		}
+		// An object in Neon has no change of its own to look for.
+		left = func(item stageItem) bool { return item.Kind != itemStateAddress || inState[item.Name] }
+	}
+	return slices.DeleteFunc(slices.Clone(s.Items), left), nil
+}
+
+// planApply applies a saved Terraform plan and records what it does.
+type planApply struct {
+	r        *runHandle
+	p        *preparedEnv
+	planFile string
+
+	// total counts the operations of the plan: a replacement is two.
+	total int
+	// quiet are the changes that Terraform makes without reporting them.
+	quiet []appliedResource
+	// makesSecrets: the apply creates sensitive values that nobody knows yet.
+	makesSecrets bool
+
+	done    int
+	open    map[string]string // action by address, started and not ended
+	failed  []appliedResource
+	found   []DiagnosticInfo
+	said    []string
+	started bool
+}
+
+func newPlanApply(ctx context.Context, r *runHandle, p *preparedEnv, planFile string) (*planApply, error) {
+	data, err := showPlanJSON(ctx, p.Dir, planFile)
+	if err != nil {
+		return nil, err
+	}
+	a := &planApply{r: r, p: p, planFile: planFile, open: map[string]string{}}
+	if a.makesSecrets, err = r.maskPlan(data); err != nil {
+		return nil, err
+	}
+	plan, err := decodePlan(data, planFile)
+	if err != nil {
+		return nil, err
+	}
+	for _, rc := range plan.ResourceChanges {
+		switch classifyActions(rc.Change.Actions) {
+		case planCreate, planUpdate, planDelete:
+			a.total++
+		case planReplace:
+			a.total += 2
+		case planForget:
+			a.quiet = append(a.quiet, appliedResource{rc.Address, string(planForget)})
+		}
+		if rc.Change.Importing != nil {
+			a.quiet = append(a.quiet, appliedResource{rc.Address, string(planImport)})
+		}
+	}
+	return a, nil
+}
+
+// run applies the plan. The plan is claimed already.
+func (a *planApply) run(ctx context.Context, o planOptions) error {
+	run, err := runApplyProcess(ctx, applyOptions{Dir: o.Dir, PlanFile: a.planFile, OnStarted: func() { a.started = true },
+		tfChildOptions: a.r.terraform()}, nil, a.onEvent)
+	a.r.settle()
+	if !a.started {
+		return errors.Join(err, a.r.giveBackPlan())
+	}
+	after, stop := context.WithTimeout(context.WithoutCancel(ctx), runAfterApplyTimeout)
+	defer stop()
+
+	// The apply can have made secrets, and its messages can quote them.
+	state, known := a.learnSecrets(after)
+	if a.makesSecrets && !known {
+		for i := range a.found {
+			a.found[i].Detail = "(left out: the state, which has the secrets of this apply, cannot be read)"
+		}
+		run.Errors, run.Stderr, a.said = errorsOf(a.found), "", nil
+	}
+	for _, line := range a.said {
+		fmt.Println(line)
+	}
+	a.r.recordDiagnostics(a.found)
+	a.recordQuiet(state)
+
+	if err := a.p.checkStateSaved(after); err != nil {
+		return err
+	}
+	if slices.ContainsFunc(run.Errors, isStateNotSaved) {
+		return &toolError{Code: codeStateNotSaved,
+			Message:  fmt.Sprintf("Terraform could not store the state of %s after the apply: %s", a.p.Name, failureText(run)),
+			NextStep: "A person has to compare the state with AWS before anything else is planned: it lacks what this run has changed."}
+	}
+	if err == nil {
+		return nil
+	}
+	if a.done == 0 && len(a.open) == 0 && len(a.failed) == 0 && isStateLockRefusal(run) {
+		// Terraform takes the lock before anything else.
+		if err := a.r.giveBackPlan(); err != nil {
+			return err
+		}
+	}
+	return a.failure(after, run, err)
+}
+
+func (a *planApply) onEvent(msg TerraformJSONMessage) {
+	if msg.Diagnostic != nil {
+		a.found = append(a.found, *msg.Diagnostic)
+		return
+	}
+	if msg.Type != tfEventText && msg.Type != "apply_progress" && msg.Message != "" {
+		a.said = append(a.said, msg.Message)
+	}
+	if msg.Hook == nil || msg.Hook.Resource == nil {
+		return
+	}
+	address, action := msg.Hook.Resource.Addr, normalizeAction(msg.Hook.Action)
+	e := runEvent{Type: runEventResource, Address: address, Action: action}
+	switch msg.Type {
+	case "apply_start":
+		if classifyActions([]string{action}) == planNone || action == "noop" {
+			return
+		}
+		a.open[address] = action
+		e.State = runResourceStarted
+	case "apply_complete", "apply_errored":
+		started, ok := a.open[address]
+		if !ok {
+			return
+		}
+		delete(a.open, address)
+		e.Action, e.State = started, runResourceDone
+		if msg.Type == "apply_errored" {
+			e.State = runResourceFailed
+			a.failed = append(a.failed, appliedResource{address, started})
+		} else {
+			a.done++
+		}
+	default:
+		return
+	}
+	// The apply goes on when a line cannot be written.
+	_ = a.r.event(e)
+	_ = a.r.progress(a.done, max(a.total, a.done), address)
+}
+
+// learnSecrets makes the run mask the secrets of the state as it is after the
+// apply. known is false when there is no state to read.
+func (a *planApply) learnSecrets(ctx context.Context) (state []byte, known bool) {
+	texts := [][]byte{}
+	if data, _, err := readTerraformStateObject(ctx, a.p.Env); err == nil {
+		state, known = data, true
+		texts = append(texts, data)
+	}
+	switch data, err := os.ReadFile(filepath.Join(a.p.Dir, "errored.tfstate")); {
+	case err == nil:
+		state, known = data, true
+		texts = append(texts, data)
+	case !errors.Is(err, fs.ErrNotExist):
+		known = false
+	}
+	for _, text := range texts {
+		secrets, err := secretsOfState(text)
+		if err != nil {
+			return nil, false
+		}
+		a.r.mask.add(secrets)
+	}
+	return state, known
+}
+
+// recordQuiet records the imports and releases that the new state shows.
+func (a *planApply) recordQuiet(state []byte) {
+	if len(a.quiet) == 0 || len(state) == 0 {
+		return
+	}
+	inState, err := terraformStateAddresses(state)
+	if err != nil {
+		return
+	}
+	for _, q := range a.quiet {
+		if inState[q.Address] == (q.Action == string(planImport)) {
+			_ = a.r.event(runEvent{Type: runEventResource, Address: q.Address, Action: q.Action, State: runResourceDone})
+		}
+	}
+}
+
+// failure is the error of an apply that did not succeed: Terraform's message,
+// what it failed on and what was done before that.
+func (a *planApply) failure(ctx context.Context, run tfRun, err error) error {
+	err = terraformFailure(ctx, a.r, a.p, "apply", run, err)
+	var known *toolError
+	if !errors.As(err, &known) || known.Code != codeTerraformFailed {
+		return err
+	}
+	known.Message = fmt.Sprintf("%s\n%d of %d changes were made before that.", known.Message, a.done, max(a.total, a.done))
+	if len(a.failed) > 0 {
+		known.Details["failed"] = a.changes(a.failed)
+	}
+	if len(a.open) > 0 {
+		unfinished := []appliedResource{}
+		for _, address := range slices.Sorted(maps.Keys(a.open)) {
+			unfinished = append(unfinished, appliedResource{address, a.open[address]})
+		}
+		known.Details["unfinished"] = a.changes(unfinished)
+	}
+	known.NextStep = "What was applied stays. Correct the cause that Terraform names. " + planAgain(a.r.info()) + " It shows what is left."
+	owner := ""
+	if n := normalizeNeon(a.p.Env.Neon); n != nil {
+		owner = n.OwnerRole
+	}
+	if remedy := neonRoleInUseRemedy(failureText(run), owner); remedy != "" {
+		known.NextStep = remedy + planAgain(a.r.info())
+	}
+	return known
+}
+
+func (a *planApply) changes(list []appliedResource) []map[string]interface{} {
+	out := []map[string]interface{}{}
+	for _, c := range list {
+		out = append(out, map[string]interface{}{"address": c.Address, "action": c.Action})
+	}
+	return out
+}
+
+// recordDiagnostics adds Terraform's errors and warnings to the run's events.
+func (r *runHandle) recordDiagnostics(found []DiagnosticInfo) {
+	for _, d := range found[:min(len(found), diagnosticsShown)] {
+		shown := r.shownDiagnostic(d)
+		_ = r.event(runEvent{Type: runEventDiagnostic, Diagnostic: &shown}) // the error of the run has them too
+	}
+	if more := len(found) - diagnosticsShown; more > 0 {
+		_ = r.event(runEvent{Type: runEventNote, Message: fmt.Sprintf("Terraform reported %d more errors and warnings.", more)})
+	}
+}
+
+// shownDiagnostic is d masked, and then cut: the half of a secret would not be
+// recognised.
+func (r *runHandle) shownDiagnostic(d DiagnosticInfo) runDiagnostic {
+	out := r.mask.diagnostic(d)
+	out.Summary, out.Detail = cutText(out.Summary, diagnosticChars), cutText(out.Detail, diagnosticChars)
+	return out
+}
+
+func cutText(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	return string([]rune(s)[:limit]) + " (cut)"
+}
+
+func errorsOf(found []DiagnosticInfo) []DiagnosticInfo {
+	return slices.DeleteFunc(slices.Clone(found), func(d DiagnosticInfo) bool { return d.Severity != "error" })
+}
+
+// failureText is what Terraform said about a failure.
+func failureText(run tfRun) string {
+	var lines []string
+	for _, d := range run.Errors {
+		lines = append(lines, strings.TrimSpace(strings.TrimRight(d.Summary, ". ")+". "+strings.TrimSpace(d.Detail)))
+	}
+	if len(lines) == 0 {
+		if tail := strings.TrimSpace(lastLines(run.Stderr, 12)); tail != "" {
+			lines = append(lines, tail)
+		} else if run.ExitCode < 0 {
+			lines = append(lines, "it was ended by a signal")
+		} else {
+			lines = append(lines, fmt.Sprintf("it ended with exit code %d and no message", run.ExitCode))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func isStateLockRefusal(run tfRun) bool {
+	return strings.Contains(failureText(run), "Error acquiring the state lock")
+}
+
+func isStateNotSaved(d DiagnosticInfo) bool {
+	for _, summary := range []string{"Failed to save state", "Failed to persist state", "Failed to create local state file"} {
+		if strings.HasPrefix(d.Summary, summary) {
+			return true
+		}
+	}
+	return false
+}
+
+// terraformFailure is the error for a Terraform command that failed. err is
+// what running it returned.
+func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command string, run tfRun, err error) error {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err // it did not run, or was not started after a cancel request
+	}
+	text := failureText(run)
+	switch {
+	case isStateLockRefusal(run):
+		if err := p.checkStateLock(context.WithoutCancel(ctx)); err != nil {
+			return err
+		}
+		return &toolError{Code: codeStateLocked, Message: fmt.Sprintf("another operation held the lock of the Terraform state of %s", p.Name),
+			NextStep: "Try again."}
+	case strings.Contains(text, "Saved plan is stale"):
+		return planStaleError(r.info(), []string{staleState}, nil, []string{"the Terraform state changed after the plan was made"})
+	case slices.ContainsFunc(run.Errors, func(d DiagnosticInfo) bool {
+		// A provider that cannot log in names no resource.
+		return d.Address == "" && isAWSLoginExpired(errors.New(d.Summary+" "+d.Detail))
+	}):
+		return awsToolError(p.Env, errors.New(text))
+	}
+	e := &toolError{Code: codeTerraformFailed, Details: map[string]interface{}{},
+		Message: fmt.Sprintf("terraform %s failed: %s", command, cutText(r.mask.text(stripAnsiEscapeCodes(text)), failureMessageChars))}
+	shown := []runDiagnostic{}
+	for _, d := range run.Errors[:min(len(run.Errors), diagnosticsShown)] {
+		shown = append(shown, r.shownDiagnostic(d))
+	}
+	e.Details["diagnostics"] = shown
+	if len(run.Errors) > diagnosticsShown {
+		e.Details["total"] = len(run.Errors)
+	}
+	e.NextStep = "Correct the cause that Terraform names. " + planAgain(r.info())
+	return e
+}
+
+// Secrets that Terraform knows. They are the values it marks as sensitive, and
+// values under a name that says what they are: a state written by an older
+// Terraform marks less.
+
+var reSecretName = regexp.MustCompile(`(?i)(password|passwd|secret|secret_?(key|string|binary|value)|private_?key(_pem|_openssh|_pem_pkcs8)?|(auth|access|oauth|api|bearer)?_?token|api_?key|connection_?(uri|string))$`)
+
+type terraformSecrets struct{ found []secretValue }
+
+// leaves takes every text and number below v.
+func (t *terraformSecrets) leaves(name string, v interface{}) {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		for key, child := range x {
+			t.leaves(key, child)
+		}
+	case []interface{}:
+		for _, child := range x {
+			t.leaves(name, child)
+		}
+	case string:
+		if x == "true" || x == "false" {
+			return
+		}
+		t.found = append(t.found, secretValue{Name: name, Value: x})
+		t.document(x)
+	case float64:
+		t.found = append(t.found, secretValue{Name: name, Value: scalarText(x)})
+	}
+}
+
+// document takes the secrets out of a sensitive text that is JSON: an error can
+// quote one of them alone.
+func (t *terraformSecrets) document(text string) {
+	if text = strings.TrimSpace(text); !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "[") {
+		return
+	}
+	var v interface{}
+	if json.Unmarshal([]byte(text), &v) == nil {
+		t.named("", v)
+	}
+}
+
+// named takes the texts below v whose name says that they are secret.
+func (t *terraformSecrets) named(name string, v interface{}) {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		for key, child := range x {
+			t.named(key, child)
+		}
+	case []interface{}:
+		for _, child := range x {
+			t.named(name, child)
+		}
+	case string:
+		if name == "value" || reSecretName.MatchString(name) {
+			t.leaves(name, x)
+		}
+	}
+}
+
+// marked takes the values of v at the places where mask, Terraform's
+// sensitivity mask of v, is true.
+func (t *terraformSecrets) marked(name string, v, mask interface{}) {
+	switch m := mask.(type) {
+	case bool:
+		if m {
+			t.leaves(name, v)
+		}
+	case map[string]interface{}:
+		values, _ := v.(map[string]interface{})
+		for key, child := range m {
+			t.marked(key, values[key], child)
+		}
+	case []interface{}:
+		values, _ := v.([]interface{})
+		for i := range min(len(m), len(values)) {
+			t.marked(name, values[i], m[i])
+		}
+	}
+}
+
+// resource takes the secrets of one object: those under mask, and those with a
+// name that says so.
+func (t *terraformSecrets) resource(values, mask interface{}) {
+	t.marked("", values, mask)
+	attributes, _ := values.(map[string]interface{})
+	for name, v := range attributes {
+		if name != "value" { // most resources have a plain one
+			t.named(name, v)
+		}
+	}
+}
+
+// secretsOfState finds the secrets in the text of a Terraform state.
+func secretsOfState(data []byte) ([]secretValue, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var doc struct {
+		Outputs map[string]struct {
+			Value     interface{} `json:"value"`
+			Sensitive bool        `json:"sensitive"`
+		} `json:"outputs"`
+		Resources []struct {
+			Instances []struct {
+				Attributes map[string]interface{} `json:"attributes"`
+				Sensitive  []interface{}          `json:"sensitive_attributes"`
+			} `json:"instances"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, errors.New("the Terraform state is not valid JSON")
+	}
+	var t terraformSecrets
+	for name, o := range doc.Outputs {
+		if o.Sensitive {
+			t.leaves(name, o.Value)
+		}
+	}
+	for _, r := range doc.Resources {
+		for _, i := range r.Instances {
+			t.resource(i.Attributes, nil)
+			for _, path := range i.Sensitive {
+				steps, _ := path.([]interface{})
+				t.at(i.Attributes, steps)
+			}
+		}
+	}
+	return t.found, nil
+}
+
+// at takes the value that a path of the state names. A step is
+// {"type": "get_attr", "value": name} or {"type": "index", "value": {"value": key}}.
+func (t *terraformSecrets) at(v interface{}, steps []interface{}) {
+	name := ""
+	for _, step := range steps {
+		s, _ := step.(map[string]interface{})
+		key := s["value"]
+		if typed, ok := key.(map[string]interface{}); ok {
+			key = typed["value"]
+		}
+		switch k := key.(type) {
+		case string:
+			values, _ := v.(map[string]interface{})
+			name, v = k, values[k]
+		case float64:
+			values, _ := v.([]interface{})
+			if k < 0 || int(k) >= len(values) {
+				return
+			}
+			v = values[int(k)]
+		default:
+			// A member of a set has no key: everything here is sensitive.
+			t.leaves(name, v)
+			return
+		}
+	}
+	t.leaves(name, v)
+}
+
+type planModuleValues struct {
+	Resources []struct {
+		Values    interface{} `json:"values"`
+		Sensitive interface{} `json:"sensitive_values"`
+	} `json:"resources"`
+	ChildModules []planModuleValues `json:"child_modules"`
+}
+
+func (t *terraformSecrets) module(m planModuleValues) {
+	for _, r := range m.Resources {
+		t.resource(r.Values, r.Sensitive)
+	}
+	for _, child := range m.ChildModules {
+		t.module(child)
+	}
+}
+
+// maskPlan makes the run mask the secrets in the output of terraform show
+// -json. makesSecrets reports a plan whose apply creates sensitive values.
+func (r *runHandle) maskPlan(data []byte) (makesSecrets bool, err error) {
+	type change struct {
+		Change struct {
+			Before          interface{} `json:"before"`
+			After           interface{} `json:"after"`
+			BeforeSensitive interface{} `json:"before_sensitive"`
+			AfterSensitive  interface{} `json:"after_sensitive"`
+			AfterUnknown    interface{} `json:"after_unknown"`
+		} `json:"change"`
+	}
+	type values struct {
+		RootModule planModuleValues `json:"root_module"`
+	}
+	var doc struct {
+		Variables map[string]struct {
+			Value interface{} `json:"value"`
+		} `json:"variables"`
+		Configuration struct {
+			RootModule struct {
+				Variables map[string]struct {
+					Sensitive bool `json:"sensitive"`
+				} `json:"variables"`
+			} `json:"root_module"`
+		} `json:"configuration"`
+		PlannedValues values `json:"planned_values"`
+		PriorState    struct {
+			Values values `json:"values"`
+		} `json:"prior_state"`
+		ResourceChanges []change                   `json:"resource_changes"`
+		ResourceDrift   []change                   `json:"resource_drift"`
+		OutputChanges   map[string]json.RawMessage `json:"output_changes"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return false, errors.New("Terraform's description of the plan is not valid JSON")
+	}
+	var t terraformSecrets
+	for name, v := range doc.Variables {
+		if doc.Configuration.RootModule.Variables[name].Sensitive {
+			t.leaves(name, v.Value)
+		}
+	}
+	t.module(doc.PlannedValues.RootModule)
+	t.module(doc.PriorState.Values.RootModule)
+	for _, c := range slices.Concat(doc.ResourceChanges, doc.ResourceDrift) {
+		t.resource(c.Change.Before, c.Change.BeforeSensitive)
+		t.resource(c.Change.After, c.Change.AfterSensitive)
+		makesSecrets = makesSecrets || bothTrue(c.Change.AfterUnknown, c.Change.AfterSensitive)
+	}
+	for name, raw := range doc.OutputChanges {
+		var c change
+		if err := json.Unmarshal(raw, &c.Change); err != nil {
+			return false, errors.New("Terraform's description of the plan has an output that is not valid")
+		}
+		t.marked(name, c.Change.Before, c.Change.BeforeSensitive)
+		t.marked(name, c.Change.After, c.Change.AfterSensitive)
+	}
+	r.mask.add(t.found)
+	return makesSecrets, nil
+}
+
+// bothTrue reports a place that two masks of the same value both mark.
+func bothTrue(a, b interface{}) bool {
+	if x, ok := a.(bool); ok {
+		return x && hasTrue(b)
+	}
+	if y, ok := b.(bool); ok {
+		return y && hasTrue(a)
+	}
+	switch x := a.(type) {
+	case map[string]interface{}:
+		y, _ := b.(map[string]interface{})
+		for key, child := range x {
+			if bothTrue(child, y[key]) {
+				return true
+			}
+		}
+	case []interface{}:
+		y, _ := b.([]interface{})
+		for i := range min(len(x), len(y)) {
+			if bothTrue(x[i], y[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}

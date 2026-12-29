@@ -352,7 +352,7 @@ func (r *planResult) fillLists() {
 		*list = orEmpty(*list)
 	}
 	r.MigrationNotes, r.Warnings = orEmpty(r.MigrationNotes), orEmpty(r.Warnings)
-	r.Details, r.Items = orEmpty(r.Details), orEmpty(r.Items)
+	r.Details, r.DataLost, r.Items = orEmpty(r.Details), orEmpty(r.DataLost), orEmpty(r.Items)
 }
 
 func orEmpty[T any](list []T) []T {
@@ -470,7 +470,7 @@ func applyPlanTool(ctx context.Context, c *mcpCall, destroy bool) (interface{}, 
 		}
 	}
 	c.progress.report("starting")
-	st, err := c.runs.start(ctx, runRequest{Env: plan.Env, Kind: runDeploy, Destroy: plan.Destroy, AppliesRun: plan.ID})
+	st, err := c.runs.start(ctx, runRequest{Env: plan.Env, Kind: runDeploy, Destroy: plan.Destroy, Confirmed: in.Confirm, AppliesRun: plan.ID})
 	if err != nil {
 		return nil, err
 	}

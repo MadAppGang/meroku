@@ -89,6 +89,47 @@ type planChangeDetail struct {
 	ReplaceBecause []string `json:"replace_because,omitempty"`
 }
 
+// planDataLoss is an object whose data is gone after the apply.
+type planDataLoss struct {
+	Address string     `json:"address"`
+	Action  planAction `json:"action"`
+	Data    string     `json:"data"`
+}
+
+// dataOfResource says what is lost with an object, by resource type.
+var dataOfResource = map[string]string{
+	"aws_db_instance":                   "the database and its automated backups",
+	"aws_rds_cluster":                   "the databases of the cluster and their automated backups",
+	"aws_dynamodb_table":                "the items of the table",
+	"aws_s3_bucket":                     "the objects in the bucket",
+	"aws_s3_object":                     "the object",
+	"aws_efs_file_system":               "the files",
+	"aws_ebs_volume":                    "the files on the volume",
+	"aws_ebs_snapshot":                  "the snapshot",
+	"aws_ecr_repository":                "the container images",
+	"aws_sqs_queue":                     "the messages in the queue",
+	"aws_kinesis_stream":                "the records in the stream",
+	"aws_cloudwatch_log_group":          "the logs",
+	"aws_cloudwatch_event_archive":      "the archived events",
+	"aws_cognito_user_pool":             "the user accounts",
+	"aws_cognito_user":                  "the user account",
+	"aws_elasticache_cluster":           "the cached data",
+	"aws_elasticache_replication_group": "the cached data",
+	"aws_elasticache_serverless_cache":  "the cached data",
+	"aws_memorydb_cluster":              "the data of the cluster",
+	"aws_opensearch_domain":             "the indexes",
+	"aws_kms_key":                       "everything that is encrypted or signed with the key",
+	"aws_secretsmanager_secret":         "the secret",
+	"aws_secretsmanager_secret_version": "the value of the secret",
+	"aws_ssm_parameter":                 "the value of the parameter, also one that was set outside Terraform",
+	"aws_route53_zone":                  "every record in the zone, also those made outside Terraform",
+	"aws_backup_vault":                  "the backups in the vault",
+	"awscc_kms_key":                     "everything that is encrypted or signed with the key",
+	"neon_project":                      "every database of the project",
+	"neon_branch":                       "the databases of the branch",
+	"neon_database":                     "the database",
+}
+
 // planReport is the complete summary of a plan. It holds no values.
 type planReport struct {
 	Counts  planCounts      `json:"counts"`
@@ -96,6 +137,8 @@ type planReport struct {
 	// Details has one entry for each change of a resource; the ones that
 	// destroy or release something come first.
 	Details []planChangeDetail `json:"details"`
+	// DataLost has every object that holds data and is replaced or deleted.
+	DataLost []planDataLoss `json:"data_lost"`
 	// NeedsConfirm is set when an object is replaced, deleted or released from
 	// the state.
 	NeedsConfirm bool `json:"needs_confirm"`
@@ -112,7 +155,8 @@ func summarizePlan(p TerraformPlanVisual) planReport {
 			Create: []string{}, Update: []string{}, Replace: []string{}, Delete: []string{}, Import: []string{},
 			Forget: []string{}, Outputs: []string{}, Moved: []string{}, Drift: []string{},
 		},
-		Details: []planChangeDetail{},
+		Details:  []planChangeDetail{},
+		DataLost: []planDataLoss{},
 	}
 	c := &r.Changes
 
@@ -132,6 +176,9 @@ func summarizePlan(p TerraformPlanVisual) planReport {
 			c.Forget = append(c.Forget, address)
 		case planOther:
 			c.Other = append(c.Other, address)
+		}
+		if data := dataOfResource[rc.Type]; data != "" && rc.Mode != "data" && (action == planReplace || action == planDelete) {
+			r.DataLost = append(r.DataLost, planDataLoss{Address: address, Action: action, Data: data})
 		}
 		moved := rc.PreviousAddress != "" && rc.PreviousAddress != rc.Address
 		if moved {

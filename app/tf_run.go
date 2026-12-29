@@ -135,9 +135,17 @@ func runPlanProcess(ctx context.Context, o planOptions, onLine func(tfLine)) (tf
 func showPlanJSON(ctx context.Context, dir, planFile string) ([]byte, error) {
 	cmd, err := newTerraformCmd(ctx, tfState, dir, "show", "-json", planFileOrDefault(planFile))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the plan %s: %w", planFileOrDefault(planFile), err)
 	}
-	return cmd.Output()
+	data, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stripAnsiEscapeCodes(string(exit.Stderr))))
+		}
+		return nil, fmt.Errorf("reading the plan %s: %w", planFileOrDefault(planFile), err)
+	}
+	return data, nil
 }
 
 // readPlan reads a saved plan. Sensitive values are masked, and the parts that
@@ -145,15 +153,17 @@ func showPlanJSON(ctx context.Context, dir, planFile string) ([]byte, error) {
 func readPlan(ctx context.Context, dir, planFile string) (TerraformPlanVisual, error) {
 	data, err := showPlanJSON(ctx, dir, planFile)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stripAnsiEscapeCodes(string(exit.Stderr))))
-		}
-		return TerraformPlanVisual{}, fmt.Errorf("reading the plan %s: %w", planFileOrDefault(planFile), err)
+		return TerraformPlanVisual{}, err
 	}
+	return decodePlan(data, planFileOrDefault(planFile))
+}
+
+// decodePlan is readPlan for the output of terraform show -json. name is for
+// errors.
+func decodePlan(data []byte, name string) (TerraformPlanVisual, error) {
 	var plan TerraformPlanVisual
 	if err := json.Unmarshal(data, &plan); err != nil {
-		return TerraformPlanVisual{}, fmt.Errorf("parsing the plan %s: %w", planFileOrDefault(planFile), err)
+		return TerraformPlanVisual{}, fmt.Errorf("parsing the plan %s: %w", name, err)
 	}
 	plan.Variables = nil
 	plan.PlannedValues.RootModule.Resources = nil
