@@ -11,7 +11,6 @@ package main
 import (
 	"context"
 	"net/http"
-	"slices"
 )
 
 // sesDNSAPIReader is the seam tests replace to keep the handler off AWS.
@@ -20,11 +19,8 @@ var sesDNSAPIReader sesDNSLiveReader = readRoute53TXT
 // sesDNSAPILoadEnvMap loads the requested environment's YAML as a map. A seam
 // for tests.
 var sesDNSAPILoadEnvMap = func(envName string) (map[string]interface{}, error) {
-	path, err := resolveEnvFilePath(envName)
-	if err != nil {
-		return nil, err
-	}
-	return loadEnvToMap(path)
+	_, envMap, err := loadWebEnvMap(envName)
+	return envMap, err
 }
 
 func getSESDNSReport(w http.ResponseWriter, r *http.Request) {
@@ -40,12 +36,7 @@ func getSESDNSReport(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env and domain parameters are required")
 		return
 	}
-	names, err := listEnvironmentNames()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !slices.Contains(names, envName) {
+	if !webEnvExists(envName) {
 		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
 		return
 	}

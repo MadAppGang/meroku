@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v2"
@@ -650,7 +651,7 @@ type Compute struct {
 // that omitted the key.
 //
 // Scope of that claim, because it is easy to over-read: these tags govern the
-// TUI's load/save path (loadEnvWithMigration -> Env -> saveEnvToFile). They do
+// path of an Env (loadEnvWithMigration -> Env -> createEnvironment). They do
 // not execute on the generate path. Generation renders from loadEnvToMap, which
 // unmarshals into map[string]interface{} — ComputePool is never instantiated
 // there. An absent YAML key is an absent map key and renders as absent; 0 is
@@ -740,6 +741,58 @@ type Domain struct {
 
 	// Additional domains for CloudFront and other services (centralized management)
 	AdditionalDomains []AdditionalDomain `yaml:"additional_domains,omitempty"`
+}
+
+// UnmarshalYAML reads a domain block. A block without create_domain_zone, or
+// with an empty one, creates the zone, as in env/main.hbs.
+func (d *Domain) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type plain Domain
+	var read plain
+	if err := unmarshal(&read); err != nil {
+		return err
+	}
+	var given struct {
+		CreateDomainZone *bool `yaml:"create_domain_zone"`
+	}
+	if err := unmarshal(&given); err != nil {
+		return err
+	}
+	*d = Domain(read)
+	d.CreateDomainZone = given.CreateDomainZone == nil || *given.CreateDomainZone
+	return nil
+}
+
+// zoneOwner says what makes the hosted zone of an environment.
+type zoneOwner int
+
+const (
+	// zoneLookedUp - the zone exists already and the apply only reads it.
+	zoneLookedUp zoneOwner = iota
+	// zoneOfDomain - module.domain creates it.
+	zoneOfDomain
+	// zoneOfDelegation - module.dns_delegation creates it and writes the NS
+	// record in the root zone.
+	zoneOfDelegation
+)
+
+// zoneOwner is the choice env/main.hbs makes: with root_zone_id set it never
+// reads create_domain_zone.
+func (d Domain) zoneOwner() zoneOwner {
+	switch {
+	case d.RootZoneID != "":
+		return zoneOfDelegation
+	case d.CreateDomainZone:
+		return zoneOfDomain
+	}
+	return zoneLookedUp
+}
+
+// zoneAddress is where terraform state holds the zone that the apply creates.
+func (d Domain) zoneAddress() string {
+	if d.zoneOwner() == zoneOfDelegation {
+		return delegatedZoneAddress
+	}
+	return zoneTargetAddress
 }
 
 type PostgresEngineVersion string
@@ -1410,15 +1463,20 @@ func createEnv(name, env, vpcCIDR string) Env {
 			Dbname:        "",
 			Username:      "",
 			PublicAccess:  false,
-			EngineVersion: "16.x",
+			EngineVersion: "16",
 			// Aurora defaults (schema v2)
 			Aurora:      false,
 			MinCapacity: 0.5,
 			MaxCapacity: 1.0,
+			// A standard instance: what a file without these keys gets from the
+			// migrations and the template.
+			AllocatedStorage:  20,
+			StorageEncrypted:  true,
+			SkipFinalSnapshot: true,
 		},
 		Cognito: Cognito{
 			Enabled:                false,
-			EnableWebClient:        false,
+			EnableWebClient:        true,
 			EnableDashboardClient:  false,
 			DashboardCallbackURLs:  []string{},
 			EnableUserPoolDomain:   false,
@@ -1530,29 +1588,11 @@ func loadEnvToMap(name string) (map[string]interface{}, error) {
 	}
 
 	// Convert to JSON-compatible format for template rendering
-	converted := convertToJSONCompatible(e)
-	if convertedMap, ok := converted.(map[string]interface{}); ok {
-		return convertedMap, nil
+	if converted, ok := convertToJSONCompatible(e).(map[string]interface{}); ok {
+		e = converted
 	}
-
+	applySessionIdentityMap(strings.TrimSuffix(filepath.Base(name), filepath.Ext(name)), e)
 	return e, nil
-}
-
-func saveEnv(e Env) error {
-	yamlData, err := yaml.Marshal(e)
-	if err != nil {
-		return err
-	}
-	filename := e.Env + ".yaml"
-	return os.WriteFile(filename, yamlData, 0o644)
-}
-
-func saveEnvToFile(e Env, filepath string) error {
-	yamlData, err := yaml.Marshal(e)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath, yamlData, 0o644)
 }
 
 // var AWSRegions = []string{

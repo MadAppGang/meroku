@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -568,18 +567,26 @@ func exportYAMLAWSEnv(env Env, out io.Writer) {
 	if envName == "" {
 		envName = "this environment"
 	}
-	set := func(name, want string) {
+	session := currentSessionIdentity()
+	if session.EnvName != env.Env {
+		session = sessionIdentity{}
+	}
+	set := func(name, want, fromSession string) {
 		if want == "" {
 			return
 		}
 		if shell := os.Getenv(name); shell != "" && shell != want {
-			fmt.Fprintf(out, "ℹ️  %s in this shell is %q; %s says %q. meroku uses %q for %s.\n", name, shell, yamlName, want, want, envName)
+			source := yamlName + " says"
+			if want == fromSession {
+				source = "this session uses"
+			}
+			fmt.Fprintf(out, "ℹ️  %s in this shell is %q; %s %q. meroku uses %q for %s.\n", name, shell, source, want, want, envName)
 		}
 		os.Setenv(name, want)
 	}
-	set("AWS_PROFILE", env.AWSProfile)
+	set("AWS_PROFILE", env.AWSProfile, session.Profile)
 	if env.Region != "" {
-		set("AWS_REGION", env.Region)
+		set("AWS_REGION", env.Region, session.Region)
 		if os.Getenv("AWS_DEFAULT_REGION") != env.Region {
 			os.Setenv("AWS_DEFAULT_REGION", env.Region)
 		}
@@ -981,6 +988,59 @@ type terraformStateFile struct {
 	} `json:"resources"`
 }
 
+// terraformStateAddresses are the addresses of every instance in a state, as
+// terraform state list prints them. No state has none.
+func terraformStateAddresses(data []byte) (map[string]bool, error) {
+	instances, err := terraformStateInstances(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(instances))
+	for address := range instances {
+		out[address] = true
+	}
+	return out, nil
+}
+
+// terraformStateInstances are the instances of a state as it writes them, by
+// address. One that waits for its deletion is there only without another.
+func terraformStateInstances(data []byte) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	if len(data) == 0 {
+		return out, nil
+	}
+	var f terraformStateFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+	}
+	for _, r := range f.Resources {
+		address := r.Type + "." + r.Name
+		if r.Mode == "data" {
+			address = "data." + address
+		}
+		if r.Module != "" {
+			address = r.Module + "." + address
+		}
+		for _, raw := range r.Instances {
+			var inst struct {
+				IndexKey json.RawMessage `json:"index_key"`
+				Deposed  string          `json:"deposed"`
+			}
+			if err := json.Unmarshal(raw, &inst); err != nil {
+				return nil, fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+			}
+			at := address
+			if key := string(inst.IndexKey); key != "" && key != "null" {
+				at += "[" + key + "]"
+			}
+			if out[at] == nil || inst.Deposed == "" {
+				out[at] = raw
+			}
+		}
+	}
+	return out, nil
+}
+
 // summarizeTerraformState counts what a state tracks.
 //
 // It counts instances, not resource blocks, so the number matches what
@@ -1031,7 +1091,7 @@ func summarizeTerraformState(data []byte) (remoteStateSummary, error) {
 //
 // Read-only by construction: a single GetObject, no writes, no locks.
 func lookupRemoteStateFromS3(ctx context.Context, env Env) (remoteStateSummary, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(env.Region))
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
 		return remoteStateSummary{}, fmt.Errorf("failed to load AWS configuration: %w", err)
 	}
@@ -1056,6 +1116,10 @@ func readRemoteStateSummary(ctx context.Context, client *s3.Client, env Env) (re
 	data, err := io.ReadAll(io.LimitReader(out.Body, maxRemoteStateBytes))
 	if err != nil {
 		return remoteStateSummary{}, fmt.Errorf("failed to read s3://%s/%s: %w", env.StateBucket, env.StateFile, err)
+	}
+	// Terraform takes an empty object for no state.
+	if len(data) == 0 {
+		return remoteStateSummary{}, errRemoteStateAbsent
 	}
 
 	summary, err := summarizeTerraformState(data)

@@ -25,7 +25,7 @@ const (
 // res must come from checkDNSPreflight so that ZoneNameservers and ParentDomain
 // are populated.
 func runDelegationFlow(ctx context.Context, e Env, res dnsPreflightResult) error {
-	if res.Plan == dnsPlanNormal || res.Plan == dnsPlanSkip {
+	if res.Plan == dnsPlanNormal || res.Plan == dnsPlanSkip || res.Plan == dnsPlanApplyCreates {
 		fmt.Print(describeDNSPreflight(res))
 		return nil
 	}

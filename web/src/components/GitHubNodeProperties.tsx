@@ -10,6 +10,7 @@ import {
 	isGitHubOIDCNotApplicable,
 } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { type ChangeOnServer, sendOnly } from "../utils/environmentFile";
 import { Button } from "./ui/button";
 import {
 	Card,
@@ -25,6 +26,8 @@ import { Switch } from "./ui/switch";
 interface GitHubNodePropertiesProps {
 	config: YamlInfrastructureConfig;
 	onConfigChange: (config: Partial<YamlInfrastructureConfig>) => void;
+	/** Shows the environment file again after the request has changed it. */
+	changeOnServer?: ChangeOnServer;
 }
 
 /**
@@ -81,6 +84,7 @@ function conflictOwner(conflict: GitHubOIDCSubjectConflict): string {
 export function GitHubNodeProperties({
 	config,
 	onConfigChange,
+	changeOnServer = sendOnly,
 }: GitHubNodePropertiesProps) {
 	const uid = useId();
 	const isEnabled = config.workload?.enable_github_oidc ?? false;
@@ -114,8 +118,9 @@ export function GitHubNodeProperties({
 		// user has already switched to another.
 		let current = true;
 
-		infrastructureApi
-			.getGitHubOIDCStatus(config.env)
+		const env = config.env;
+		// The check records in the environment file who creates the provider.
+		changeOnServer(() => infrastructureApi.getGitHubOIDCStatus(env))
 			.then((status) => {
 				if (!current) return;
 				setProviderStatus(status);
@@ -132,7 +137,7 @@ export function GitHubNodeProperties({
 		return () => {
 			current = false;
 		};
-	}, [isEnabled, config.env]);
+	}, [isEnabled, config.env, changeOnServer]);
 
 	// Serialised so the effect keys off the subjects themselves. The array
 	// identity changes on every render when the field is absent, which would

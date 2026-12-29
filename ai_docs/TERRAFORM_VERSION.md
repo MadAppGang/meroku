@@ -289,15 +289,23 @@ What it does, in order:
 | 1 | refused before the push started; the state object is as it was |
 | 3 | the push was started and the result is not confirmed (Terraform failed, a signal, the read failed, or it shows something else). The text names the backup and says to check `meroku terraform version <env>` |
 
-A killed upgrade (SIGKILL, power loss) leaves its lock. Other meroku commands judge it by
-its `Info`: on the same host, `ps -o comm= -p <pid>` reporting the recorded executable name
-(first 15 bytes) means the upgrade still runs, and the deploy and the destroy screen say
-`meroku PID <n>` and offer no key to stop it or release the lock. Only a lookup that ran and
-found no such process makes the lock stale. Anything else (another host, no `ps`, a `ps`
-that fails or writes to stderr, a pid that exists under another name, an `Info` that does
-not parse) keeps the lock, and the text names who holds it and the `force-unlock` command.
-The same three answers apply to a lock held by a `terraform` process: a `pgrep` or `lsof`
-that is missing or fails means "cannot check", not "gone".
+A killed upgrade (SIGKILL, power loss) leaves its lock, and no meroku command removes that
+lock. They judge it by its `Info` only to say what they found:
+
+- On the same host, `ps -o comm= -p <pid>` reports the recorded executable name (first 15
+  bytes): the upgrade still runs. The deploy and the destroy screen say `meroku PID <n>` and
+  offer no key to stop it or release the lock.
+- The lookup ran and found no such process: the upgrade has ended. The lock still stays,
+  because the `terraform state push -lock=false` it started can outlive it and still write the
+  state. The text says so and names the `force-unlock` command, for a person to run when no
+  terraform of the upgrade is left.
+- Anything else (another host, no `ps`, a `ps` that fails or writes to stderr, a pid that
+  exists under another name, an `Info` that does not parse): the text says that meroku could
+  not check, and names who holds the lock and the `force-unlock` command.
+
+This holds for every lock that meroku itself wrote. A lock written by a `terraform` process is
+stale when it was taken on this host and the process search ran and found no terraform; a
+`pgrep` or `lsof` that is missing or fails means "cannot check", not "gone".
 
 Every in-product lock removal (the deploy's stale-lock cleanup, the destroy screen's `[u]`,
 the upgrade's own release) is an S3 delete conditional on the ETag of the object that was

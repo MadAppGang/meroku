@@ -386,7 +386,7 @@ func getBridgeVariables(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load environment config to check conditionals
-	envData, err := loadEnv(env)
+	envData, err := loadWebEnv(env)
 
 	variables := []BridgeVariable{
 		{Name: "local.bridge.project", Description: "Project name", Type: "string"},

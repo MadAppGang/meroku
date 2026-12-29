@@ -67,18 +67,24 @@ func looksLikeEnvironmentConfig(name string) bool {
 			continue
 		}
 
-		var probe struct {
-			Project string `yaml:"project"`
-			Env     string `yaml:"env"`
-		}
-		if err := yaml.Unmarshal(data, &probe); err != nil {
-			continue
-		}
-		if probe.Project != "" && probe.Env != "" {
+		if looksLikeEnvironmentData(data) {
 			return true
 		}
 	}
 	return false
+}
+
+// looksLikeEnvironmentData is looksLikeEnvironmentConfig for the content of a
+// file.
+func looksLikeEnvironmentData(data []byte) bool {
+	var probe struct {
+		Project string `yaml:"project"`
+		Env     string `yaml:"env"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return false
+	}
+	return probe.Project != "" && probe.Env != ""
 }
 
 func selectEnvironment() error {
@@ -134,6 +140,25 @@ func selectEnvironment() error {
 		selected = envName
 	}
 
+	return useEnvironment(selected)
+}
+
+// useEnvironment makes selected the environment of this session: it settles the
+// AWS profile and region, asks for an account when the environment has none, and
+// offers to connect env/<env>/ to the deployed state. A profile that it finds
+// because the configured one does not fit is used for the session and not
+// written to the YAML.
+func useEnvironment(selected string) (err error) {
+	// The YAML's own values decide, not those of an earlier selection, which
+	// stay in force when this one fails.
+	previous := currentSessionIdentity()
+	setSessionIdentity(sessionIdentity{})
+	defer func() {
+		if err != nil {
+			setSessionIdentity(previous)
+		}
+	}()
+
 	// Load the selected environment
 	env, err := loadEnv(selected)
 	if err != nil {
@@ -153,8 +178,9 @@ func selectEnvironment() error {
 		}
 	}
 
-	// Check if this environment has account_id
-	if env.AccountID == "" {
+	// An account that was picked just now needs no second check.
+	hasAccount := env.AccountID != ""
+	if !hasAccount {
 		fmt.Printf("\nNo AWS account configured for '%s' environment.\n", selected)
 		err = selectAWSProfileForEnv(selected)
 		if err != nil {
@@ -169,85 +195,34 @@ func selectEnvironment() error {
 		})
 		// Reload environment to get the updated account_id
 		env, _ = loadEnv(selected)
-	} else {
-		// Environment has account_id, try to find matching profile
-		if env.AWSProfile != "" {
-			// First try the saved profile
-			accountID, err := getAWSAccountID(env.AWSProfile)
-			if err != nil || accountID != env.AccountID {
-				// Saved profile doesn't work or doesn't match, find the correct one
-				profile, err := findAWSProfileByAccountID(env.AccountID)
-				if err != nil {
-					huh.NewNote().
-						Title("AWS Profile Not Found").
-						Description(fmt.Sprintf("No AWS profile found for account ID: %s\n\nPlease configure AWS access for this account or select a different environment.", env.AccountID)).
-						Run()
-					return fmt.Errorf("no AWS profile found for account ID: %s", env.AccountID)
-				}
-				// Validate region if environment already has one configured
-				if env.Region != "" {
-					profileRegion, err := getAWSRegion(profile)
-					if err == nil && profileRegion != "" && profileRegion != env.Region {
-						huh.NewNote().
-							Title("Region Mismatch Error").
-							Description(fmt.Sprintf("The AWS profile '%s' is configured for region '%s', but the environment '%s' requires region '%s'.\n\nPlease use a profile configured for the correct region or update the environment configuration.", profile, profileRegion, selected, env.Region)).
-							Run()
-						return fmt.Errorf("region mismatch: profile region %s != environment region %s", profileRegion, env.Region)
-					}
-				}
-				// Update the environment with the correct profile
-				env.AWSProfile = profile
-				// Set region if it's empty
-				if env.Region == "" {
-					region, err := getAWSRegion(profile)
-					if err == nil && region != "" {
-						env.Region = region
-					}
-				}
-				saveEnvToFile(env, selected+".yaml")
-			}
-		} else {
-			// No profile saved, try to find one
-			profile, err := findAWSProfileByAccountID(env.AccountID)
-			if err != nil {
-				huh.NewNote().
-					Title("AWS Profile Not Found").
-					Description(fmt.Sprintf("No AWS profile found for account ID: %s\n\nPlease configure AWS access for this account or select a different environment.", env.AccountID)).
-					Run()
-				return fmt.Errorf("no AWS profile found for account ID: %s", env.AccountID)
-			}
-			// Validate region if environment already has one configured
-			if env.Region != "" {
-				profileRegion, err := getAWSRegion(profile)
-				if err == nil && profileRegion != "" && profileRegion != env.Region {
-					huh.NewNote().
-						Title("Region Mismatch Error").
-						Description(fmt.Sprintf("The AWS profile '%s' is configured for region '%s', but the environment '%s' requires region '%s'.\n\nPlease use a profile configured for the correct region or update the environment configuration.", profile, profileRegion, selected, env.Region)).
-						Run()
-					return fmt.Errorf("region mismatch: profile region %s != environment region %s", profileRegion, env.Region)
-				}
-			}
-			// Update the environment with the found profile
-			env.AWSProfile = profile
-			// Set region if it's empty
-			if env.Region == "" {
-				region, err := getAWSRegion(profile)
-				if err == nil && region != "" {
-					env.Region = region
-				}
-			}
-			saveEnvToFile(env, selected+".yaml")
-		}
 	}
 
-	// Check if region is empty and try to get it from the profile
-	if env.Region == "" && env.AWSProfile != "" {
-		region, err := getAWSRegion(env.AWSProfile)
-		if err == nil && region != "" {
-			env.Region = region
-			saveEnvToFile(env, selected+".yaml")
+	configured := yamlIdentity{Profile: env.AWSProfile, Region: env.Region}
+	if hasAccount {
+		profile, err := profileForAccount(env.AWSProfile, env.AccountID)
+		if err != nil {
+			huh.NewNote().
+				Title("AWS Profile Not Found").
+				Description(fmt.Sprintf("No AWS profile found for account ID: %s\n\nPlease configure AWS access for this account or select a different environment.", env.AccountID)).
+				Run()
+			return fmt.Errorf("no AWS profile found for account ID: %s", env.AccountID)
 		}
+		// Validate region if environment already has one configured
+		if profile != env.AWSProfile && env.Region != "" {
+			profileRegion, err := getAWSRegion(profile)
+			if err == nil && profileRegion != "" && profileRegion != env.Region {
+				huh.NewNote().
+					Title("Region Mismatch Error").
+					Description(fmt.Sprintf("The AWS profile '%s' is configured for region '%s', but the environment '%s' requires region '%s'.\n\nPlease use a profile configured for the correct region or update the environment configuration.", profile, profileRegion, selected, env.Region)).
+					Run()
+				return fmt.Errorf("region mismatch: profile region %s != environment region %s", profileRegion, env.Region)
+			}
+		}
+		env.AWSProfile = profile
 	}
+	env.Region = regionForSession(env)
+	useIdentityForSession(selected, configured, env.AWSProfile, env.Region)
+	printSessionIdentity(selected, configured, env)
 
 	// Set AWS_PROFILE and AWS_REGION environment variables
 	if env.AWSProfile != "" {

@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +21,8 @@ import (
 	sdtypes "github.com/aws/aws-sdk-go-v2/service/servicediscovery/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"gopkg.in/yaml.v2"
+
+	"madappgang.com/meroku/yamledit"
 )
 
 type Environment struct {
@@ -33,10 +35,51 @@ type Environment struct {
 
 type ConfigResponse struct {
 	Content string `json:"content"`
+	// Digest identifies Content. A save that sends it back is refused when the
+	// file has changed since.
+	Digest string `json:"digest"`
 }
 
 type ErrorResponse struct {
 	Error string `json:"error"`
+	// Code names an error the client tells apart from others.
+	Code string `json:"code,omitempty"`
+}
+
+// requestError is a failed request with the HTTP status that answers it.
+type requestError struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *requestError) Error() string { return e.msg }
+
+// writeEnvFileError answers a request that could not read or change an env
+// YAML.
+func writeEnvFileError(w http.ResponseWriter, err error) {
+	var (
+		request     *requestError
+		changed     *yamledit.ChangedError
+		ambiguous   *yamledit.AmbiguousError
+		unsupported *yamledit.UnsupportedError
+	)
+	switch {
+	case errors.As(err, &request):
+		writeJSON(w, request.status, ErrorResponse{Error: request.msg, Code: request.code})
+	case errors.As(err, &changed):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error() + ". Nothing was saved. Load it again and repeat the change", Code: "config_changed"})
+	case errors.As(err, &unsupported):
+		writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: err.Error(), Code: "yaml_unsupported"})
+	case errors.As(err, &ambiguous):
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, os.ErrNotExist):
+		writeAPIError(w, http.StatusNotFound, "environment not found")
+	case errors.Is(err, errEnvYAMLBusy):
+		writeAPIError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func getEnvironments(w http.ResponseWriter, r *http.Request) {
@@ -47,35 +90,31 @@ func getEnvironments(w http.ResponseWriter, r *http.Request) {
 
 	var environments []Environment
 
-	// Read only files in the current directory (not subdirectories)
-	files, err := os.ReadDir(".")
+	names, paths, err := projectEnvFiles(".")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".yaml") {
-			name := strings.TrimSuffix(file.Name(), ".yaml")
-			env := Environment{
-				Name: name,
-				Path: file.Name(),
-			}
-
-			// Check if this is the active environment
-			if name == selectedEnvironment {
-				env.IsActive = true
-				env.Profile = selectedAWSProfile
-
-				// Load the environment to get account ID
-				if envData, err := loadEnv(name); err == nil {
-					env.AccountID = envData.AccountID
-				}
-			}
-
-			environments = append(environments, env)
+	for _, name := range names {
+		env := Environment{
+			Name: name,
+			Path: paths[name],
 		}
+
+		// Check if this is the active environment
+		if name == selectedEnvironment {
+			env.IsActive = true
+			env.Profile = selectedAWSProfile
+
+			// Load the environment to get account ID
+			if envData, err := loadWebEnv(name); err == nil {
+				env.AccountID = envData.AccountID
+			}
+		}
+
+		environments = append(environments, env)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -88,29 +127,98 @@ func getEnvironmentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	envName, ok := envNameParameter(w, r)
+	if !ok {
+		return
+	}
+	f, err := readProjectEnvFile("", envName)
+	if err != nil {
+		writeEnvFileError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ConfigResponse{Content: string(f.Data), Digest: f.Digest.String()})
+}
+
+// envNameParameter returns the name parameter, or answers the request when it
+// is missing or cannot name an environment.
+func envNameParameter(w http.ResponseWriter, r *http.Request) (string, bool) {
 	envName := r.URL.Query().Get("name")
 	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "name parameter is required"})
-		return
+		writeAPIError(w, http.StatusBadRequest, "name parameter is required")
+		return "", false
 	}
+	if err := validEnvName(envName); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return "", false
+	}
+	return envName, true
+}
 
-	filename := fmt.Sprintf("%s.yaml", envName)
+// webEnvParameter loads the environment that the env parameter names, or
+// answers the request when there is none.
+func webEnvParameter(w http.ResponseWriter, r *http.Request) (Env, bool) {
+	envName := r.URL.Query().Get("env")
+	if envName == "" {
+		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
+		return Env{}, false
+	}
+	if err := validEnvName(envName); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return Env{}, false
+	}
+	e, err := loadWebEnv(envName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		writeAPIError(w, http.StatusNotFound, "environment not found")
+		return Env{}, false
+	case err != nil:
+		writeAPIError(w, http.StatusInternalServerError, "failed to parse environment config")
+		return Env{}, false
+	}
+	return e, true
+}
 
-	content, err := os.ReadFile(filename)
+// loadWebEnv loads an environment of the served project, the working
+// directory, without writing its file.
+func loadWebEnv(name string) (Env, error) {
+	f, err := readProjectEnvFile("", name)
 	if err != nil {
-		if os.IsNotExist(err) {
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		} else {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
-		}
-		return
+		return Env{}, err
 	}
+	return f.loadEnv()
+}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ConfigResponse{Content: string(content)})
+// loadWebEnvMap loads an environment of the served project as the map
+// applyTemplate renders from, without writing its file, and returns the path of
+// the file.
+func loadWebEnvMap(name string) (path string, envMap map[string]interface{}, err error) {
+	f, err := readProjectEnvFile("", name)
+	if err != nil {
+		return "", nil, err
+	}
+	envMap, err = f.loadEnvMap()
+	return f.Path, envMap, err
+}
+
+// webEnvExists reports whether name is an environment of the served project.
+// One whose file cannot be read or parsed is.
+func webEnvExists(name string) bool {
+	if validEnvName(name) != nil {
+		return false
+	}
+	_, err := readProjectEnvFile("", name)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// configUpdateRequest is the body of a save.
+type configUpdateRequest struct {
+	Content *string `json:"content"`
+	// Digest is the one that came with the text the change was made from.
+	// Without it the save is not checked against other writers.
+	Digest *string `json:"digest"`
+	// Mode "raw" stores Content as it is. Without a mode only the values that
+	// differ from the file are changed.
+	Mode *string `json:"mode"`
 }
 
 func updateEnvironmentConfig(w http.ResponseWriter, r *http.Request) {
@@ -119,42 +227,100 @@ func updateEnvironmentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("name")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "name parameter is required"})
-		return
-	}
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to read request body"})
+	envName, ok := envNameParameter(w, r)
+	if !ok {
 		return
 	}
 	defer r.Body.Close()
-
-	var req struct {
-		Content string `json:"content"`
+	var req configUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON")
+		return
 	}
-
-	if err := json.Unmarshal(body, &req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid JSON"})
+	switch {
+	case req.Content == nil:
+		writeAPIError(w, http.StatusBadRequest, "content is required")
+		return
+	case req.Mode != nil && *req.Mode != "raw":
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("unknown mode %q: the only mode is \"raw\"", *req.Mode))
 		return
 	}
 
-	filename := fmt.Sprintf("%s.yaml", envName)
-
-	err = os.WriteFile(filename, []byte(req.Content), 0644)
+	saved, err := saveEnvironmentConfig("", envName, req)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
+		writeEnvFileError(w, err)
 		return
 	}
+	saved.Message = "configuration updated successfully"
+	writeJSON(w, http.StatusOK, saved)
+}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"message": "configuration updated successfully"})
+// configUpdateResponse is the answer to a save.
+type configUpdateResponse struct {
+	Message string `json:"message"`
+	// Digest is the one of the file after the save.
+	Digest string `json:"digest"`
+	// Backup is the copy of the file as it was before, when one was made.
+	Backup string `json:"backup,omitempty"`
+	// LostComments went with what the save removed. The backup has them.
+	LostComments []commentNote `json:"lost_comments,omitempty"`
+}
+
+// saveEnvironmentConfig saves the text of a web editor.
+func saveEnvironmentConfig(root, envName string, req configUpdateRequest) (saved configUpdateResponse, err error) {
+	found, err := readProjectEnvFile(root, envName)
+	if err != nil {
+		return saved, err
+	}
+	err = withEnvYAMLLock(found.Root, func() error {
+		f, err := readProjectEnvFile(root, envName)
+		if err != nil {
+			return err
+		}
+		if req.Digest != nil && *req.Digest != f.Digest.String() {
+			return &yamledit.ChangedError{Path: f.Path}
+		}
+		options := envWriteOptions{Locked: true}
+		var change yamlChange
+		if req.Mode != nil {
+			change, err = f.replaceText([]byte(*req.Content))
+			// The text of a file that cannot be read may be all there is of
+			// its data.
+			_, unreadable := yamledit.Decode(f.Data)
+			options.Backup = unreadable != nil
+		} else {
+			change, err = f.applyBrowserSave([]byte(*req.Content))
+			options.Backup = len(change.Lost) > 0
+		}
+		var unsupported *yamledit.UnsupportedError
+		if errors.As(err, &unsupported) {
+			return &requestError{
+				status: http.StatusUnprocessableEntity,
+				code:   "yaml_unsupported",
+				msg:    fmt.Sprintf("%s: %v. meroku cannot make this change without losing comments or formatting, so nothing was saved. Change the file in a text editor", f.Path, err),
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%s was not saved: %w", f.Path, err)
+		}
+		saved.Digest = yamledit.DigestOf(change.Data).String()
+		if !change.changed() {
+			return nil
+		}
+		saved.LostComments = f.commentNotes(change.Lost)
+		saved.Backup, err = change.write(options)
+		return err
+	})
+	return saved, err
+}
+
+// replaceText changes the whole text of the file to data, which must be a
+// readable env YAML.
+func (f envFile) replaceText(data []byte) (yamlChange, error) {
+	if _, err := yamledit.Decode(data); err != nil {
+		return yamlChange{}, fmt.Errorf("the posted text: %w", err)
+	}
+	return yamlChange{From: f, Data: data}, nil
 }
 
 type AccountInfo struct {
@@ -300,26 +466,8 @@ func getECSClusterInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config to get project name
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -380,26 +528,8 @@ func getECSNetworkInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config to get project name
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -590,26 +720,8 @@ func getECSServicesInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -751,38 +863,34 @@ func getECRSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var sources []ECRSource
+	// The page counts and searches both lists, so neither may be null.
+	sources := []ECRSource{}
 
-	// Read all .yaml files in the current directory
-	files, err := os.ReadDir(".")
+	names, _, err := projectEnvFiles(".")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".yaml") {
-			envName := strings.TrimSuffix(file.Name(), ".yaml")
+	for _, envName := range names {
+		// Load the environment config
+		envConfig, err := loadWebEnv(envName)
+		if err != nil {
+			continue // Skip files that can't be loaded
+		}
 
-			// Load the environment config
-			envConfig, err := loadEnv(envName)
-			if err != nil {
-				continue // Skip files that can't be loaded
+		// Only include environments with local ECR strategy
+		if envConfig.ECRStrategy == "local" && envConfig.AccountID != "" {
+			source := ECRSource{
+				Name:            envName,
+				AccountID:       envConfig.AccountID,
+				Region:          envConfig.Region,
+				ECRStrategy:     envConfig.ECRStrategy,
+				TrustedAccounts: append([]ECRTrustedAccount{}, envConfig.ECRTrustedAccounts...),
 			}
 
-			// Only include environments with local ECR strategy
-			if envConfig.ECRStrategy == "local" && envConfig.AccountID != "" {
-				source := ECRSource{
-					Name:            envName,
-					AccountID:       envConfig.AccountID,
-					Region:          envConfig.Region,
-					ECRStrategy:     envConfig.ECRStrategy,
-					TrustedAccounts: envConfig.ECRTrustedAccounts,
-				}
-
-				sources = append(sources, source)
-			}
+			sources = append(sources, source)
 		}
 	}
 
@@ -797,131 +905,30 @@ func configureCrossAccountECR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to read request body"})
-		return
-	}
 	defer r.Body.Close()
-
 	var req ConfigureCrossAccountECRRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid JSON"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-
-	// Validate inputs
 	if req.SourceEnv == "" || req.TargetEnv == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "source_env and target_env are required"})
+		writeAPIError(w, http.StatusBadRequest, "source_env and target_env are required")
 		return
 	}
-
 	if req.SourceEnv == req.TargetEnv {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "source and target environments must be different"})
+		writeAPIError(w, http.StatusBadRequest, "source and target environments must be different")
 		return
 	}
 
-	// Load source environment
-	sourceEnv, err := loadEnv(req.SourceEnv)
+	connected, err := connectCrossAccountECR("", req.SourceEnv, req.TargetEnv)
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("source environment not found: %v", err)})
+		writeEnvFileError(w, err)
 		return
 	}
 
-	// Validate source has local ECR strategy
-	if sourceEnv.ECRStrategy != "local" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "source environment must have ecr_strategy: local"})
-		return
-	}
-
-	if sourceEnv.AccountID == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "source environment must have account_id configured"})
-		return
-	}
-
-	// Validate source account ID format
-	if !isValidAWSAccountID(sourceEnv.AccountID) {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("invalid source account ID format (must be 12 digits): %s", sourceEnv.AccountID)})
-		return
-	}
-
-	// Load target environment
-	targetEnv, err := loadEnv(req.TargetEnv)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("target environment not found: %v", err)})
-		return
-	}
-
-	if targetEnv.AccountID == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "target environment must have account_id configured"})
-		return
-	}
-
-	// Validate target account ID format
-	if !isValidAWSAccountID(targetEnv.AccountID) {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("invalid target account ID format (must be 12 digits): %s", targetEnv.AccountID)})
-		return
-	}
-
-	// Update target environment: set to cross_account mode
-	targetEnv.ECRStrategy = "cross_account"
-	targetEnv.ECRAccountID = sourceEnv.AccountID
-	targetEnv.ECRAccountRegion = sourceEnv.Region
-	targetEnv.ECRImageEvents = true
-
-	// Update source environment: add target to trusted accounts (if not already present)
-	trustedAccount := ECRTrustedAccount{
-		AccountID:          targetEnv.AccountID,
-		Env:                targetEnv.Env,
-		Region:             targetEnv.Region,
-		ForwardImageEvents: true,
-	}
-
-	// Check for duplicates
-	isDuplicate := false
-	for i, ta := range sourceEnv.ECRTrustedAccounts {
-		if ta.AccountID == trustedAccount.AccountID && ta.Env == trustedAccount.Env {
-			sourceEnv.ECRTrustedAccounts[i].ForwardImageEvents = true
-			isDuplicate = true
-			break
-		}
-	}
-
-	if !isDuplicate {
-		sourceEnv.ECRTrustedAccounts = append(sourceEnv.ECRTrustedAccounts, trustedAccount)
-	}
-
-	// Save both files
-	if err := saveEnvToFile(sourceEnv, fmt.Sprintf("%s.yaml", req.SourceEnv)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("failed to save source environment: %v", err)})
-		return
-	}
-
-	if err := saveEnvToFile(targetEnv, fmt.Sprintf("%s.yaml", req.TargetEnv)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("failed to save target environment: %v", err)})
-		return
-	}
-
-	// Build response
 	response := ConfigureCrossAccountECRResponse{
-		Success: true,
-		ModifiedFiles: []string{
-			fmt.Sprintf("%s.yaml", req.SourceEnv),
-			fmt.Sprintf("%s.yaml", req.TargetEnv),
-		},
+		Success:       true,
+		ModifiedFiles: connected.Written,
 		NextSteps: []string{
 			fmt.Sprintf("1. Generate Terraform configuration: make infra-gen-%s", req.TargetEnv),
 			fmt.Sprintf("2. Deploy target environment first, so it can accept image events: make infra-apply env=%s", req.TargetEnv),
@@ -930,17 +937,175 @@ func configureCrossAccountECR(w http.ResponseWriter, r *http.Request) {
 			"5. Verify cross-account access is working",
 		},
 	}
+	source, target := connected.Source, connected.Target
+	response.SourceEnv.Name = source.Env
+	response.SourceEnv.AccountID = source.AccountID
+	response.SourceEnv.Region = source.Region
+	response.TargetEnv.Name = target.Env
+	response.TargetEnv.AccountID = target.AccountID
+	response.TargetEnv.Region = target.Region
+	writeJSON(w, http.StatusOK, response)
+}
 
-	response.SourceEnv.Name = sourceEnv.Env
-	response.SourceEnv.AccountID = sourceEnv.AccountID
-	response.SourceEnv.Region = sourceEnv.Region
+// ecrConnection is a pair of environments of which Target pulls its images from
+// the registry of Source.
+type ecrConnection struct {
+	Source, Target Env      // as their YAMLs say
+	Written        []string // the files that changed
+}
 
-	response.TargetEnv.Name = targetEnv.Env
-	response.TargetEnv.AccountID = targetEnv.AccountID
-	response.TargetEnv.Region = targetEnv.Region
+// connectCrossAccountECR makes environment target use the ECR registry of
+// environment source, and source trust target. It changes only the keys that
+// say so. A repeated call finds nothing to change.
+func connectCrossAccountECR(root, source, target string) (ecrConnection, error) {
+	c := ecrConnection{Written: []string{}}
+	paths := map[string]string{}
+	var lockRoot string
+	for _, env := range []struct{ role, name string }{{"source", source}, {"target", target}} {
+		if err := validEnvName(env.name); err != nil {
+			return c, &requestError{status: http.StatusBadRequest, msg: err.Error()}
+		}
+		f, err := readProjectEnvFile(root, env.name)
+		if errors.Is(err, os.ErrNotExist) {
+			return c, &requestError{status: http.StatusNotFound, msg: fmt.Sprintf("%s environment not found: %v", env.role, err)}
+		}
+		if err != nil {
+			return c, err
+		}
+		// The keys below belong to the current schema.
+		if _, err := migrateEnvFile(f.Path, os.Stdout); err != nil {
+			return c, err
+		}
+		paths[env.role], lockRoot = f.Path, f.Root
+	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	err := withEnvYAMLLock(lockRoot, func() error {
+		sourceFile, sourceData, err := readECREnv(paths["source"], &c.Source)
+		if err != nil {
+			return err
+		}
+		if c.Source.ECRStrategy != "local" {
+			return &requestError{status: http.StatusBadRequest, msg: "source environment must have ecr_strategy: local"}
+		}
+		if err := checkECRAccount("source", c.Source); err != nil {
+			return err
+		}
+		targetFile, targetData, err := readECREnv(paths["target"], &c.Target)
+		if err != nil {
+			return err
+		}
+		if err := checkECRAccount("target", c.Target); err != nil {
+			return err
+		}
+
+		sourceChange, err := sourceFile.applyEdits(trustECRTarget(c.Source, sourceData, c.Target))
+		if err != nil {
+			return fmt.Errorf("%s: %w. Nothing was saved", sourceFile.Path, err)
+		}
+		targetChange, err := targetFile.applyEdits(useECROf(c.Source, targetData))
+		if err != nil {
+			return fmt.Errorf("%s: %w. Nothing was saved", targetFile.Path, err)
+		}
+
+		// The source goes first. Its trust alone breaks nothing, while a target
+		// that names a registry which does not trust it cannot pull images.
+		for _, change := range []yamlChange{sourceChange, targetChange} {
+			if !change.changed() {
+				continue
+			}
+			if _, err := change.write(envWriteOptions{Locked: true}); err != nil {
+				return unfinishedECRError(c.Written, change.From.Path, err)
+			}
+			c.Written = append(c.Written, change.From.Path)
+		}
+		return nil
+	})
+	return c, err
+}
+
+func unfinishedECRError(written []string, failed string, err error) error {
+	if len(written) == 0 {
+		return fmt.Errorf("%s could not be saved, and nothing was changed: %w", failed, err)
+	}
+	return &requestError{
+		status: http.StatusInternalServerError,
+		msg: fmt.Sprintf("%s was saved, but %s could not be: %v. Send the same request again to finish; what is saved already is kept",
+			strings.Join(written, ", "), failed, err),
+	}
+}
+
+// readECREnv reads an env YAML as its file, its data and its Env. The Env holds
+// what the file says, without the profile and region of the session.
+func readECREnv(path string, env *Env) (envFile, map[string]interface{}, error) {
+	f, err := readEnvFileAt(path)
+	if err != nil {
+		return f, nil, err
+	}
+	data, err := f.decode()
+	if err != nil {
+		return f, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := yaml.Unmarshal(f.Data, env); err != nil {
+		return f, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return f, data, nil
+}
+
+func checkECRAccount(role string, env Env) error {
+	if env.AccountID == "" {
+		return &requestError{status: http.StatusBadRequest, msg: role + " environment must have account_id configured"}
+	}
+	if !isValidAWSAccountID(env.AccountID) {
+		return &requestError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid %s account ID format (must be 12 digits): %s", role, env.AccountID)}
+	}
+	return nil
+}
+
+// useECROf returns the edits that make an environment with the given data pull
+// its images from the registry of source.
+func useECROf(source Env, data map[string]interface{}) []yamledit.Edit {
+	var edits []yamledit.Edit
+	set := func(key string, value interface{}) {
+		if old, exists := data[key]; !exists || old != value {
+			edits = append(edits, yamledit.Edit{Op: yamledit.Set, Path: yamledit.Keys(key), Value: value})
+		}
+	}
+	set("ecr_strategy", "cross_account")
+	set("ecr_account_id", source.AccountID)
+	if source.Region != "" {
+		set("ecr_account_region", source.Region)
+	} else if _, exists := data["ecr_account_region"]; exists {
+		edits = append(edits, yamledit.Edit{Op: yamledit.Remove, Path: yamledit.Keys("ecr_account_region")})
+	}
+	set("ecr_image_events", true)
+	return edits
+}
+
+// trustECRTarget returns the edits that let target pull images from the
+// registry of source, whose YAML holds data, and receive its image events.
+func trustECRTarget(source Env, data map[string]interface{}, target Env) []yamledit.Edit {
+	list := yamledit.Keys("ecr_trusted_accounts")
+	for i, trusted := range source.ECRTrustedAccounts {
+		if trusted.AccountID != target.AccountID || trusted.Env != target.Env {
+			continue
+		}
+		if trusted.ForwardImageEvents {
+			return nil
+		}
+		path := list.Append(yamledit.Index(i), yamledit.Key("forward_image_events"))
+		return []yamledit.Edit{{Op: yamledit.Set, Path: path, Value: true}}
+	}
+
+	entry := map[string]interface{}{
+		"account_id":           target.AccountID,
+		"env":                  target.Env,
+		"region":               target.Region,
+		"forward_image_events": true,
+	}
+	if entries, _ := data["ecr_trusted_accounts"].([]interface{}); len(entries) > 0 {
+		return []yamledit.Edit{{Op: yamledit.Insert, Path: list.Append(yamledit.Index(len(entries))), Value: entry}}
+	}
+	return []yamledit.Edit{{Op: yamledit.Set, Path: list, Value: []interface{}{entry}}}
 }
 
 // checkECRTrustPolicyDeployedInAWS checks if ECR repository policy is actually deployed in AWS
@@ -978,7 +1143,7 @@ func checkECRTrustPolicyDeployedInAWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load source environment
-	sourceEnv, err := loadEnv(req.SourceEnv)
+	sourceEnv, err := loadWebEnv(req.SourceEnv)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("source environment not found: %v", err)})

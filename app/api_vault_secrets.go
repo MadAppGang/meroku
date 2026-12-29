@@ -77,7 +77,7 @@ var newVaultSecretsClients = func(ctx context.Context, e Env) (vaultSecretsClien
 
 // loadEnvForVaultSecrets loads <env>.yaml without rewriting it. A variable so
 // tests can replace it.
-var loadEnvForVaultSecrets = loadEnvReadOnly
+var loadEnvForVaultSecrets = loadWebEnv
 
 // vaultSecretDeletableNamePattern is what DELETE accepts. It is wider than
 // vaultSecretNamePattern so a parameter written before secret names were

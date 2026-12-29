@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/apigatewayv2"
 	apigwtypes "github.com/aws/aws-sdk-go-v2/service/apigatewayv2/types"
-	"gopkg.in/yaml.v2"
 )
 
 type APIGatewayInfo struct {
@@ -29,26 +27,8 @@ func getAPIGatewayInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -71,6 +51,7 @@ func getAPIGatewayInfo(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithSharedConfigProfile(envConfig.AWSProfile),
+		config.WithRegion(envConfig.Region), // empty leaves the region to the profile
 	)
 	if err != nil {
 		info.Error = fmt.Sprintf("Failed to load AWS config: %v", err)

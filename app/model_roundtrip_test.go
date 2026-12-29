@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"gopkg.in/yaml.v2"
@@ -11,11 +10,11 @@ import (
 
 // envRoundTripFixture is a full-feature environment config. Every YAML key in it
 // must be claimed by a field on Env or one of the structs it contains, because
-// the test below loads it and saves it again through the same pair of functions
-// the TUI, the web API and the selectors use.
+// the test below loads it and saves it again through the functions that read an
+// environment and write a new one.
 //
 // A key no struct declares is dropped by loadEnv and never comes back out of
-// saveEnvToFile, so the saved file differs from the fixture and the test fails
+// createEnvironment, so the saved file differs from the fixture and the test fails
 // naming the missing key. That is the whole point of the fixture: it is the only
 // thing that turns "someone added a YAML key and forgot the struct field" from a
 // silent data loss on the user's next save into a red test on the commit that
@@ -65,8 +64,8 @@ func loadRoundTripFixture(t *testing.T) ([]byte, Env) {
 func TestEnvRoundTrip_SavedFileMatchesFixtureByteForByte(t *testing.T) {
 	fixture, loaded := loadRoundTripFixture(t)
 
-	savedPath := filepath.Join(t.TempDir(), loaded.Env+".yaml")
-	if err := saveEnvToFile(loaded, savedPath); err != nil {
+	savedPath, err := createEnvironment(t.TempDir(), loaded)
+	if err != nil {
 		t.Fatalf("saving the loaded environment: %v", err)
 	}
 	saved, err := os.ReadFile(savedPath)
@@ -75,7 +74,7 @@ func TestEnvRoundTrip_SavedFileMatchesFixtureByteForByte(t *testing.T) {
 	}
 
 	if !bytes.Equal(fixture, saved) {
-		t.Errorf("saveEnvToFile did not reproduce %s byte for byte.\n\nEach difference is either a YAML key no struct field claims -- dropped on load, so gone from the saved file -- or fixture formatting that yaml.Marshal does not produce. Reconcile the formatting in the fixture; never by deleting a feature key from it.\n\n--- fixture ---\n%s\n--- saved ---\n%s",
+		t.Errorf("createEnvironment did not reproduce %s byte for byte.\n\nEach difference is either a YAML key no struct field claims -- dropped on load, so gone from the saved file -- or fixture formatting that yaml.Marshal does not produce. Reconcile the formatting in the fixture; never by deleting a feature key from it.\n\n--- fixture ---\n%s\n--- saved ---\n%s",
 			envRoundTripFixture, fixture, saved)
 	}
 }

@@ -12,8 +12,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"slices"
+	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -26,7 +28,7 @@ const (
 var vpcCIDRAPIDeps = defaultVPCCIDRDeps
 
 // vpcCIDRAPILoadEnv loads the requested environment. A seam for tests.
-var vpcCIDRAPILoadEnv = loadEnv
+var vpcCIDRAPILoadEnv = loadWebEnv
 
 func getVPCCIDRReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -40,13 +42,13 @@ func getVPCCIDRReport(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
 		return
 	}
-	names, err := listEnvironmentNames()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
+	f, err := readProjectEnvFile("", envName)
+	if validEnvName(envName) != nil || errors.Is(err, os.ErrNotExist) {
+		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
 		return
 	}
-	if !slices.Contains(names, envName) {
-		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "failed to load environment "+envName+": "+err.Error())
 		return
 	}
 
@@ -78,8 +80,8 @@ func getVPCCIDRReport(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	report := inspectVPCCIDR(ctx, vpcCIDRAPIDeps(), env, vpcCIDRInspectOptions{
 		EnvName:   envName,
-		Dir:       ".",
-		WithAWS:   withAWS, // ignored by inspectVPCCIDR when candidate is set
+		Dir:       filepath.Dir(f.Path), // where the sibling environments are
+		WithAWS:   withAWS,              // ignored by inspectVPCCIDR when candidate is set
 		Count:     count,
 		Candidate: candidate,
 	})

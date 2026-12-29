@@ -237,6 +237,44 @@ func pruneNeonKept(ctx context.Context, api neonAPI, env *Env, entries []NeonKep
 	return out
 }
 
+// neonKeptInState reports whether state still holds, or holds again, the object
+// of a Kept entry. addresses are the addresses in that state, and st is where
+// the ids behind them come from.
+func neonKeptInState(st NeonStateView, addresses map[string]bool, e NeonKeptEntry) bool {
+	switch e.Kind {
+	case neonKeptProject:
+		p := st.Created.Project
+		return p != nil && p.ID == e.ProjectID && addresses[neonProjectAddress]
+	case neonKeptDatabase:
+		db, ok := st.Created.Databases[e.Database]
+		return ok && db.ProjectID == e.ProjectID && addresses[fmt.Sprintf(neonDatabaseAddressFmt, e.Database)]
+	case neonKeptRole:
+		for alias, c := range st.Connections {
+			if c.ProjectID != e.ProjectID || c.BranchID != e.BranchID {
+				continue
+			}
+			for svc, role := range c.Roles {
+				if role == e.Role && addresses[fmt.Sprintf("%s.postgresql_role.svc[%q]", neonAccessModuleAddress(alias), svc)] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// neonKeptNotInState is entries without those whose object is in state: a
+// release that did not go through, or an object that is managed again.
+func neonKeptNotInState(st NeonStateView, addresses map[string]bool, entries []NeonKeptEntry) []NeonKeptEntry {
+	var out []NeonKeptEntry
+	for _, e := range entries {
+		if !neonKeptInState(st, addresses, e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // neonKeptUsedAgain reports whether the YAML uses a kept project or database
 // as data again.
 func neonKeptUsedAgain(n *Neon, e NeonKeptEntry) bool {

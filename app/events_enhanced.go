@@ -44,6 +44,9 @@ const (
 	eventBusTypeEnhanced = "enhanced"
 )
 
+// eventBusTypes are the values event_bus.type takes.
+var eventBusTypes = []string{eventBusTypeClassic, eventBusTypeEnhanced}
+
 // awscc modes.
 const (
 	awsccModeOff     = "off"
@@ -140,6 +143,9 @@ const (
 	eventShareAccessFull      = "full"
 )
 
+// eventShareAccessLevels are the values a share's access takes.
+var eventShareAccessLevels = []string{eventShareAccessPublish, eventShareAccessSubscribe, eventShareAccessFull}
+
 // Share principal kinds.
 const (
 	eventShareKindOrganization = "organization"
@@ -174,7 +180,7 @@ func readEventBus(envMap map[string]interface{}) (eventBusSettings, []string, er
 		return settings, nil, nil
 	case eventBusTypeEnhanced:
 	default:
-		return settings, []string{fmt.Sprintf("event_bus.type must be classic or enhanced, got %s", formatYAMLValue(raw))}, nil
+		return settings, []string{fmt.Sprintf("event_bus.type must be %s, got %s", orList(eventBusTypes), formatYAMLValue(raw))}, nil
 	}
 	var problems []string
 	if !enabled {
@@ -285,10 +291,10 @@ func normalizeEventBusShare(envMap map[string]interface{}, bus eventBusSettings)
 		}
 		accessRaw := item["access"]
 		access, _ := accessRaw.(string)
-		accessOK := access == eventShareAccessPublish || access == eventShareAccessSubscribe || access == eventShareAccessFull
+		accessOK := containsString(eventShareAccessLevels, access)
 		if !accessOK {
 			// Reported, and the principal is still checked so both show.
-			problems = append(problems, fmt.Sprintf("%s.access must be publish, subscribe or full, got %s", at, formatYAMLValue(accessRaw)))
+			problems = append(problems, fmt.Sprintf("%s.access must be %s, got %s", at, orList(eventShareAccessLevels), formatYAMLValue(accessRaw)))
 		}
 
 		var entry eventShareEntry

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -94,6 +95,15 @@ const (
 	warnCodeXRayIndexingConflict         = "xray_indexing_conflict"
 	warnCodeXRayIndexingUnused           = "xray_indexing_unused"
 	warnCodeAppSyncIAMBundledSchema      = "appsync_iam_bundled_schema"
+	warnCodePostgresStorageNotEncrypted  = "postgres_storage_not_encrypted"
+)
+
+// Codes of the warnings that only the answer to a typed change has.
+const (
+	warnCodeUnknownKey          = "unknown_key"
+	warnCodeProfileNotChecked   = "profile_not_checked"
+	warnCodeRenderNotChecked    = "render_not_checked"
+	warnCodeDisabledItemInvalid = "disabled_item_invalid"
 )
 
 // ConfigWarningReport is what GET /api/config-warnings returns and the TUI
@@ -217,6 +227,9 @@ func printGenerateNotices(w io.Writer, notices []string) {
 // warningInputs is what the env-level warning sources read from outside the
 // env map.
 type warningInputs struct {
+	// Load reads the environment and returns the path of its YAML. nil is
+	// loadEnvMapReadOnly.
+	Load func(env string) (path string, envMap map[string]interface{}, err error)
 	// EnvName is the env file stem.
 	EnvName string
 	// EnvFile is the path the YAML was read from; its directory is where the
@@ -249,11 +262,13 @@ func defaultWarningInputs(env string) warningInputs {
 	}
 }
 
-// webWarningInputs is defaultWarningInputs without region_drift. The web
-// server's AWS_REGION is whatever environment was last selected, so it says
-// nothing about the shell a deploy will run in.
+// webWarningInputs is defaultWarningInputs for an environment of the served
+// project, without region_drift. The web server's AWS_REGION is whatever
+// environment was last selected, so it says nothing about the shell a deploy
+// will run in.
 func webWarningInputs(env string) warningInputs {
 	in := defaultWarningInputs(env)
+	in.Load = loadWebEnvMap
 	in.AmbientRegion = nil
 	return in
 }
@@ -261,9 +276,9 @@ func webWarningInputs(env string) warningInputs {
 // envLevelWarnings are the warnings computed from the raw env map before
 // preprocessing: region drift, VPC range overlap with a sibling, an X-Ray
 // indexing percentage a sibling in the same account sets differently, an
-// X-Ray indexing percentage that renders into nothing, and an AppSync AWS_IAM
-// provider on the bundled schema. Reads only the map and the inputs; prints
-// nothing.
+// X-Ray indexing percentage that renders into nothing, an AppSync AWS_IAM
+// provider on the bundled schema, and a database without storage encryption.
+// Reads only the map and the inputs; prints nothing.
 func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigWarning {
 	var out []ConfigWarning
 
@@ -304,7 +319,34 @@ func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigW
 	if w, ok := appsyncIAMBundledSchemaWarning(envMap); ok {
 		out = append(out, w)
 	}
+	if w, ok := postgresStorageNotEncryptedWarning(envMap); ok {
+		out = append(out, w)
+	}
 	return out
+}
+
+// postgresStorageNotEncryptedWarning is the warning for a standard RDS instance
+// with storage_encrypted: false. The setting does not reach Aurora.
+func postgresStorageNotEncryptedWarning(envMap map[string]interface{}) (ConfigWarning, bool) {
+	postgres, ok := yamlSubMap(envMap, "postgres")
+	if !ok || !yamlTrue(postgres["enabled"]) || yamlTrue(postgres["aurora"]) {
+		return ConfigWarning{}, false
+	}
+	if encrypted := postgres["storage_encrypted"]; encrypted == nil || encrypted == "" || yamlTrue(encrypted) {
+		return ConfigWarning{}, false
+	}
+	return ConfigWarning{
+		Code:  warnCodePostgresStorageNotEncrypted,
+		Item:  envItem(),
+		Title: "the postgres database does not encrypt its storage",
+		Detail: "postgres.storage_encrypted is false, so the data, backups and snapshots of the RDS\n" +
+			"instance are stored unencrypted.\n\n" +
+			"If the database is already deployed, do not just set it to true: AWS cannot encrypt\n" +
+			"an existing instance, so the next deploy would replace the database and delete its\n" +
+			"data. Moving the data needs a snapshot and a restore, planned before the change.\n\n" +
+			"If the database is not deployed yet, set postgres.storage_encrypted: true now.",
+		Docs: docsLink("ai_docs/CONFIG_WARNINGS.md#a-database-without-storage-encryption"),
+	}, true
 }
 
 // configWarnings is every warning for a map preprocessEnvMap has already run
@@ -338,7 +380,11 @@ func collectEnvConfigWarnings(env string, in warningInputs) (report ConfigWarnin
 		}
 	}()
 
-	envFile, envMap, err := loadEnvMapReadOnly(env)
+	load := in.Load
+	if load == nil {
+		load = loadEnvMapReadOnly
+	}
+	envFile, envMap, err := load(env)
 	if err != nil {
 		report.ConfigError = err.Error()
 		return report
@@ -348,29 +394,46 @@ func collectEnvConfigWarnings(env string, in warningInputs) (report ConfigWarnin
 		in.EnvName = env
 	}
 
-	if err := validateConfigBeforePreprocess(env, envMap); err != nil {
-		report.ConfigError = invalidConfigurationError(envFile, err).Error()
-		return report
+	var refusal error
+	report.Warnings, refusal = checkEnvMap(envMap, in)
+	switch {
+	case refusal == nil:
+	case errors.As(refusal, new(customTerraformRefusal)):
+		report.ConfigError = refusal.Error()
+	default:
+		report.ConfigError = invalidConfigurationError(envFile, refusal).Error()
+	}
+	return report
+}
+
+// customTerraformRefusal is a refusal of the project's own Terraform files, not
+// of the env YAML.
+type customTerraformRefusal struct{ error }
+
+// checkEnvMap runs the checks and the preprocessing of generate on a loaded env
+// map and changes the map into the one the template renders from. refusal is
+// what generate would refuse, in the validator's own words; warnings then holds
+// what generate prints before it. in names the environment and its file.
+func checkEnvMap(envMap map[string]interface{}, in warningInputs) (warnings []ConfigWarning, refusal error) {
+	if err := validateConfigBeforePreprocess(in.EnvName, envMap); err != nil {
+		return []ConfigWarning{}, err
 	}
 
 	envLevel := envLevelWarnings(envMap, in)
 
 	// Markers only: this path never runs Terraform, so its answers about what
 	// was deployed are advisory; generate decides from state.
-	prepareEventInputs(envMap, env, envFile)
+	prepareEventInputs(envMap, in.EnvName, in.EnvFile)
 
 	if err := preprocessEnvMap(envMap); err != nil {
-		report.Warnings = normalizeConfigWarnings(envLevel)
-		report.ConfigError = invalidConfigurationError(envFile, err).Error()
-		return report
+		return normalizeConfigWarnings(envLevel), err
 	}
 
-	report.Warnings = configWarnings(envMap, envLevel)
-
-	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
-		report.ConfigError = err.Error()
+	warnings = configWarnings(envMap, envLevel)
+	if err := validateCustomTerraformRootNamesFor(in.EnvName, envMap[awsccRenderKey] == true); err != nil {
+		return warnings, customTerraformRefusal{err}
 	}
-	return report
+	return warnings, nil
 }
 
 // invalidConfigurationError wraps a refusal the way generate reports it.

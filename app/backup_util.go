@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,7 +16,8 @@ type BackupConfig struct {
 	// BackupDir is the directory where backups should be stored
 	// If empty, uses a 'backup' subdirectory relative to the source file
 	BackupDir string
-	// Permissions for the backup file (e.g., 0644, 0600)
+	// Permissions are the most the backup may have. It never has more than the
+	// source file, whose permissions it gets when this is 0.
 	Permissions os.FileMode
 	// PreserveDirectory whether to preserve the original directory structure in backup folder
 	PreserveDirectory bool
@@ -36,10 +38,13 @@ func CreateBackup(config BackupConfig) (*BackupResult, error) {
 	}
 
 	// Read source file
-	sourceData, err := os.ReadFile(config.SourcePath)
+	sourceData, permissions, err := readWithPermissions(config.SourcePath)
 	if err != nil {
 		result.Error = fmt.Errorf("failed to read source file: %w", err)
 		return result, result.Error
+	}
+	if config.Permissions != 0 {
+		permissions &= config.Permissions
 	}
 
 	// Determine backup directory
@@ -80,12 +85,6 @@ func CreateBackup(config BackupConfig) (*BackupResult, error) {
 	// Add timestamp to filename
 	backupPath = fmt.Sprintf("%s.backup_%s", backupPath, result.Timestamp)
 
-	// Handle collision by adding microseconds
-	if _, err := os.Stat(backupPath); err == nil {
-		microTimestamp := time.Now().Format("20060102_150405.000000")
-		backupPath = fmt.Sprintf("%s.backup_%s", filepath.Join(backupDir, filepath.Base(config.SourcePath)), microTimestamp)
-	}
-
 	// Create backup directory structure if needed
 	backupFileDir := filepath.Dir(backupPath)
 	if err := os.MkdirAll(backupFileDir, 0755); err != nil {
@@ -93,14 +92,15 @@ func CreateBackup(config BackupConfig) (*BackupResult, error) {
 		return result, result.Error
 	}
 
-	// Set permissions (default to 0644 if not specified)
-	permissions := config.Permissions
-	if permissions == 0 {
-		permissions = 0644
-	}
-
 	// Write backup file
-	if err := os.WriteFile(backupPath, sourceData, permissions); err != nil {
+	err = writeNewFile(backupPath, sourceData, permissions)
+	if errors.Is(err, os.ErrExist) {
+		// Handle collision by adding microseconds
+		microTimestamp := time.Now().Format("20060102_150405.000000")
+		backupPath = fmt.Sprintf("%s.backup_%s", filepath.Join(backupDir, filepath.Base(config.SourcePath)), microTimestamp)
+		err = writeNewFile(backupPath, sourceData, permissions)
+	}
+	if err != nil {
 		result.Error = fmt.Errorf("failed to write backup file: %w", err)
 		return result, result.Error
 	}
@@ -110,12 +110,43 @@ func CreateBackup(config BackupConfig) (*BackupResult, error) {
 	return result, nil
 }
 
+// readWithPermissions returns the content of a file and its permissions.
+func readWithPermissions(path string) ([]byte, os.FileMode, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err := io.ReadAll(f)
+	return data, info.Mode().Perm(), err
+}
+
+// writeNewFile creates a file with permissions, so its content is at no moment
+// open to more users. An existing file is os.ErrExist and stays as it is.
+func writeNewFile(path string, data []byte, permissions os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, permissions)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
+}
+
 // CreateProjectBackup creates a backup for project YAML files in project/backup/
 func CreateProjectBackup(yamlPath string) (string, error) {
 	config := BackupConfig{
-		SourcePath:  yamlPath,
-		BackupDir:   filepath.Join(filepath.Dir(yamlPath), "backup"),
-		Permissions: 0644,
+		SourcePath: yamlPath,
+		BackupDir:  filepath.Join(filepath.Dir(yamlPath), "backup"),
 	}
 
 	result, err := CreateBackup(config)
@@ -142,7 +173,8 @@ func CreateAWSConfigBackup(configPath string) (string, error) {
 	return result.BackupPath, nil
 }
 
-// CreateFileBackupWithPermissions creates a backup with custom permissions
+// CreateFileBackupWithPermissions creates a backup with at most the given
+// permissions
 func CreateFileBackupWithPermissions(filePath string, permissions os.FileMode) (string, error) {
 	config := BackupConfig{
 		SourcePath:  filePath,
@@ -156,26 +188,4 @@ func CreateFileBackupWithPermissions(filePath string, permissions os.FileMode) (
 	}
 
 	return result.BackupPath, nil
-}
-
-// copyFileToBackup is a helper that copies a file to the backup directory
-// Deprecated: Use CreateBackup instead
-func copyFileToBackup(src, backupPath string) error {
-	sourceFile, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("failed to open source file: %w", err)
-	}
-	defer sourceFile.Close()
-
-	destFile, err := os.Create(backupPath)
-	if err != nil {
-		return fmt.Errorf("failed to create backup file: %w", err)
-	}
-	defer destFile.Close()
-
-	if _, err := io.Copy(destFile, sourceFile); err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
-	}
-
-	return nil
 }

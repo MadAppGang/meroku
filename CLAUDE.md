@@ -440,6 +440,18 @@ client, loopback Host on the served port, loopback Origin, no cross-site `Sec-Fe
 (`?token=`, then the `meroku_token` cookie). No route sends CORS headers.
 [Web Server Access](./ai_docs/WEB_SERVER_ACCESS.md).
 
+## MCP server
+
+`meroku mcp [--project-dir <path>]` serves one project to AI agents over stdio: 21 tools that read and
+change settings, create environments, plan, deploy and destroy (`app/mcp_server.go`,
+`app/mcp_tools_*.go`). Stdout carries only protocol messages; what code prints goes to stderr. The tool schemas
+come from the structs in `app/model.go` and the rules in `app/config_annotations.go`: describe a new
+setting there, and add a secret one to `configSecretRules` (`app/run_mask.go`). A
+plan or deploy is a run in its own process with its files in `.meroku/runs/`; one operation per
+environment at a time, for the terminal UI and the command line too (`app/env_lock.go`). A plan is
+deployed once and refused when anything it was made from changed (`app/run_fingerprint.go`).
+[MCP Server](./ai_docs/MCP_SERVER.md).
+
 ## Backend health check and circuit breaker
 
 `workload.backend_health_check` (container `healthCheck`) and
@@ -847,7 +859,7 @@ The web UI provides an intelligent dropdown for configuring cross-account ECR ac
 4. The system will automatically:
    - Update the target environment to use cross-account mode
    - Add the target to the source's trusted accounts list
-   - Create timestamped backups of both YAML files
+   - Change only the ECR keys, and keep the comments of both files
 5. Follow the displayed next steps to deploy
 
 #### Manual Configuration
@@ -907,7 +919,7 @@ See [CI/CD EventBridge Pattern](./docs/CI_CD_EVENTBRIDGE_PATTERN.md) for detaile
 - Trust policies grant **pull-only access** (no push permissions)
 - Access is scoped to specific AWS accounts and regions
 - IAM permissions follow least-privilege principle
-- All configuration changes create timestamped backups
+- Saving changes only the ECR keys; a backup is made only when a file needs a schema migration
 
 ### Troubleshooting
 
@@ -930,7 +942,7 @@ The infrastructure includes an automatic migration system for YAML configuration
 - **Automatic Migration**: YAML files are automatically migrated when loaded
 - **Backup Creation**: Creates timestamped backups before making changes
 - **Version Tracking**: Tracks schema version in `schema_version` field
-- **Safe Migrations**: Only adds new fields, never modifies existing data
+- **Comments kept**: Only the lines that differ change; a comment that must go is printed first
 
 ### Migration Commands
 
@@ -963,12 +975,12 @@ table in [ai_docs/MIGRATIONS.md](./ai_docs/MIGRATIONS.md) — not this file.
 
 When you load a YAML file, the system:
 1. Detects the current schema version
-2. Creates a timestamped backup if migration needed
-3. Applies all necessary migrations sequentially
-4. Updates the `schema_version` field
-5. Saves the migrated file
+2. Applies all necessary migrations sequentially, in memory
+3. Updates the `schema_version` field
+4. Creates a timestamped backup if the file changes
+5. Saves the migrated file, with comments and key order kept
 
-Example backup: `dev.yaml.backup_20251015_211246`
+Example backup: `backup/dev.yaml.backup_20251015_211246`
 
 ### Documentation
 

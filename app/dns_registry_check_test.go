@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"testing"
 
@@ -46,6 +47,47 @@ func TestPropagationTrustsTheParentOverStaleCaches(t *testing.T) {
 	}
 	if m.firstAgreementAt.IsZero() {
 		t.Error("a delegation published at the parent did not start the settle window")
+	}
+}
+
+// Only an answer with authority proves that there is no delegation.
+func TestDelegationAtAParentWithoutIt(t *testing.T) {
+	for name, test := range map[string]struct {
+		rcode         int
+		authoritative bool
+		proof         bool
+	}{
+		"no such name":                      {dns.RcodeNameError, true, true},
+		"no such record":                    {dns.RcodeSuccess, true, true},
+		"no such name, without authority":   {dns.RcodeNameError, false, false},
+		"no such record, without authority": {dns.RcodeSuccess, false, false},
+		"SERVFAIL":                          {dns.RcodeServerFailure, false, false},
+		"REFUSED":                           {dns.RcodeRefused, false, false},
+	} {
+		handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetRcode(q, test.rcode)
+			m.Authoritative = test.authoritative
+			_ = w.WriteMsg(m)
+		})
+		udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tcp, err := net.Listen("tcp", udp.LocalAddr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, server := range []*dns.Server{{PacketConn: udp, Handler: handler}, {Listener: tcp, Handler: handler}} {
+			started := make(chan struct{})
+			server.NotifyStartedFunc = func() { close(started) }
+			go func() { _ = server.ActivateAndServe() }()
+			<-started
+			t.Cleanup(func() { _ = server.Shutdown() })
+		}
+		if ns, err := delegationAt([]string{udp.LocalAddr().String()}, "dev.example.com"); len(ns) != 0 || (err == nil) != test.proof {
+			t.Errorf("%s: %v, %v", name, ns, err)
+		}
 	}
 }
 

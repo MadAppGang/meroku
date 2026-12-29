@@ -31,12 +31,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -181,46 +178,28 @@ func isIAMNotFound(err error) bool {
 	return errors.As(err, &notFound)
 }
 
-// newIAMClient builds an IAM client for an environment's region.
-func newIAMClient(ctx context.Context, region string) (*iam.Client, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS configuration: %w", err)
-	}
-	return iam.NewFromConfig(cfg), nil
-}
-
 // newAWSClientsForEnv builds the IAM and STS clients the subject overlap scan
 // uses, pinned to one environment's region and profile.
 //
 // Two things about it are load-bearing.
 //
-// It honours env.AWSProfile, which newIAMClient does not. A scan that runs
-// against whatever AWS_PROFILE the server happens to hold can list a different
-// account entirely and return a confident, meaningless "no conflicts".
+// It uses the identity of the environment (terraformAWSIdentityFor). A scan that
+// runs against whatever AWS_PROFILE the server happens to hold can list a
+// different account entirely and return a confident, meaningless "no conflicts".
 //
 // And every client comes from ONE aws.Config. Constructing them separately lets
 // STS assert account A while IAM lists account B, which defeats the assertion
 // completely — the assertion would then be checking the credentials of a client
 // that never makes the call whose answer is being trusted.
 //
-// The empty-profile case is not handled here: WithSharedConfigProfile("") is a
-// documented no-op, so passing it unconditionally would silently do nothing.
-// The refusal that covers a fresh environment lives in
-// githubOIDCConflictRefusal, where an empty account_id stops the scan outright.
+// An environment without a profile uses the default credential chain. The
+// refusal that covers a fresh environment lives in githubOIDCConflictRefusal,
+// where an empty account_id stops the scan outright.
 func newAWSClientsForEnv(ctx context.Context, env Env) (*iam.Client, *sts.Client, remoteStateLookup, error) {
-	opts := []func(*config.LoadOptions) error{config.WithRegion(env.Region)}
-	if env.AWSProfile != "" {
-		opts = append(opts, config.WithSharedConfigProfile(env.AWSProfile))
-	}
-
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to load AWS configuration: %w", err)
+		return nil, nil, nil, err
 	}
-	// The state read goes through the same pinned config as the IAM listing.
-	// lookupRemoteStateFromS3 uses the ambient profile, and the web server's
-	// ambient profile can belong to another account entirely.
 	s3Client := s3.NewFromConfig(cfg)
 	state := func(ctx context.Context, env Env) (remoteStateSummary, error) {
 		return readRemoteStateSummary(ctx, s3Client, env)
@@ -228,28 +207,44 @@ func newAWSClientsForEnv(ctx context.Context, env Env) (*iam.Client, *sts.Client
 	return iam.NewFromConfig(cfg), sts.NewFromConfig(cfg), state, nil
 }
 
-// githubOIDCOutcome is what the pre-deploy GitHub OIDC checks concluded.
-//
-// It exists because those checks now have two independent things to say and a
-// bool can only carry one. Widening the return type is what makes refusal
-// expressible at all: the old value meant "the YAML changed", and the deploy
-// path continued on every value that was not true, so "a confirmed subject
-// conflict the operator did not accept" had no channel to travel down.
+// githubOIDCOutcome is what the pre-deploy GitHub OIDC checks concluded: how
+// this environment relates to the account's provider, and whether another
+// project's role trusts the same subjects.
 type githubOIDCOutcome struct {
-	// Regenerate is the existing bool's meaning, unchanged: <env>.yaml was
-	// rewritten and the generated terraform is now stale.
-	Regenerate bool
+	// Regenerate: workload.github_oidc_create_provider must be CreateProvider,
+	// and the YAML says otherwise. Nothing has been written.
+	Regenerate     bool
+	CreateProvider bool
+	// Summary says who owns the provider, and ARN names it when it exists.
+	Summary string
+	ARN     string
 	// Block is a confirmed subject conflict the operator did not accept —
 	// declined at the prompt, or found with no terminal to ask on. A scan that
 	// merely failed never sets it.
 	Block bool
 }
 
-// newGithubOIDCReader builds the IAM client the provider check reads with. A
-// variable so a test can answer it without reaching AWS, following
-// startSyncScreen in app/state_reconnect.go.
-var newGithubOIDCReader = func(ctx context.Context, region string) (iamOIDCReader, error) {
-	return newIAMClient(ctx, region)
+// overrides makes a render use the provider setting the account needs.
+func (o githubOIDCOutcome) overrides() renderOverrides {
+	if !o.Regenerate {
+		return renderOverrides{}
+	}
+	return renderOverrides{GitHubOIDCCreateProvider: aws.Bool(o.CreateProvider)}
+}
+
+// newGithubOIDCReader replaces the IAM client of the provider check, so a test
+// can answer it without reaching AWS. Nil builds one for the environment.
+var newGithubOIDCReader func(ctx context.Context, region string) (iamOIDCReader, error)
+
+func githubOIDCReaderFor(ctx context.Context, e Env) (iamOIDCReader, error) {
+	if newGithubOIDCReader != nil {
+		return newGithubOIDCReader(ctx, e.Region)
+	}
+	cfg, err := terraformAWSIdentityFor(e).loadConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return iam.NewFromConfig(cfg), nil
 }
 
 // lookupGithubOIDCRemoteState is the same seam for the ownership half.
@@ -260,9 +255,10 @@ var lookupGithubOIDCRemoteState remoteStateLookup = lookupRemoteStateFromS3
 var runGithubOIDCConflictCheck = checkGithubOIDCSubjectConflicts
 
 // resolveGithubOIDCForEnv settles how this environment relates to the account's
-// GitHub OIDC provider, records the answer in <env>.yaml, and then looks for
-// another project in the same account whose GitHub Actions role trusts the same
-// subjects.
+// GitHub OIDC provider, and then looks for another project in the same account
+// whose GitHub Actions role trusts the same subjects. It writes no file: the
+// caller renders with the outcome's overrides and records the setting when it
+// applies (recordGithubOIDCCreateProvider).
 //
 // It runs after the AWS pre-flight, which has already validated credentials.
 // The two halves have deliberately different authority.
@@ -279,68 +275,84 @@ var runGithubOIDCConflictCheck = checkGithubOIDCSubjectConflicts
 // that assumes both roles, so it blocks unless a human accepts it at a prompt —
 // and unconditionally when there is nobody to ask.
 //
-// It mutates e alongside the file, the way applyDNSOutcome does, so the caller
-// is not left holding a stale config.
+// It sets the provider setting in e, so the caller is not left holding a config
+// that disagrees with what it renders.
 func resolveGithubOIDCForEnv(ctx context.Context, envName string, e *Env) githubOIDCOutcome {
 	if !e.Workload.EnableGithubOIDC {
 		return githubOIDCOutcome{}
 	}
 
-	// Sequenced rather than written as one composite literal: the provider half
-	// may rewrite <env>.yaml and mutate e, and the scan is handed a copy of e
-	// after it has done so.
-	out := githubOIDCOutcome{Regenerate: resolveGithubOIDCProvider(ctx, envName, e)}
+	out := resolveGithubOIDCProvider(ctx, envName, e)
 	out.Block = runGithubOIDCConflictCheck(ctx, *e)
 	return out
 }
 
-// resolveGithubOIDCProvider is the provider half, byte-for-byte the behaviour
-// that used to be the whole of resolveGithubOIDCForEnv. It reports whether
-// <env>.yaml was rewritten and so needs regenerating.
-func resolveGithubOIDCProvider(ctx context.Context, envName string, e *Env) bool {
+// resolveGithubOIDCProvider is the provider half, with its lines on screen.
+func resolveGithubOIDCProvider(ctx context.Context, envName string, e *Env) githubOIDCOutcome {
 	fmt.Println("\n🔑 Checking the account's GitHub OIDC provider...")
 
-	iamClient, err := newGithubOIDCReader(ctx, e.Region)
-	if err != nil {
-		fmt.Printf("   ⚠️  Skipped: %v\n", err)
-		return false
-	}
-
-	status, err := resolveGithubOIDCStatus(ctx, *e, iamClient, lookupGithubOIDCRemoteState)
+	out, err := decideGithubOIDCProvider(ctx, *e)
 	if err != nil {
 		fmt.Printf("   ⚠️  Skipped: %v\n", err)
 		fmt.Println("      If the apply fails with EntityAlreadyExists, another project in this")
 		fmt.Println("      account owns the provider: set workload.github_oidc_create_provider to false.")
-		return false
+		return githubOIDCOutcome{}
+	}
+	if !out.Regenerate {
+		fmt.Printf("   ✅ %s\n", out.Summary)
+		return out
 	}
 
-	want := status.ShouldCreateProvider()
-	// nil means the key is absent, which the template renders as true.
-	current := e.Workload.GithubOIDCCreateProvider == nil || *e.Workload.GithubOIDCCreateProvider
-
-	if want == current {
-		fmt.Printf("   ✅ %s\n", status.Summary())
-		return false
-	}
-
-	backup, err := writeGithubOIDCCreateProvider(envName, want)
-	if err != nil {
-		fmt.Printf("   ⚠️  Could not record the change: %v\n", err)
-		fmt.Printf("      Set workload.github_oidc_create_provider to %t in %s.yaml by hand.\n", want, envName)
-		return false
-	}
-
+	want := out.CreateProvider
 	e.Workload.GithubOIDCCreateProvider = &want
-	fmt.Printf("   ℹ️  %s\n", status.Summary())
-	if status.ARN != "" {
-		fmt.Printf("      %s\n", status.ARN)
+	fmt.Printf("   ℹ️  %s\n", out.Summary)
+	if out.ARN != "" {
+		fmt.Printf("      %s\n", out.ARN)
 	}
-	fmt.Printf("   ✏️  Set github_oidc_create_provider: %t in %s.yaml", want, envName)
-	if backup != "" {
-		fmt.Printf(" (backup: %s)", backup)
+	fmt.Printf("   ✏️  This deploy uses github_oidc_create_provider: %t; %s.yaml gets it when the apply starts\n", want, envName)
+	return out
+}
+
+// decideGithubOIDCProvider compares e's provider setting with the account. It
+// only reads. A read that failed is an error and decides nothing.
+func decideGithubOIDCProvider(ctx context.Context, e Env) (githubOIDCOutcome, error) {
+	client, err := githubOIDCReaderFor(ctx, e)
+	if err != nil {
+		return githubOIDCOutcome{}, err
 	}
-	fmt.Println()
-	return true
+	status, err := resolveGithubOIDCStatus(ctx, e, client, lookupGithubOIDCRemoteState)
+	if err != nil {
+		return githubOIDCOutcome{}, err
+	}
+	want := status.ShouldCreateProvider()
+	return githubOIDCOutcome{
+		Regenerate:     want != githubOIDCCreatesProvider(e),
+		CreateProvider: want,
+		Summary:        status.Summary(),
+		ARN:            status.ARN,
+	}, nil
+}
+
+// githubOIDCCreatesProvider is e's provider setting. The template renders an
+// absent key as true.
+func githubOIDCCreatesProvider(e Env) bool {
+	return e.Workload.GithubOIDCCreateProvider == nil || *e.Workload.GithubOIDCCreateProvider
+}
+
+// recordGithubOIDCCreateProvider writes the provider setting into <env>.yaml of
+// the project at root and returns the backup it made. A file that has the value
+// already is left alone.
+func recordGithubOIDCCreateProvider(root, envName string, value bool) (backup string, err error) {
+	f, err := readEnvFile(root, envName)
+	if err != nil {
+		return "", err
+	}
+	return f.recordGithubOIDCCreateProvider(value)
+}
+
+func (f envFile) recordGithubOIDCCreateProvider(value bool) (backup string, err error) {
+	return editEnvFileFields(f, map[string]interface{}{"workload.github_oidc_create_provider": value},
+		envWriteOptions{Backup: true})
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +403,13 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	env, err := loadEnv(req.Env)
+	// The answer is recorded in the file it was computed from, so the file is
+	// found once.
+	f, err := readProjectEnvFile("", req.Env)
+	var env Env
+	if err == nil {
+		env, err = f.loadEnv()
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("environment not found: %v", err)})
@@ -399,14 +417,14 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	iamClient, err := newIAMClient(ctx, env.Region)
+	iamClient, err := githubOIDCReaderFor(ctx, env)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	status, err := resolveGithubOIDCStatus(ctx, env, iamClient, lookupRemoteStateFromS3)
+	status, err := resolveGithubOIDCStatus(ctx, env, iamClient, lookupGithubOIDCRemoteState)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
@@ -425,9 +443,8 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 
 	// Only write when OIDC is on. Recording a provider decision for a config
 	// that creates no role would be describing a resource it never builds.
-	current := env.Workload.GithubOIDCCreateProvider == nil || *env.Workload.GithubOIDCCreateProvider
-	if env.Workload.EnableGithubOIDC && resp.CreateProvider != current {
-		backup, err := writeGithubOIDCCreateProvider(req.Env, resp.CreateProvider)
+	if env.Workload.EnableGithubOIDC && resp.CreateProvider != githubOIDCCreatesProvider(env) {
+		backup, err := f.recordGithubOIDCCreateProvider(resp.CreateProvider)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("could not record the change: %v", err)})
@@ -439,46 +456,6 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
-}
-
-// ---------------------------------------------------------------------------
-// Writing the resolution back to <env>.yaml
-// ---------------------------------------------------------------------------
-
-// writeGithubOIDCCreateProvider records the resolution in the environment file
-// and returns the path of the backup it wrote.
-//
-// It edits the one line rather than round-tripping through Env, for the reason
-// disableCustomDomain gives (app/dns_disable_domain.go): a marshal cycle drops
-// every key the Go type does not model and reformats the rest, and this file is
-// the one thing in a project that cannot be regenerated.
-func writeGithubOIDCCreateProvider(envName string, value bool) (string, error) {
-	path, err := resolveEnvFilePath(envName)
-	if err != nil {
-		return "", err
-	}
-
-	original, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("could not read %s: %w", path, err)
-	}
-
-	updated, changed := setWorkloadBool(string(original), "github_oidc_create_provider", value)
-	if !changed {
-		return "", fmt.Errorf("could not find a workload block in %s", path)
-	}
-	if updated == string(original) {
-		return "", nil // already correct; no backup, no write
-	}
-
-	backup := fmt.Sprintf("%s.backup_%s", path, time.Now().Format("20060102_150405"))
-	if err := os.WriteFile(backup, original, 0o644); err != nil {
-		return "", fmt.Errorf("could not back up %s: %w", path, err)
-	}
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-		return backup, fmt.Errorf("could not write %s: %w", path, err)
-	}
-	return backup, nil
 }
 
 // setWorkloadBool sets a boolean key inside the top-level `workload` block,

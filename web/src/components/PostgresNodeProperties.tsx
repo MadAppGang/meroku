@@ -14,6 +14,7 @@ import {
 import { useId, useState } from "react";
 import { infrastructureApi } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { defaultDatabaseName } from "../utils/databaseName";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
 import {
@@ -533,10 +534,10 @@ export function PostgresNodeProperties({
 										onChange={(e) =>
 											handleUpdateConfig({ dbname: e.target.value })
 										}
-										placeholder={config.project}
+										placeholder={defaultDatabaseName(config.project)}
 									/>
 									<p className="text-xs text-gray-500">
-										Default: {config.project}
+										Default: {defaultDatabaseName(config.project)}
 									</p>
 								</div>
 

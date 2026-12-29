@@ -237,7 +237,7 @@ func getPricing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load environment config to get region
-	env, err := loadEnv(envName)
+	env, err := loadWebEnv(envName)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})

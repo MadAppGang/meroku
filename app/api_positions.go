@@ -47,6 +47,11 @@ func getNodePositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := validEnvName(environment); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	filePath := getPositionsFilePath(environment)
 
 	// Check if positions file exists
@@ -105,6 +110,10 @@ func saveNodePositions(w http.ResponseWriter, r *http.Request) {
 	if positions.Environment == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment is required"})
+		return
+	}
+	if err := validEnvName(positions.Environment); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 

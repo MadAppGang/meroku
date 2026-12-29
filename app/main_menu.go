@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -154,16 +152,12 @@ func createEnvMenu() string {
 		return ""
 	}
 
-	r := regexp.MustCompile(`^[a-z]{2,}$`)
-	if !r.MatchString(name) {
-		fmt.Println("Invalid environment name")
-		fmt.Println("minimum 2 characters, all lowercases, only letters from a-z")
+	if err := validNewEnvName(name); err != nil {
+		fmt.Println(err)
 		return createEnvMenu()
 	}
-
-	envs, _ := findFilesWithExts([]string{".yaml", ".yml"})
-	if slices.Contains(envs, name+".yaml") || slices.Contains(envs, name+".yml") {
-		fmt.Println("Environment already exists, try another name")
+	if path, exists, err := existingEnvFile(".", name); err == nil && exists {
+		fmt.Printf("Environment already exists (%s), try another name\n", path)
 		return createEnvMenu()
 	}
 
@@ -174,9 +168,7 @@ func createEnvMenu() string {
 	}
 	e := createEnv(projectName, name, vpcCIDR)
 
-	// Save to current directory
-	err = saveEnvToFile(e, name+".yaml")
-	if err != nil {
+	if _, err := createEnvironment(".", e); err != nil {
 		fmt.Println("Error saving environment:", err)
 		os.Exit(1)
 	}
@@ -186,13 +178,12 @@ func createEnvMenu() string {
 	return name
 }
 
-// we are getting the project name from the first yaml file in the current directory
-// if there is no yaml file, we are asking user to input the project name
+// getProjectName returns the project of the first environment in the current
+// directory, and asks for a name when there is none.
 func getProjectName() string {
-	envs, _ := findFilesWithExts([]string{".yaml", ".yml"})
-	if len(envs) > 0 {
-		e, err := loadEnv(envs[0])
-		if err == nil {
+	envs, _ := listEnvironmentNames()
+	for _, name := range envs {
+		if e, err := loadEnv(name); err == nil {
 			return e.Project
 		}
 	}

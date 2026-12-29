@@ -86,12 +86,9 @@ func TestShippedConfigGeneratesValidHCL(t *testing.T) {
 	}
 }
 
-// Dropping one scalar key is all it takes, and the template gives no sign.
-// postgres.iam_database_authentication_enabled renders bare, with no default:
-// the YAML migrator always writes it, so only a hand-written file can leave it
-// out. applyTemplate reads the YAML into a plain map rather than the Env
-// struct, so a missing key arrives as nothing at all, not as false, and the
-// assignment is left with no value.
+// A key that is left out of the YAML gets its default. An assignment without a
+// value, which a stache without a default would leave, is caught before main.tf
+// is written.
 func TestOmittedScalarIsCaughtBeforeWriting(t *testing.T) {
 	postgres := fixtureMapping(t, "postgres")
 	if postgres["enabled"] != true {
@@ -103,15 +100,16 @@ func TestOmittedScalarIsCaughtBeforeWriting(t *testing.T) {
 	delete(postgres, "iam_database_authentication_enabled")
 
 	rendered := renderMainHBS(t, map[string]interface{}{"postgres": postgres})
-
-	// The template renders it happily, which is the whole problem. The trailing
-	// space is the one in `iam_database_authentication_enabled = {{...}}`, left
-	// behind once the stache resolves to nothing.
-	if !strings.Contains(rendered, "iam_database_authentication_enabled = \n") {
-		t.Fatalf("expected the omitted key to render a bare `=`, got:\n%s", excerptAround(rendered, "iam_database_authentication_enabled"))
+	const assignment = "iam_database_authentication_enabled = false\n"
+	if !strings.Contains(rendered, assignment) {
+		t.Fatalf("the omitted key did not render its default:\n%s", excerptAround(rendered, "iam_database_authentication_enabled"))
+	}
+	if err := validateGeneratedHCL("env/dev/main.tf", rendered); err != nil {
+		t.Fatalf("the default does not generate valid terraform:\n%v", err)
 	}
 
-	if err := validateGeneratedHCL("env/dev/main.tf", rendered); err == nil {
+	empty := strings.Replace(rendered, assignment, "iam_database_authentication_enabled = \n", 1)
+	if err := validateGeneratedHCL("env/dev/main.tf", empty); err == nil {
 		t.Fatal("generation would have written terraform that cannot be parsed")
 	}
 }

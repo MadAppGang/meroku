@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -373,8 +374,9 @@ func neonKeyringLoginMessage(env string) string {
 }
 
 // neonStdin is the one reader every Neon prompt reads from, so input buffered
-// while answering one prompt is still there for the next.
-var neonStdin = bufio.NewReader(os.Stdin)
+// while answering one prompt is still there for the next. It takes os.Stdin as
+// it is at the first prompt.
+var neonStdin = sync.OnceValue(func() *bufio.Reader { return bufio.NewReader(os.Stdin) })
 
 // neonAuthPrompt asks the user to pick one of options and returns its index,
 // or -1 when nothing was chosen. A variable so tests can answer.
@@ -384,7 +386,7 @@ var neonAuthPrompt = func(question string, options []string) int {
 		fmt.Printf("  [%d] %s\n", i+1, o)
 	}
 	fmt.Print("Choose: ")
-	line, err := neonStdin.ReadString('\n')
+	line, err := neonStdin().ReadString('\n')
 	if err != nil && line == "" {
 		return -1
 	}

@@ -54,7 +54,17 @@ func delegationAtParent(zone string) ([]string, error) {
 	if err != nil || len(parentNS) == 0 {
 		return nil, fmt.Errorf("looking up the nameservers of %s: %w", parent, err)
 	}
+	var servers []string
+	for _, ns := range parentNS {
+		servers = append(servers, strings.TrimSuffix(ns.Host, ".")+":53")
+	}
+	return delegationAt(servers, zone)
+}
 
+// delegationAt asks servers, those of zone's parent, for the nameservers that
+// zone is delegated to. There are none only when a server says so with
+// authority, and every other answer without nameservers is an error.
+func delegationAt(servers []string, zone string) ([]string, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(zone), dns.TypeNS)
 	q.RecursionDesired = false
@@ -62,8 +72,8 @@ func delegationAtParent(zone string) ([]string, error) {
 	var lastErr error
 	for _, proto := range []string{"udp", "tcp"} {
 		c := &dns.Client{Net: proto, Timeout: 4 * time.Second}
-		for _, ns := range parentNS {
-			resp, _, err := c.Exchange(q, strings.TrimSuffix(ns.Host, ".")+":53")
+		for _, server := range servers {
+			resp, _, err := c.Exchange(q, server)
 			if err != nil {
 				lastErr = err
 				continue
@@ -71,12 +81,15 @@ func delegationAtParent(zone string) ([]string, error) {
 			if resp.RecursionAvailable {
 				return nil, errPort53Intercepted
 			}
-			if resp.Rcode == dns.RcodeNameError {
+			if resp.Rcode == dns.RcodeNameError && resp.Authoritative {
 				// The parent does not delegate zone at all (yet).
 				return nil, nil
 			}
 			if found := delegatedNameservers(resp, zone); len(found) > 0 {
 				return found, nil
+			}
+			if resp.Rcode != dns.RcodeSuccess || !resp.Authoritative || resp.Truncated {
+				lastErr = fmt.Errorf("%s does not say whether %s is delegated (%s)", server, zone, dns.RcodeToString[resp.Rcode])
 			}
 		}
 	}

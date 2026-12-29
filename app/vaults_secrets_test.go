@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -175,8 +174,8 @@ func TestVaultSecrets_StructSaveKeepsMissingAndEmptyApart(t *testing.T) {
 		t.Errorf("fresh: secrets %#v, want an empty non-nil list", env.Vaults[1].Secrets)
 	}
 
-	filename := filepath.Join(t.TempDir(), "dev.yaml")
-	qaCapabilityNoError(t, saveEnvToFile(env, filename))
+	filename, err := createEnvironment(t.TempDir(), env)
+	qaCapabilityNoError(t, err)
 	saved, err := os.ReadFile(filename)
 	qaCapabilityNoError(t, err)
 	var doc map[string]interface{}

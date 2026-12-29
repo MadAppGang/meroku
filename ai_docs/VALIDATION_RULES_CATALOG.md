@@ -289,9 +289,10 @@ max_capacity >= min_capacity
 #### Engine Version Format
 ```
 Valid formats:
-  - "14" or "14.x"
-  - "15" or "15.x"
-  - "16" or "16.x"
+  - a major version: "14", "15", "16", "17"
+  - a full version: "16.9", "17.5"
+
+AWS refuses "16.x".
 ```
 
 ---

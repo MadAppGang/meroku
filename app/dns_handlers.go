@@ -59,7 +59,7 @@ func loadEnvForRequest(r *http.Request) (Env, string, error) {
 	if envName == "" {
 		return Env{}, "", errMissingEnv
 	}
-	e, err := loadEnv(envName)
+	e, err := loadWebEnv(envName)
 	return e, envName, err
 }
 
@@ -237,7 +237,7 @@ func postDNSDelegate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	e, err := loadEnv(req.Env)
+	e, err := loadWebEnv(req.Env)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "could not load environment: "+err.Error())
 		return

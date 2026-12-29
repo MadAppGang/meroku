@@ -92,6 +92,8 @@ func printMerokuUsage() {
 	fmt.Println("                   Show, install or raise the Terraform version an")
 	fmt.Println("                   environment's state needs (meroku terraform help)")
 	fmt.Println("  monitor [env]    Open the infrastructure monitor dashboard")
+	fmt.Println("  mcp [--project-dir <path>]")
+	fmt.Println("                   Serve this project to AI agents over MCP (stdin and stdout)")
 	fmt.Println("  help             Show this message")
 	fmt.Println("")
 	fmt.Println("Flags:")
@@ -120,6 +122,18 @@ func main() {
 	if *versionFlag {
 		fmt.Printf("meroku version %s\n", strings.TrimSpace(GetVersion()))
 		os.Exit(0)
+	}
+
+	// The worker process of a run. It has no terminal, so nothing that draws,
+	// asks or opens a window may come before it.
+	if flag.Arg(0) == runCommand {
+		os.Exit(handleRunCommand(flag.Args()[1:]))
+	}
+
+	// The MCP server owns stdin and stdout, so it comes before anything that
+	// could read or write them.
+	if flag.Arg(0) == mcpCommand {
+		os.Exit(handleMCPCommand(flag.Args()[1:]))
 	}
 
 	// Resolve light/dark theme before anything renders and before any Bubble
@@ -257,31 +271,17 @@ func main() {
 			}
 		} else {
 			// Environment has account_id, find matching profile
-			if env.AWSProfile != "" {
-				// Verify the saved profile still works
-				accountID, err := getAWSAccountID(env.AWSProfile)
-				if err != nil || accountID != env.AccountID {
-					// Saved profile doesn't work, find the correct one
-					profile, err := findAWSProfileByAccountID(env.AccountID)
-					if err != nil {
-						fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
-						fmt.Println("Please configure AWS access for this account or select a different environment.")
-						os.Exit(1)
-					}
-					env.AWSProfile = profile
-					saveEnvToFile(env, selectedEnvironment+".yaml")
-				}
-			} else {
-				// No profile saved, find one
-				profile, err := findAWSProfileByAccountID(env.AccountID)
-				if err != nil {
-					fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
-					fmt.Println("Please configure AWS access for this account or select a different environment.")
-					os.Exit(1)
-				}
-				env.AWSProfile = profile
-				saveEnvToFile(env, selectedEnvironment+".yaml")
+			configured := yamlIdentity{Profile: env.AWSProfile, Region: env.Region}
+			profile, err := profileForAccount(env.AWSProfile, env.AccountID)
+			if err != nil {
+				fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
+				fmt.Println("Please configure AWS access for this account or select a different environment.")
+				os.Exit(1)
 			}
+			env.AWSProfile = profile
+			env.Region = regionForSession(env)
+			useIdentityForSession(selectedEnvironment, configured, env.AWSProfile, env.Region)
+			printSessionIdentity(selectedEnvironment, configured, env)
 
 			// Set the AWS profile and region
 			os.Setenv("AWS_PROFILE", env.AWSProfile)

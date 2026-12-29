@@ -617,18 +617,11 @@ func ValidateProfileCredentials(profileName string) (*sts.GetCallerIdentityOutpu
 
 // UpdateYAMLWithProfile updates environment YAML with profile info
 func UpdateYAMLWithProfile(envName, profileName, accountID string) error {
-    // Load env
-    env, err := loadEnv(envName)
-    if err != nil {
-        return fmt.Errorf("failed to load env: %w", err)
-    }
-
-    // Update fields
-    env.AWSProfile = profileName
-    env.AccountID = accountID
-
-    // Save
-    if err := saveEnvToFile(env, envName+".yaml"); err != nil {
+    // Changes only these two keys and keeps the comments of the file
+    if err := editEnvFields("", envName, map[string]interface{}{
+        "aws_profile": profileName,
+        "account_id":  accountID,
+    }); err != nil {
         return fmt.Errorf("failed to save env: %w", err)
     }
 

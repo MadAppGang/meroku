@@ -9,8 +9,8 @@ package main
 // lock was taken on this machine and the process lookup confirms that its
 // holder is gone, nothing can still be writing the state, and the lock is
 // released by a delete conditional on the object that was inspected. A lock
-// held by a live run, taken on another machine, or whose holder cannot be
-// checked stops the deploy with the reason instead.
+// held by a live run, taken on another machine, written by meroku itself, or
+// whose holder cannot be checked stops the deploy with the reason instead.
 
 import (
 	"context"
@@ -60,8 +60,8 @@ var stateLockReader = func(ctx context.Context, e Env) (stateLock, bool, error) 
 		Key:    aws.String(stateLockKey(e)),
 	})
 	if err != nil {
-		var noKey *types.NoSuchKey
-		if errors.As(err, &noKey) {
+		// Before the first deploy there is no bucket either.
+		if isRemoteStateAbsentError(err) {
 			return stateLock{}, false, nil
 		}
 		return stateLock{}, false, fmt.Errorf("reading the state lock: %w", err)
@@ -130,30 +130,53 @@ func classifyLockDeleteError(err error) error {
 	return err
 }
 
+// stateLockReport is the lock on an environment's state and what meroku found
+// about the run that took it.
+type stateLockReport struct {
+	Lock   stateLock
+	Holder lockHolder
+	// UnlockCommand releases the lock. It is safe only when that run has ended.
+	UnlockCommand string
+}
+
+// inspectStateLock reads the lock on e's state and looks for its holder. It
+// deletes nothing. The report is nil when the state is not locked.
+func inspectStateLock(ctx context.Context, e Env) (*stateLockReport, error) {
+	if e.StateBucket == "" || e.StateFile == "" {
+		return nil, nil
+	}
+	lock, held, err := stateLockReader(ctx, e)
+	if err != nil || !held {
+		return nil, err
+	}
+	envDir, _ := filepath.Abs(envTerraformDir(e.Env))
+	return &stateLockReport{
+		Lock:          lock,
+		Holder:        findLockHolder(lock, envDir),
+		UnlockCommand: terraformForceUnlockHint(e.Env, lock.ID),
+	}, nil
+}
+
 // clearStaleStateLock releases a lock left by a run that is gone, and stops
 // the deploy on a lock that something may still be using.
 func clearStaleStateLock(ctx context.Context, e Env) error {
-	if e.StateBucket == "" || e.StateFile == "" {
-		return nil
-	}
-	lock, held, err := stateLockReader(ctx, e)
+	report, err := inspectStateLock(ctx, e)
 	if err != nil {
 		// Unreadable is not proof of a lock. Terraform reports a real one.
 		fmt.Printf("⚠️  Could not check the state lock: %v\n", err)
 		return nil
 	}
-	if !held {
+	if report == nil {
 		return nil
 	}
 
-	envDir, _ := filepath.Abs(envTerraformDir(e.Env))
-	h := findLockHolder(lock, envDir)
+	lock, h := report.Lock, report.Holder
 	switch {
 	case h.Meroku && h.Liveness == lockAlive:
-		return fmt.Errorf("%s's state is locked by a meroku terraform upgrade still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
-			e.Env, h.PID, lock.Created)
-	case h.Meroku && h.Liveness != lockDead:
-		return errors.New(merokuLockUnknownText(e.Env, lock))
+		return fmt.Errorf("%s's state is locked by a %s still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
+			e.Env, merokuLockName(lock), h.PID, lock.Created)
+	case h.Meroku:
+		return errors.New(merokuLockUnknownText(e.Env, lock, h))
 	case h.Liveness == lockAlive && h.PID != 0:
 		return fmt.Errorf("%s's state is locked by a terraform %s still running on this machine (PID %d, started %s), "+
 			"probably in another meroku window; let it finish or stop it, then deploy again",
@@ -162,11 +185,11 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on this machine, and meroku could not check "+
 			"whether it has ended (the search for terraform processes failed), so the lock stays; "+
 			"if that run has ended, release it with: %s",
-			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
+			e.Env, lockOperation(lock), lock.Created, lock.Who, report.UnlockCommand)
 	case h.Liveness != lockDead:
 		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on another machine; "+
 			"if that run has ended, release it with: %s",
-			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
+			e.Env, lockOperation(lock), lock.Created, lock.Who, report.UnlockCommand)
 	}
 
 	// Read again just before deleting, so a run that took the lock in between
@@ -182,18 +205,9 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 		}
 		return fmt.Errorf("releasing the stale state lock %s: %w", lock.ID, err)
 	}
-	fmt.Printf("🔓 Released a state lock left by %s started %s that is no longer running\n",
-		lockRunName(lock), lock.Created)
+	fmt.Printf("🔓 Released a state lock left by a terraform %s started %s that is no longer running\n",
+		lockOperation(lock), lock.Created)
 	return nil
-}
-
-// lockRunName names the run behind a lock: "meroku terraform upgrade" or
-// "a terraform <operation>".
-func lockRunName(l stateLock) string {
-	if isMerokuLock(l) {
-		return "a " + merokuLockOperation
-	}
-	return "a terraform " + lockOperation(l)
 }
 
 func lockOperation(l stateLock) string {

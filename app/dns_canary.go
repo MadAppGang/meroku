@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -44,9 +45,13 @@ func (c dnsCanary) wildcard() string {
 	return "*." + canaryLabel + "." + strings.TrimSuffix(c.Zone, ".")
 }
 
+// canaryNames numbers the names of this process: two calls can fall into the
+// same tick of the clock.
+var canaryNames atomic.Uint64
+
 // freshName is a name under the wildcard that no resolver has asked for yet.
 func (c dnsCanary) freshName() string {
-	return fmt.Sprintf("q%d.%s.%s", time.Now().UnixNano(), canaryLabel, strings.TrimSuffix(c.Zone, "."))
+	return fmt.Sprintf("q%d-%d.%s.%s", time.Now().UnixNano(), canaryNames.Add(1), canaryLabel, strings.TrimSuffix(c.Zone, "."))
 }
 
 func newCanaryToken() string {

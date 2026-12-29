@@ -161,8 +161,16 @@ func TestInspectSESDNS_LegacySingleDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Domain != "mail.example.com" || rep.ZoneOrigin != sesZoneExisting {
-		t.Errorf("report = %+v", rep)
+	if rep.Domain != "mail.example.com" || rep.ZoneOrigin != sesZoneCreated {
+		t.Errorf("without create_domain_zone the report is %+v", rep)
+	}
+	envMap["domain"].(map[string]interface{})["create_domain_zone"] = false
+	rep, err = inspectSESDNS(context.Background(), envMap, "mail.example.com", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ZoneOrigin != sesZoneExisting {
+		t.Errorf("with create_domain_zone: false the report is %+v", rep)
 	}
 	if _, err := inspectSESDNS(context.Background(), envMap, "other.example.com", nil, nil); err == nil {
 		t.Error("an unknown domain was accepted")

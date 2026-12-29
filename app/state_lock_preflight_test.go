@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -57,5 +59,58 @@ func TestNoLockIsNothingToDo(t *testing.T) {
 	removed := stubStateLock(t, nil, nil)
 	if err := clearStaleStateLock(context.Background(), lockEnv); err != nil || *removed != 0 {
 		t.Errorf("err=%v removed=%d", err, *removed)
+	}
+}
+
+// Under its own lock meroku runs Terraform with -lock=false, and that Terraform
+// can outlive it.
+func TestLockOfAMerokuThatIsGoneIsKept(t *testing.T) {
+	host, _ := os.Hostname()
+	prev := processCommandName
+	t.Cleanup(func() { processCommandName = prev })
+	processCommandName = func(int) (string, string, int, error) { return "", "", 1, nil }
+
+	for _, operation := range []string{neonLockOperation, merokuLockOperation} {
+		lock := &stateLock{ID: "abc", Operation: operation, Who: "someone@" + host, Info: merokuLockInfo(4242, host, "meroku")}
+		removed := stubStateLock(t, lock, nil)
+		if h := findLockHolder(*lock, "/env/prod"); !h.Gone || h.Liveness != lockUnknown || h.PID != 0 {
+			t.Errorf("%s: holder %+v, want one that is gone and not called dead", operation, h)
+		}
+		err := clearStaleStateLock(context.Background(), lockEnv)
+		if err == nil || !strings.Contains(err.Error(), "force-unlock abc") || *removed != 0 {
+			t.Errorf("%s: err=%v removed=%d, want the deploy stopped and the lock kept", operation, err, *removed)
+		}
+	}
+}
+
+func TestStateLockReader(t *testing.T) {
+	var status int
+	var code string
+	localAWS(t, func(w http.ResponseWriter, r *http.Request) {
+		if status == http.StatusOK {
+			w.Header().Set("ETag", "\"1\"")
+			fmt.Fprint(w, `{"ID":"abc","Operation":"OperationTypeApply"}`)
+			return
+		}
+		w.WriteHeader(status)
+		fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
+	})
+	e := lockEnv
+	e.AWSProfile, e.Region = "example", "eu-west-1"
+	for _, tc := range []struct {
+		status       int
+		code         string
+		held, failed bool
+	}{
+		{200, "", true, false},
+		{404, "NoSuchKey", false, false},
+		{404, "NoSuchBucket", false, false},
+		{403, "AccessDenied", false, true},
+	} {
+		status, code = tc.status, tc.code
+		_, held, err := stateLockReader(context.Background(), e)
+		if held != tc.held || (err != nil) != tc.failed {
+			t.Errorf("%d %s: held=%v err=%v", tc.status, tc.code, held, err)
+		}
 	}
 }

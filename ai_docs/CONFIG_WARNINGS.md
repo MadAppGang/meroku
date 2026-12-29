@@ -107,6 +107,7 @@ union lists the `event_*` codes the events UI keys on.
 | `xray_indexing_conflict` | `env` | `app/xray_transaction_search.go` | Yes |
 | `xray_indexing_unused` | `env` | `app/xray_transaction_search.go` | Yes |
 | `appsync_iam_bundled_schema` | `env` | `app/appsync_iam.go` (code constant in `app/config_warnings.go`) | Yes |
+| `postgres_storage_not_encrypted` | `env` | `app/config_warnings.go` | Yes |
 | `service_no_health_check` | `service` | `app/network_access.go` | Yes |
 | `policy_wildcard_action` | `backend`, `service`, `scheduled_task`, `event_task` | `app/workload_policy.go` | Yes |
 | `own_backend_bucket_env` | `service`, `scheduled_task`, `event_task` | `app/workload_env_reserved.go` | Yes |
@@ -134,13 +135,32 @@ The codes are constants (`warnCode*`) in `app/config_warnings.go`. Tests and the
 them, so a code never changes once released. Every compute pool title names the pool, because
 all pools share one canvas node.
 
+### A database without storage encryption
+
+`postgres_storage_not_encrypted` appears when `postgres.enabled` is true, `postgres.aurora` is
+not, and `postgres.storage_encrypted` is false. The setting has no effect on Aurora, so Aurora
+never gets this warning.
+
+- **The database is not deployed yet:** set `postgres.storage_encrypted: true`.
+- **The database is deployed:** AWS cannot turn on encryption for an existing instance. With
+  `true`, the next deploy deletes the instance and creates an empty, encrypted one. The setting
+  alone loses the data.
+
+To encrypt the data of a deployed database, plan the move first. AWS's way is a snapshot, an
+encrypted copy of the snapshot (`aws rds copy-db-snapshot --kms-key-id ...`), and an instance
+restored from that copy. meroku has no setting that creates its database from a snapshot, so the
+data then has to be copied from the restored instance into the new one meroku creates, for example
+with `pg_dump` and `pg_restore`. Writes made after the snapshot are not in it: stop the
+workloads that write before taking it. Keep the snapshot until the new database is checked. Until
+the move, leave the setting at `false`.
+
 ## Where warnings are computed
 
 ```mermaid
 flowchart TD
     load["Load env YAML<br/>(generate: loadEnvToMap · collector: loadEnvMapReadOnly)"]
     refuse1["validateConfigBeforePreprocess<br/>AppSync, ALB cert, egress, VPC CIDR"]
-    envlevel["envLevelWarnings<br/>region_drift, vpc_cidr_overlap,<br/>xray_indexing_conflict,<br/>xray_indexing_unused,<br/>appsync_iam_bundled_schema"]
+    envlevel["envLevelWarnings<br/>region_drift, vpc_cidr_overlap,<br/>xray_indexing_conflict,<br/>xray_indexing_unused,<br/>appsync_iam_bundled_schema,<br/>postgres_storage_not_encrypted"]
     pre["preprocessEnvMap<br/>validators call addGenerateWarning"]
     post["configWarnings<br/>+ githubExternalImageWarnings<br/>+ amplifyRewriteWarnings"]
     refuse2["validateCustomTerraformRootNames"]
@@ -298,7 +318,7 @@ the TUI deploy screen.
 | Caller | `out` |
 |---|---|
 | `loadEnvWithMigration`, `meroku migrate` (`migrateFileIfNeeded`) | `os.Stdout` |
-| `loadEnvReadOnly`, `loadEnvMapReadOnly` | `io.Discard` |
+| `loadWebEnv`, `loadWebEnvMap`, `loadEnvMapReadOnly` | `io.Discard` |
 
 ## Extending the checks
 

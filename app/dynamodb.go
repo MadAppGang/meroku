@@ -4,40 +4,48 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
-// checkDynamoDBTableForEnv checks if the DynamoDB state lock table exists and creates it if not
+// lockTableExists reports whether the DynamoDB table name exists.
+func lockTableExists(ctx context.Context, cfg aws.Config, name string) (bool, error) {
+	_, err := dynamodb.NewFromConfig(cfg).DescribeTable(ctx, &dynamodb.DescribeTableInput{
+		TableName: aws.String(name),
+	})
+	var notFound *types.ResourceNotFoundException
+	if errors.As(err, &notFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to describe DynamoDB table %s: %w", name, err)
+	}
+	return true, nil
+}
+
 func checkDynamoDBTableForEnv(env Env) error {
 	return checkDynamoDBTableForEnvWithRetry(env, false)
 }
 
+// checkDynamoDBTableForEnvWithRetry creates env's state lock table when it
+// does not exist, and offers a login when the session has expired.
 func checkDynamoDBTableForEnvWithRetry(env Env, isRetry bool) error {
-	// Skip if state_lock_table is not configured
 	if env.StateLockTable == "" {
 		return nil
 	}
-
 	ctx := context.Background()
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(env.Region))
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to load AWS configuration: %v", err)
+		return err
 	}
-	client := dynamodb.NewFromConfig(cfg)
-
-	// Check if table exists by trying to describe it
-	_, err = client.DescribeTable(ctx, &dynamodb.DescribeTableInput{
-		TableName: aws.String(env.StateLockTable),
-	})
-
+	exists, err := lockTableExists(ctx, cfg, env.StateLockTable)
 	if err != nil {
-		// Check for SSO token expiration
 		if !isRetry && strings.Contains(err.Error(), "unable to refresh SSO token") {
 			fmt.Println("SSO token expired. Attempting to log in...")
 			if _, err := runCommandWithOutput("aws", "sso", "login"); err != nil {
@@ -45,26 +53,29 @@ func checkDynamoDBTableForEnvWithRetry(env Env, isRetry bool) error {
 			}
 			return checkDynamoDBTableForEnvWithRetry(env, true)
 		}
-
-		// Check if table doesn't exist (ResourceNotFoundException)
-		var notFoundErr *types.ResourceNotFoundException
-		if errors.As(err, &notFoundErr) {
-			// Table doesn't exist, create it
-			return createDynamoDBLockTable(ctx, client, env)
-		}
-
-		return fmt.Errorf("failed to describe DynamoDB table %s: %v", env.StateLockTable, err)
+		return err
 	}
-
+	if !exists {
+		return createDynamoDBLockTable(ctx, cfg, env, os.Stdout)
+	}
 	fmt.Printf("✅ DynamoDB lock table %s already exists\n", env.StateLockTable)
 	return nil
 }
 
-// createDynamoDBLockTable creates a new DynamoDB table for Terraform state locking
-func createDynamoDBLockTable(ctx context.Context, client *dynamodb.Client, env Env) error {
-	fmt.Printf("📝 Creating DynamoDB lock table: %s\n", env.StateLockTable)
+// createDynamoDBLockTable creates env's state lock table and waits until it
+// can be used.
+func createDynamoDBLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
+	if err := requestLockTable(ctx, cfg, env, out); err != nil {
+		return err
+	}
+	return waitForLockTable(ctx, cfg, env, out)
+}
 
-	_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
+// requestLockTable has AWS begin to create env's state lock table.
+func requestLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
+	fmt.Fprintf(out, "📝 Creating DynamoDB lock table: %s\n", env.StateLockTable)
+
+	_, err := dynamodb.NewFromConfig(cfg).CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName:   aws.String(env.StateLockTable),
 		BillingMode: types.BillingModePayPerRequest, // On-demand pricing
 		KeySchema: []types.KeySchemaElement{
@@ -104,21 +115,24 @@ func createDynamoDBLockTable(ctx context.Context, client *dynamodb.Client, env E
 	})
 
 	if err != nil {
-		return fmt.Errorf("failed to create DynamoDB table %s: %v", env.StateLockTable, err)
+		return fmt.Errorf("failed to create DynamoDB table %s: %w", env.StateLockTable, err)
 	}
+	return nil
+}
 
-	// Wait for table to become active
-	fmt.Printf("⏳ Waiting for table to become active...\n")
-	waiter := dynamodb.NewTableExistsWaiter(client)
-	err = waiter.Wait(ctx, &dynamodb.DescribeTableInput{
+// waitForLockTable waits up to a minute until env's state lock table is active.
+func waitForLockTable(ctx context.Context, cfg aws.Config, env Env, out io.Writer) error {
+	fmt.Fprintf(out, "⏳ Waiting for table to become active...\n")
+	waiter := dynamodb.NewTableExistsWaiter(dynamodb.NewFromConfig(cfg))
+	err := waiter.Wait(ctx, &dynamodb.DescribeTableInput{
 		TableName: aws.String(env.StateLockTable),
-	}, 60*time.Second) // Wait up to 60 seconds
+	}, 60*time.Second)
 
 	if err != nil {
 		return fmt.Errorf("timeout waiting for DynamoDB table %s to become active: %v", env.StateLockTable, err)
 	}
 
-	fmt.Printf("✅ DynamoDB lock table %s created successfully in region %s\n", env.StateLockTable, env.Region)
+	fmt.Fprintf(out, "✅ DynamoDB lock table %s created successfully in region %s\n", env.StateLockTable, env.Region)
 	return nil
 }
 

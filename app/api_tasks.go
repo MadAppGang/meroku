@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	"gopkg.in/yaml.v2"
 )
 
 type ECSTaskInfo struct {
@@ -61,16 +59,8 @@ func getServiceTasks(w http.ResponseWriter, r *http.Request) {
 	ecsClient := ecs.NewFromConfig(cfg)
 
 	// Load environment config to get project name
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		http.Error(w, "Environment not found: "+err.Error(), http.StatusNotFound)
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		http.Error(w, "Failed to parse environment config: "+err.Error(), http.StatusInternalServerError)
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 

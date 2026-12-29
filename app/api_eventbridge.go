@@ -149,7 +149,7 @@ func enhancedBusARN(ctx context.Context, c eventBridgeV2API, name, account strin
 
 // loadEnvForTestEvent loads <project dir>/<env>.yaml without rewriting it. A
 // variable so tests can replace it.
-var loadEnvForTestEvent = loadEnvReadOnly
+var loadEnvForTestEvent = loadWebEnv
 
 // eventAPIEnvNamePattern is what an env name from a request may look like. The
 // name becomes part of a file path, so a separator or ".." is refused before

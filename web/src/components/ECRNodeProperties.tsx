@@ -7,6 +7,7 @@ import type {
 } from "../api/infrastructure";
 import { infrastructureApi } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { type ChangeOnServer, sendOnly } from "../utils/environmentFile";
 import { Alert, AlertDescription } from "./ui/alert";
 import {
 	Card,
@@ -21,18 +22,23 @@ import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 interface ECRNodePropertiesProps {
 	config: YamlInfrastructureConfig;
 	onConfigChange: (config: Partial<YamlInfrastructureConfig>) => void;
+	/** Shows the environment file again after the request has changed it. */
+	changeOnServer?: ChangeOnServer;
+	/** Whether such a request runs now, also one of a panel that was closed. */
+	changingOnServer?: boolean;
 	accountInfo?: AccountInfo;
 }
 
 export function ECRNodeProperties({
 	config,
 	onConfigChange,
+	changeOnServer = sendOnly,
+	changingOnServer = false,
 	accountInfo,
 }: ECRNodePropertiesProps) {
 	const uid = useId();
-	const [ecrMode, setEcrMode] = useState<"create" | "cross-account">(
-		config.ecr_strategy === "cross_account" ? "cross-account" : "create",
-	);
+	const ecrMode =
+		config.ecr_strategy === "cross_account" ? "cross-account" : "create";
 
 	// ECR sources state
 	const [ecrSources, setEcrSources] = useState<ECRSource[]>([]);
@@ -134,21 +140,16 @@ export function ECRNodeProperties({
 		setDeploymentStatus(null); // Reset deployment status
 
 		try {
-			const response = await infrastructureApi.configureCrossAccountECR({
-				source_env: sourceEnvName,
-				target_env: config.env,
-			});
+			const response = await changeOnServer(() =>
+				infrastructureApi.configureCrossAccountECR({
+					source_env: sourceEnvName,
+					target_env: config.env,
+				}),
+			);
 			setConfigResult(response);
 
-			// Update local config to reflect changes
-			onConfigChange({
-				ecr_strategy: "cross_account",
-				ecr_account_id: response.source_env.account_id,
-				ecr_account_region: response.source_env.region,
-			});
-
 			// Check deployment status after configuration
-			await checkDeploymentStatus(sourceEnvName);
+			checkDeploymentStatus(sourceEnvName);
 		} catch (err) {
 			setError(
 				err instanceof Error
@@ -161,10 +162,7 @@ export function ECRNodeProperties({
 	};
 
 	const handleModeChange = (value: string) => {
-		const mode = value as "create" | "cross-account";
-		setEcrMode(mode);
-
-		if (mode === "create") {
+		if (value === "create") {
 			// Set to local strategy and clear cross-account settings
 			setError("");
 			setSelectedSource("");
@@ -192,7 +190,11 @@ export function ECRNodeProperties({
 					</CardDescription>
 				</CardHeader>
 				<CardContent className="space-y-4">
-					<RadioGroup value={ecrMode} onValueChange={handleModeChange}>
+					<RadioGroup
+						value={ecrMode}
+						onValueChange={handleModeChange}
+						disabled={isConfiguring || changingOnServer}
+					>
 						<div className="flex items-center space-x-2 p-3 rounded-lg border border-gray-700 hover:bg-gray-800">
 							<RadioGroupItem value="create" id={`${uid}-create-ecr`} />
 							<Label
@@ -341,7 +343,9 @@ export function ECRNodeProperties({
 										id={`${uid}-ecr-source`}
 										value={selectedSource}
 										onChange={(e) => handleSourceSelection(e.target.value)}
-										disabled={isConfiguring || isLoadingSources}
+										disabled={
+											isConfiguring || changingOnServer || isLoadingSources
+										}
 										className="mt-1 w-full bg-gray-800 border-gray-600 text-white rounded-md px-3 py-2 text-sm disabled:opacity-50"
 									>
 										<option value="">-- Choose an environment --</option>

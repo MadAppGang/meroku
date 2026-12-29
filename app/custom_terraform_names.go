@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	hcljson "github.com/hashicorp/hcl/v2/json"
 )
 
 // Root-level names env/main.hbs declares for the capability modules.
@@ -132,6 +133,42 @@ func reservedRootNameUsesFor(filename string, data []byte, awscc bool) []string 
 	}
 	sort.Strings(out)
 	return out
+}
+
+// rootBlockAddresses are the addresses of the managed resources and modules a
+// Terraform file declares, such as aws_sns_topic.orders or module.network. A
+// file that cannot be read has none.
+func rootBlockAddresses(filename string) []string {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil
+	}
+	parse := hcljson.Parse
+	if !strings.HasSuffix(filename, ".json") {
+		parse = func(data []byte, filename string) (*hcl.File, hcl.Diagnostics) {
+			return hclsyntax.ParseConfig(data, filename, hcl.InitialPos)
+		}
+	}
+	file, _ := parse(data, filename)
+	if file == nil || file.Body == nil {
+		return nil
+	}
+	content, _, _ := file.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "resource", LabelNames: []string{"type", "name"}},
+		{Type: "module", LabelNames: []string{"name"}},
+	}})
+	if content == nil {
+		return nil
+	}
+	var addresses []string
+	for _, block := range content.Blocks {
+		address := strings.Join(block.Labels, ".")
+		if block.Type == "module" {
+			address = "module." + address
+		}
+		addresses = append(addresses, address)
+	}
+	return addresses
 }
 
 func toSet(items []string) map[string]bool {

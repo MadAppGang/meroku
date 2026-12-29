@@ -340,32 +340,10 @@ func (m *dnsSetupModel) createZoneCmd() tea.Cmd {
 		if err := ensureActiveNeonSessionFresh(context.Background(), io.Discard); err != nil {
 			return dnsZoneCreatedMsg{err: err}
 		}
-		cmd, err := newTerraformCmd(context.Background(), tfConfig, workingDir(), append([]string{
-			"apply", "-no-color", "-auto-approve"}, phaseOneTargets()...)...)
-		if err != nil {
+		s, _ := zoneStage(dnsPreflightResult{Plan: dnsPlanBootstrap})
+		p := &preparedEnv{Name: env.Env, Dir: workingDir(), Env: env, out: io.Discard}
+		if err := applyStage(context.Background(), p, s, stageRunner{Terraform: applyZoneTargets}); err != nil {
 			return dnsZoneCreatedMsg{err: err}
-		}
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return dnsZoneCreatedMsg{err: err}
-		}
-		cmd.Stderr = cmd.Stdout
-		if err := cmd.Start(); err != nil {
-			return dnsZoneCreatedMsg{err: err}
-		}
-
-		var tail []string
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line != "" {
-				tail = append(tail, line)
-			}
-		}
-		if err := cmd.Wait(); err != nil {
-			return dnsZoneCreatedMsg{err: fmt.Errorf("%w\n%s", err, strings.Join(lastN(tail, 12), "\n"))}
 		}
 
 		// Read the zone back from AWS rather than trusting the exit code:
@@ -381,6 +359,41 @@ func (m *dnsSetupModel) createZoneCmd() tea.Cmd {
 		}
 		return dnsZoneCreatedMsg{zoneID: res.ZoneID, nameservers: res.ZoneNameservers}
 	}
+}
+
+// applyZoneTargets applies o's targets without a saved plan: they are the zone
+// and the record that republishes its nameservers.
+func applyZoneTargets(ctx context.Context, o planOptions) error {
+	args := []string{"apply", "-no-color", "-auto-approve"}
+	for _, t := range o.Targets {
+		args = append(args, "-target="+t)
+	}
+	cmd, err := newTerraformCmd(ctx, tfConfig, o.Dir, args...)
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var tail []string
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line != "" {
+			tail = append(tail, line)
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("%w\n%s", err, strings.Join(lastN(tail, 12), "\n"))
+	}
+	return nil
 }
 
 // findParentCmd resolves the parent domain, then either uses the profile

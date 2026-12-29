@@ -2,17 +2,17 @@
 
 ## Overview
 
-Meroku automatically creates timestamped backups before modifying any configuration files. All backups are now organized in dedicated `backup/` directories for better organization.
+Meroku creates a timestamped backup before it migrates an environment file or changes one on its own, and before it writes the AWS config. All backups go into a `backup/` directory beside the file.
 
 ## How It Works
 
 ### Project Infrastructure Files
 
-When meroku runs in your project infrastructure folder (e.g., `/Users/jack/dev/salpha/sava-p-infra/`):
+When meroku runs in your project infrastructure folder (e.g., `~/projects/myapp-infra/`):
 
 ```
 Before (old behavior):
-sava-p-infra/
+myapp-infra/
 ├── dev.yaml
 ├── dev.yaml.backup_20251022_155657  ← Cluttered!
 ├── dev.yaml.backup_20251022_155701  ← Cluttered!
@@ -21,7 +21,7 @@ sava-p-infra/
 └── ...
 
 After (new behavior):
-sava-p-infra/
+myapp-infra/
 ├── dev.yaml
 ├── prod.yaml
 ├── .gitignore (contains backup/)
@@ -52,6 +52,12 @@ Backups are automatically created when:
 1. **YAML Migration** - Schema version upgrades (automatic on load)
 2. **Manual Migration** - Running `./meroku migrate dev.yaml`
 3. **AWS SSO Setup** - Writing AWS configuration files
+4. **`meroku vpc-cidr assign`** - Writing a new `vpc_cidr`
+5. **DNS setup** - Making an existing environment the production one, or turning off its domain
+6. **GitHub OIDC** - Writing `workload.github_oidc_create_provider` when an apply starts
+
+A save in the web UI makes a backup only when it removes comments or the file also needs a migration, and a
+`config_set_` tool of the [MCP server](./MCP_SERVER.md) only for a migration. Keep the environment files in Git to go back to an earlier version.
 
 ## Backup Naming Convention
 
@@ -64,9 +70,8 @@ Examples:
 
 ## File Permissions
 
-- **YAML files**: `0644` (readable by all)
-- **AWS config**: `0600` (owner-only, secure)
-- **Terraform files**: `0644` (readable by all)
+A backup gets the permissions of the file it copies, never more: the backup of a `0600` YAML is `0600`.
+The backup of an AWS config is at most `0600`, also when the config itself is open to other users.
 
 ## Backup Locations
 
@@ -78,9 +83,9 @@ The backup folder is created in the same directory as your YAML files. Since mer
 
 **Example**:
 ```bash
-cd /Users/jack/dev/salpha/sava-p-infra
+cd ~/projects/myapp-infra
 ./meroku migrate dev.yaml
-# Backup created at: /Users/jack/dev/salpha/sava-p-infra/backup/dev.yaml.backup_20251023_170747
+# Backup created at: ~/projects/myapp-infra/backup/dev.yaml.backup_20251023_170747
 ```
 
 ### AWS Config Backups
@@ -94,7 +99,7 @@ All AWS configuration backups are stored in your AWS config directory.
 If you have old backup files scattered in your project folder, use the migration script:
 
 ```bash
-cd /Users/jack/dev/salpha/sava-p-infra
+cd ~/projects/myapp-infra
 /path/to/infrastructure/scripts/migrate-backups.sh
 ```
 
@@ -124,10 +129,10 @@ All backup creation goes through `app/backup_util.go`:
 // Create a backup with default settings
 backupPath, err := CreateProjectBackup("dev.yaml")
 
-// Create a backup with custom permissions
-backupPath, err := CreateFileBackupWithPermissions("main.tf", 0644)
+// Create a backup with at most the given permissions
+backupPath, err := CreateFileBackupWithPermissions("main.tf", 0640)
 
-// Create AWS config backup (0600 permissions)
+// Create AWS config backup (at most 0600)
 backupPath, err := CreateAWSConfigBackup("~/.aws/config")
 ```
 
@@ -135,7 +140,7 @@ backupPath, err := CreateAWSConfigBackup("~/.aws/config")
 
 1. **Automatic directory creation** - Creates `backup/` if it doesn't exist
 2. **Collision handling** - Adds microseconds to timestamp if file exists
-3. **Flexible configuration** - Customizable permissions and directory structure
+3. **Flexible configuration** - A limit for the permissions, and the directory structure
 4. **Error handling** - Returns detailed errors for troubleshooting
 
 ## Restoring from Backup
@@ -173,7 +178,7 @@ The backup system is covered by tests in:
 
 Run tests:
 ```bash
-cd /Users/jack/mag/infrastructure/app
+cd ~/projects/infrastructure/app
 go test -v -run TestMigrateYAMLFileIntegration
 go test -v -run TestCreateFileBackup
 ```
@@ -186,7 +191,7 @@ go test -v -run TestCreateFileBackup
 
 **Solution**: Check directory permissions:
 ```bash
-ls -la /Users/jack/dev/salpha/sava-p-infra
+ls -la ~/projects/myapp-infra
 # Should show write permissions for current user
 ```
 
@@ -196,7 +201,7 @@ ls -la /Users/jack/dev/salpha/sava-p-infra
 
 **Solution**: Ensure you have write permissions:
 ```bash
-chmod u+w /Users/jack/dev/salpha/sava-p-infra
+chmod u+w ~/projects/myapp-infra
 ```
 
 ### Old Backup Files Still Present
@@ -217,14 +222,14 @@ Meroku runs from the project infrastructure folder. When loading `dev.yaml`:
 1. `loadEnvWithMigration("dev")` finds file at `"dev.yaml"` (relative path)
 2. `filepath.Dir("dev.yaml")` returns `"."` (current directory)
 3. Backup directory becomes `"./backup"`
-4. Expands to full path: `/Users/jack/dev/salpha/sava-p-infra/backup/`
+4. Expands to full path: `~/projects/myapp-infra/backup/`
 
 This ensures backups are always created in the correct location, regardless of where the meroku binary is located.
 
 ### Source Code vs Runtime
 
-- **Meroku source**: `/Users/jack/mag/infrastructure/app/`
-- **Meroku runs from**: `/Users/jack/dev/salpha/sava-p-infra/` (project folder)
+- **Meroku source**: `~/projects/infrastructure/app/`
+- **Meroku runs from**: `~/projects/myapp-infra/` (project folder)
 - **Backups created in**: Project folder's `backup/` directory ✓
 
 The implementation correctly handles this separation by using `filepath.Dir()` on the source file path, not the binary location.

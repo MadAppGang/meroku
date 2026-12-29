@@ -17,6 +17,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 // Secret scope for child processes.
@@ -156,6 +158,12 @@ func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ..
 //     blocks.
 //  5. Otherwise NEON_API_KEY and, once set, TF_VAR_neon_pg_credentials are
 //     added.
+//  6. tfConfig commands, and those that write the state, are refused when
+//     Terraform would work in another account or, for an agent, as somebody
+//     else than the profile (checkTerraformAccount).
+//
+// Every child also holds the environment lock this process holds
+// (holdEnvLock), so the environment stays busy until the last one has ended.
 func newTerraformCmdWithBinary(ctx context.Context, purpose tfPurpose, dir, bin string, e Env, args ...string) (*exec.Cmd, error) {
 	return newTerraformChild(ctx, purpose, dir, bin, e, terraformSelectedWorkspace(), args...)
 }
@@ -174,8 +182,16 @@ func newTerraformChild(ctx context.Context, purpose tfPurpose, dir, bin string, 
 		}
 	}
 
+	settings := terraformChildSettingsOf(ctx)
+	needsNeon := neonDir
+	if settings.neon != nil {
+		needsNeon = *settings.neon
+	}
 	env := terraformChildEnvironment(childEnv(), e, workspace)
-	if purpose == tfConfig && neonDir {
+	if settings.dataDir != "" {
+		env = append(env, "TF_DATA_DIR="+settings.dataDir)
+	}
+	if purpose == tfConfig && needsNeon {
 		s := currentNeonSession()
 		if s == nil {
 			return nil, errNeonSessionRequired
@@ -186,11 +202,52 @@ func newTerraformChild(ctx context.Context, purpose tfPurpose, dir, bin string, 
 		}
 		env = append(env, extra...)
 	}
+	if purpose == tfConfig || terraformVerbWritesState(args) {
+		if err := checkTerraformAccount(ctx, e, env); err != nil {
+			return nil, err
+		}
+	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = env
+	currentEnvLock().attach(cmd)
 	return cmd, nil
+}
+
+// terraformChildSettings are a caller's answers for its Terraform children that
+// the files in their directory cannot give.
+type terraformChildSettings struct {
+	dataDir string
+	neon    *bool
+}
+
+type terraformChildSettingsKey struct{}
+
+func terraformChildSettingsOf(ctx context.Context) terraformChildSettings {
+	if ctx == nil {
+		return terraformChildSettings{}
+	}
+	s, _ := ctx.Value(terraformChildSettingsKey{}).(terraformChildSettings)
+	return s
+}
+
+// withTerraformDataDir makes the Terraform children of ctx use dir in place of
+// .terraform.
+func withTerraformDataDir(ctx context.Context, dir string) context.Context {
+	s := terraformChildSettingsOf(ctx)
+	s.dataDir = dir
+	return context.WithValue(ctx, terraformChildSettingsKey{}, s)
+}
+
+// withNeonCredentials says whether the Terraform children of ctx need the Neon
+// session's credentials, in place of the answer of isNeonDir. The apply of a
+// saved plan needs it: the plan can use Neon providers that no file declares
+// any more.
+func withNeonCredentials(ctx context.Context, needed bool) context.Context {
+	s := terraformChildSettingsOf(ctx)
+	s.neon = &needed
+	return context.WithValue(ctx, terraformChildSettingsKey{}, s)
 }
 
 // terraformIgnoredEnv are variables that could move a Terraform child to
@@ -233,16 +290,17 @@ var terraformIgnoredEnvNoticed sync.Once
 // keys and a web-identity role. A profile selected in code (as meroku's own
 // S3 calls do) wins over them; one named in a child's environment does not.
 var awsEnvYieldingToProfile = []string{
-	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
-	"AWS_CREDENTIAL_EXPIRATION", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
+	"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY",
+	"AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_CREDENTIAL_EXPIRATION",
+	"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
 	"AWS_DEFAULT_PROFILE",
 }
 
 // awsEnvStaticKeys are the shell's static keys: the source credentials of a
 // profile with credential_source = Environment.
 var awsEnvStaticKeys = []string{
-	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
-	"AWS_CREDENTIAL_EXPIRATION",
+	"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY",
+	"AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_CREDENTIAL_EXPIRATION",
 }
 
 // terraformAWSIdentity is the one rule for the AWS identity of an
@@ -256,7 +314,8 @@ var awsEnvStaticKeys = []string{
 // A profile whose credentials come from the environment
 // (credential_source = Environment, directly or at the end of its
 // source_profile chain) needs the shell's static keys: the SDK uses them as
-// the source of the role it assumes, so the child keeps them too.
+// the source of the role it assumes, so the child keeps them too. In the child
+// they win over the profile, which checkTerraformAccount is for.
 type terraformAWSIdentity struct {
 	Profile string
 	Region  string
@@ -359,6 +418,146 @@ func (id terraformAWSIdentity) loadConfig(ctx context.Context) (aws.Config, erro
 		return aws.Config{}, fmt.Errorf("loading the AWS configuration for profile %q: %w", profile, err)
 	}
 	return cfg, nil
+}
+
+type profileIdentityKey struct{}
+
+// withProfileIdentity makes checkTerraformAccount refuse a Terraform child that
+// would work as another role or user than the environment's profile. Without a
+// person at the terminal nobody sees who asks AWS.
+func withProfileIdentity(ctx context.Context) context.Context {
+	return context.WithValue(ctx, profileIdentityKey{}, true)
+}
+
+// terraformUsesShellKeys is printed once: meroku and Terraform work as two
+// identities.
+var terraformUsesShellKeys sync.Once
+
+// checkTerraformAccount refuses a Terraform child that would work in another
+// account than e's, and with withProfileIdentity one that would work as somebody
+// else than the profile. env is the child's environment.
+//
+// The child of a profile with credential_source = Environment has the shell's
+// static keys and AWS_PROFILE, and the AWS SDK takes keys from the environment
+// before it looks at a profile that is only named there. So Terraform works as
+// the owner of the keys, while meroku, which selects the profile in code, works
+// as the role.
+func checkTerraformAccount(ctx context.Context, e Env, env []string) error {
+	id := terraformAWSIdentityFor(e)
+	keys := awsKeysOf(env)
+	if !id.ProfileUsesEnvironment || !keys.HasKeys() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, terraformStateReadTimeout)
+	defer cancel()
+	cfg, err := id.loadConfig(ctx)
+	if err != nil {
+		return awsToolError(e, err)
+	}
+	want := e.AccountID
+	if want == "" {
+		if want, err = awsAccountOf(ctx, cfg); err != nil {
+			return awsToolError(e, fmt.Errorf("asking AWS for the account of profile %s: %w", id.Profile, err))
+		}
+	}
+	cfg.Credentials = credentials.StaticCredentialsProvider{Value: keys}
+	account, err := awsAccountOf(ctx, cfg)
+	if err != nil {
+		return awsToolError(e, fmt.Errorf("asking AWS for the account of the keys in the environment, which Terraform would use: %w", err))
+	}
+	if account == want {
+		if ctx.Value(profileIdentityKey{}) == nil {
+			terraformUsesShellKeys.Do(func() {
+				fmt.Fprintf(terraformLazyOutput, "ℹ️  Terraform uses the AWS keys of the shell, not the role of profile %s.\n", id.Profile)
+			})
+			return nil
+		}
+		return checkTerraformCaller(ctx, e, id, cfg)
+	}
+	return &toolError{Code: codeAWSAccountMismatch,
+		Message: fmt.Sprintf("Terraform would work in account %s, and this environment belongs to account %s. "+
+			"Profile %s takes its credentials from the environment (credential_source = Environment), and Terraform uses the AWS keys of the shell as they are, without the role of the profile. "+
+			"Terraform was not started. Export the credentials of the role itself, or use a profile with source_profile or SSO.", account, want, id.Profile),
+		Details:  map[string]interface{}{"expected": want, "actual": account},
+		NextStep: "A person has to export the credentials of the role itself and restart the MCP server, or set up a profile with source_profile or SSO. config_set_environment sets aws_profile."}
+}
+
+// checkTerraformCaller compares who the keys of the environment belong to with
+// the identity of the profile. keys is the configuration with these keys.
+func checkTerraformCaller(ctx context.Context, e Env, id terraformAWSIdentity, keys aws.Config) error {
+	profile, err := id.loadConfig(ctx)
+	if err != nil {
+		return awsToolError(e, err)
+	}
+	want, err := awsCallerOf(ctx, profile)
+	if err != nil {
+		return awsToolError(e, fmt.Errorf("asking AWS who profile %s is: %w", id.Profile, err))
+	}
+	caller, err := awsCallerOf(ctx, keys)
+	if err != nil {
+		return awsToolError(e, fmt.Errorf("asking AWS who the keys in the environment belong to, which Terraform would use: %w", err))
+	}
+	want, caller = withoutSessionName(want), withoutSessionName(caller)
+	if want != "" && want == caller {
+		return nil
+	}
+	return &toolError{Code: codeAWSAccountMismatch,
+		Message: fmt.Sprintf("Terraform would work as %s, and profile %s is %s. "+
+			"The profile takes its credentials from the environment (credential_source = Environment), and Terraform uses the AWS keys of the shell as they are, without the role of the profile. "+
+			"Terraform was not started. Use a profile with SSO, or with a source_profile that has keys of its own: with these Terraform has the role too.", caller, id.Profile, want),
+		Details:  map[string]interface{}{"expected": want, "actual": caller},
+		NextStep: "A person has to set up a profile with SSO, or with a source_profile that has keys of its own. config_set_environment sets aws_profile."}
+}
+
+// withoutSessionName is the ARN of a caller without the session name of an
+// assumed role, which is another one at every login.
+func withoutSessionName(arn string) string {
+	if strings.Contains(arn, ":assumed-role/") {
+		return arn[:strings.LastIndexByte(arn, '/')]
+	}
+	return arn
+}
+
+// awsKeysOf are the static keys that the AWS SDK takes from the environment env.
+func awsKeysOf(env []string) aws.Credentials {
+	first := func(names ...string) string {
+		for _, name := range names {
+			for i := len(env) - 1; i >= 0; i-- {
+				key, value, _ := strings.Cut(env[i], "=")
+				if key == name || runtime.GOOS == "windows" && strings.EqualFold(key, name) {
+					if value != "" {
+						return value
+					}
+					break
+				}
+			}
+		}
+		return ""
+	}
+	return aws.Credentials{
+		AccessKeyID:     first("AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY"),
+		SecretAccessKey: first("AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY"),
+		SessionToken:    first("AWS_SESSION_TOKEN"),
+	}
+}
+
+// awsAccountOf asks AWS which account the credentials of cfg belong to.
+var awsAccountOf = func(ctx context.Context, cfg aws.Config) (string, error) {
+	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return "", err
+	}
+	return aws.ToString(who.Account), nil
+}
+
+// awsCallerOf asks AWS for the ARN of the user or role behind the credentials of
+// cfg.
+var awsCallerOf = func(ctx context.Context, cfg aws.Config) (string, error) {
+	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return "", err
+	}
+	return aws.ToString(who.Arn), nil
 }
 
 // terraformChildEnvironment is base without the variables that could move a

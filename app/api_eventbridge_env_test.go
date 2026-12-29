@@ -80,9 +80,9 @@ func TestSendTestEventRefusesUndeliverableEventGroups(t *testing.T) {
 	}
 }
 
-// loadEnvReadOnly migrates in memory and never touches the file: a GET must not
+// loadWebEnv migrates in memory and never touches the file: a GET must not
 // rewrite <env>.yaml or leave a backup next to it.
-func TestLoadEnvReadOnly_DoesNotWriteTheFile(t *testing.T) {
+func TestLoadWebEnv_DoesNotWriteTheFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
@@ -91,9 +91,9 @@ func TestLoadEnvReadOnly_DoesNotWriteTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e, err := loadEnvReadOnly("dev")
+	e, err := loadWebEnv("dev")
 	if err != nil {
-		t.Fatalf("loadEnvReadOnly: %v", err)
+		t.Fatalf("loadWebEnv: %v", err)
 	}
 	if e.Project != "myapp" {
 		t.Errorf("project %q, want myapp", e.Project)

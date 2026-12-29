@@ -12,7 +12,9 @@ locals {
 
   # Use default values if variables are empty
   db_username = var.username != "" ? var.username : "postgres"
-  db_name     = var.db_name != "" ? var.db_name : var.project
+  # AWS refuses a hyphen in a database name. app/config_replacements.go has the
+  # same rule.
+  db_name = var.db_name != "" ? var.db_name : replace(var.project, "-", "_")
 
   db_subnet_ids = var.private_subnets ? var.private_subnet_ids : var.subnet_ids
 

@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 )
 
@@ -53,7 +52,7 @@ const (
 	// of starting an apply that is guaranteed to stall.
 	dnsPlanBlocked
 
-	// dnsPlanMissingZone - create_domain_zone is false but no such zone exists in
+	// dnsPlanMissingZone - the zone is to be looked up but no such zone exists in
 	// this account. Today this surfaces as an opaque data.aws_route53_zone error.
 	dnsPlanMissingZone
 
@@ -62,7 +61,14 @@ const (
 	// before anything else, so the apply writes into the zone the pre-flight
 	// checks instead of creating another one.
 	dnsPlanAdopt
+
+	// dnsPlanApplyCreates - module.dns_delegation creates the delegation, and the
+	// zone if there is none yet. Normal apply, with nothing to do before it.
+	dnsPlanApplyCreates
 )
+
+// publicNSLookup asks the public resolvers for the nameservers of a zone.
+var publicNSLookup = queryNameservers
 
 func (p dnsPlan) String() string {
 	switch p {
@@ -78,6 +84,8 @@ func (p dnsPlan) String() string {
 		return "missing-zone"
 	case dnsPlanAdopt:
 		return "adopt"
+	case dnsPlanApplyCreates:
+		return "apply-creates"
 	}
 	return "unknown"
 }
@@ -167,10 +175,20 @@ func expectedZoneName(e Env) string {
 	return envZoneName(e.Env, e.Domain.DomainName, e.Domain.RootZoneID, e.Domain.AddEnvDomainPrefix)
 }
 
+// route53Config is the configuration for Route53 with a profile's identity.
+// Route53 is one service for all regions, so a profile without a region works.
+func route53Config(ctx context.Context, profile string) (aws.Config, error) {
+	cfg, err := terraformAWSIdentityFor(Env{AWSProfile: profile}).loadConfig(ctx)
+	if err == nil && cfg.Region == "" {
+		cfg.Region = "us-east-1"
+	}
+	return cfg, err
+}
+
 // findHostedZoneByName looks up a public hosted zone by exact name in the
 // account reachable through profile. Returns an empty zoneID when absent.
 func findHostedZoneByName(ctx context.Context, profile, zoneName string) (zoneID string, nameservers []string, err error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithSharedConfigProfile(profile))
+	cfg, err := route53Config(ctx, profile)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to load AWS config for profile %q: %w", profile, err)
 	}
@@ -227,19 +245,29 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	}
 	res.ParentDomain = strings.TrimSuffix(getParentDomain(res.ZoneName), ".")
 
+	owner := e.Domain.zoneOwner()
+	zones, err := hostedZonesLookup(ctx, e.AWSProfile, res.ZoneName)
+	if err != nil {
+		return res, err
+	}
 	var zoneID string
 	var zoneNS []string
-	if e.Domain.CreateDomainZone {
+	// applyDelegates: the zone is the one of module.dns_delegation, and the state
+	// does not have the record in the root zone, so the apply creates that record.
+	applyDelegates := false
+	switch {
+	case len(zones) == 0:
+	case owner == zoneLookedUp:
+		zoneID, zoneNS = zones[0].ID, zones[0].Nameservers
+	default:
 		// The zone the apply writes to is the one in terraform state.
-		zones, err := hostedZonesLookup(ctx, e.AWSProfile, res.ZoneName)
-		if err != nil {
-			return res, err
+		delegatedNS, _ := delegationLookup(res.ZoneName)
+		choose := chooseZone
+		if owner == zoneOfDelegation {
+			choose = chooseDelegatedZone
 		}
-		var delegatedNS []string
-		if len(zones) > 0 {
-			delegatedNS, _ = delegationLookup(res.ZoneName)
-		}
-		choice := chooseZone(stateZoneLookup(e), zones, delegatedNS)
+		state := stateZoneLookup(e)
+		choice := choose(state, zones, delegatedNS)
 		if choice.Blocked != "" {
 			res.Plan = dnsPlanMissingZone
 			res.Reason = choice.Blocked
@@ -247,6 +275,7 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 		}
 		zoneID, zoneNS = choice.Zone.ID, choice.Zone.Nameservers
 		res.StrayZones = choice.Strays
+		applyDelegates = owner == zoneOfDelegation && state.ZoneID != "" && state.ZoneID == zoneID && !state.Delegates
 		if choice.Adopt {
 			res.ZoneID, res.ZoneNameservers = zoneID, zoneNS
 			res.Plan = dnsPlanAdopt
@@ -262,23 +291,24 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 			}
 			return res, nil
 		}
-	} else {
-		var err error
-		zoneID, zoneNS, err = findHostedZoneByName(ctx, e.AWSProfile, res.ZoneName)
-		if err != nil {
-			return res, err
-		}
 	}
 	res.ZoneID = zoneID
 	res.ZoneNameservers = zoneNS
 
 	// Zone absent.
 	if zoneID == "" {
-		if e.Domain.CreateDomainZone {
+		switch owner {
+		case zoneOfDomain:
 			res.Plan = dnsPlanBootstrap
 			res.Reason = fmt.Sprintf(
 				"zone %s does not exist yet — create it first, delegate it, then deploy the rest",
 				res.ZoneName)
+			return res, nil
+		case zoneOfDelegation:
+			res.Plan = dnsPlanApplyCreates
+			res.Reason = fmt.Sprintf(
+				"the apply creates zone %s and delegates to it from the root zone %s",
+				res.ZoneName, e.Domain.RootZoneID)
 			return res, nil
 		}
 		res.Plan = dnsPlanMissingZone
@@ -291,7 +321,7 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	// Zone present — is the internet actually pointed at it?
 	// A resolution error here means "cannot prove delegation", which we treat the
 	// same as absent: better to stop and show the records than to stall an apply.
-	publicNS, nsErr := queryNameservers(res.ZoneName)
+	publicNS, nsErr := publicNSLookup(res.ZoneName)
 	if nsErr == nil {
 		res.PublicNameservers = publicNS
 	}
@@ -302,19 +332,30 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	// TTL allows. Where we know which zone should carry the record, read that
 	// zone instead — the deploy is about to spend twenty minutes on a certificate
 	// that depends on the answer being true rather than merely cached.
+	notInParent := "" // the reason, when the parent zone has no record at all
 	if profile, ok := cachedParentProfile(res.ParentDomain); ok && res.ParentDomain != "" {
-		if parentZoneID, _, zErr := findHostedZoneByName(ctx, profile, res.ParentDomain); zErr == nil && parentZoneID != "" {
+		// The apply writes to the root zone with this id, and an account can have
+		// another zone of the same name.
+		parentZoneID, zErr := e.Domain.RootZoneID, error(nil)
+		if !applyDelegates {
+			parentZoneID, _, zErr = findHostedZoneByName(ctx, profile, res.ParentDomain)
+		}
+		if zErr == nil && parentZoneID != "" {
 			if check, cErr := verifyDelegationInParentZone(ctx, profile, parentZoneID, res.ZoneName, zoneNS); cErr == nil && !(check.Present && check.Matches) {
-				res.Plan = dnsPlanBlocked
 				res.Reason = describeDelegationCheck(check, res.ZoneName, res.ParentDomain)
-				return res, nil
+				if check.Present || !applyDelegates {
+					res.Plan = dnsPlanBlocked
+					return res, nil
+				}
+				notInParent = res.Reason
 			}
 		}
 	}
 
 	// The registry's own delegation, read without a resolver cache (directly, or
 	// over RDAP where port 53 is intercepted), outranks a resolver's answer.
-	if registryNS, rErr := delegationLookup(res.ZoneName); rErr == nil && len(registryNS) > 0 {
+	registryNS, rErr := delegationLookup(res.ZoneName)
+	if rErr == nil && len(registryNS) > 0 {
 		switch {
 		case !nameserverSetsMatch(zoneNS, registryNS):
 			res.Plan = dnsPlanBlocked
@@ -337,6 +378,17 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	}
 
 	switch {
+	// No answer is no proof: the record can point to another zone.
+	case applyDelegates && len(res.PublicNameservers) == 0 && len(registryNS) == 0 && (rErr == nil || notInParent != ""):
+		res.Plan = dnsPlanApplyCreates
+		res.Reason = fmt.Sprintf(
+			"zone %s (%s) is not delegated yet, and the apply adds the delegation to the root zone %s",
+			res.ZoneName, zoneID, e.Domain.RootZoneID)
+
+	case notInParent != "":
+		res.Plan = dnsPlanBlocked
+		res.Reason = notInParent
+
 	case nameserverSetsMatch(zoneNS, res.PublicNameservers):
 		res.Plan = dnsPlanNormal
 		res.Reason = fmt.Sprintf("zone %s is delegated to this account's Route53 zone %s", res.ZoneName, zoneID)
@@ -377,6 +429,14 @@ func describeDNSPlan(res dnsPreflightResult) string {
 		return "🌐 DNS: skipped (no custom domain)\n"
 	case dnsPlanAdopt:
 		b.WriteString("🌐 DNS: importing the existing zone into terraform state\n")
+		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
+		return b.String()
+	case dnsPlanApplyCreates:
+		if res.ZoneID == "" {
+			b.WriteString("🌐 DNS: the apply creates the zone and its delegation\n")
+		} else {
+			b.WriteString("🌐 DNS: the apply creates the delegation of the zone\n")
+		}
 		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
 		return b.String()
 	case dnsPlanNormal:

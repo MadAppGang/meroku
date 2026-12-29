@@ -11,6 +11,22 @@ import (
 // ECR repository URI pattern: <account-id>.dkr.ecr.<region>.amazonaws.com/<repo-name>
 var ecrURIPattern = regexp.MustCompile(`^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-zA-Z0-9_-]+$`)
 
+// ecrConfigModes and ecrSourceTypes are the values ecr_config.mode and
+// ecr_config.source_service_type take.
+var (
+	ecrConfigModes = []string{"create_ecr", "manual_repo", "use_existing"}
+	ecrSourceTypes = []string{"services", "event_processor_tasks", "scheduled_tasks"}
+)
+
+// orList joins values for a message: "a, b or c".
+func orList(values []string) string {
+	if len(values) < 2 {
+		return strings.Join(values, "")
+	}
+	last := len(values) - 1
+	return strings.Join(values[:last], ", ") + " or " + values[last]
+}
+
 // validateECRConfig validates ECR configuration for a service/task
 // Returns an error if the configuration is invalid
 func validateECRConfig(config *ECRConfig, serviceName string, env *Env) error {
@@ -26,7 +42,7 @@ func validateECRConfig(config *ECRConfig, serviceName string, env *Env) error {
 	}
 
 	// Validate mode is one of the allowed values
-	if mode != "create_ecr" && mode != "manual_repo" && mode != "use_existing" {
+	if !containsString(ecrConfigModes, mode) {
 		return fmt.Errorf("service '%s': ecr_config.mode must be 'create_ecr', 'manual_repo', or 'use_existing', got '%s'", serviceName, mode)
 	}
 
@@ -56,7 +72,7 @@ func validateECRConfig(config *ECRConfig, serviceName string, env *Env) error {
 		}
 
 		// Validate source_service_type
-		if config.SourceServiceType != "services" && config.SourceServiceType != "event_processor_tasks" && config.SourceServiceType != "scheduled_tasks" {
+		if !containsString(ecrSourceTypes, config.SourceServiceType) {
 			return fmt.Errorf("service '%s': ecr_config.source_service_type must be 'services', 'event_processor_tasks', or 'scheduled_tasks', got '%s'", serviceName, config.SourceServiceType)
 		}
 

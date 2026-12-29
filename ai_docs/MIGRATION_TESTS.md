@@ -132,7 +132,6 @@ Tests the complete file migration workflow including backup creation.
 ═══════════════════════════════════════════════════════════
   Migrating: /tmp/migration-test-1360012214/test.yaml
 ═══════════════════════════════════════════════════════════
-  ✓ Backup created: test.yaml.backup_20251015_211921
 Schema version detected: v1 (current: v5)
 Applying migrations...
   → Migrating to v2: Adding Aurora Serverless v2 and ALB support
@@ -140,6 +139,7 @@ Applying migrations...
   → Migrating to v4: Adding backend scaling configuration
   → Migrating to v5: Adding Account ID and AWS Profile fields
 ✓ Successfully migrated to v5
+  ✓ Backup created: backup/test.yaml.backup_20251015_211921
   ✓ Migration complete!
 ═══════════════════════════════════════════════════════════
 ```

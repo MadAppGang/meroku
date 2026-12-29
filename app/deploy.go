@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aymerick/raymond"
 	"github.com/charmbracelet/huh"
@@ -75,6 +76,11 @@ func runCommandToDeploy(env string) error {
 		return stepErr("setup", fmt.Errorf("getting the current working directory: %w", err))
 	}
 	defer os.Chdir(wd)
+	endOperation, err := beginEnvOperation(wd, env)
+	if err != nil {
+		return stepErr("lock", err)
+	}
+	defer endOperation()
 	// State reads are shared within this deploy only: the apply below can
 	// change what state holds without changing the lock file.
 	resetNeonStateCache()
@@ -96,11 +102,16 @@ func runCommandToDeploy(env string) error {
 	// below.
 	ctx := context.Background()
 
+	// What the account needs in place of the YAML's values, from the moment it
+	// is known. The YAML gets it when the apply starts.
+	var overrides renderOverrides
+	generate := func() error { return applyTemplateWith(env, overrides) }
+
 	// The render reads the events state with the YAML's profile. A session
 	// that expired is refreshed by the pre-flight, so a render refused only
 	// for an unreadable state is retried once after it.
 	preflightDone := false
-	if err := applyTemplate(env); err != nil {
+	if err := generate(); err != nil {
 		if !errors.Is(err, errEventsStateUnreadable) {
 			return stepErr("generate", err)
 		}
@@ -120,7 +131,7 @@ func runCommandToDeploy(env string) error {
 		} else {
 			preflightDone = true
 		}
-		if err := applyTemplate(env); err != nil {
+		if err := generate(); err != nil {
 			return stepErr("generate", err)
 		}
 	}
@@ -170,12 +181,8 @@ func runCommandToDeploy(env string) error {
 		if neonSess != nil || !neonStateMayExist(envDir) {
 			return nil
 		}
-		res, err := ensureTerraformForEnv(ctx, terraformRefForEnv(e), os.Stdout)
-		if err != nil {
-			return stepErr("neon", &terraformStepError{Err: err})
-		}
-		if err := checkTerraformFloor(res.Need.Version, terraformFloorNeon, res.EnvName); err != nil {
-			return stepErr("neon", fmt.Errorf("this env has Neon resources in its Terraform state: %w", &terraformStepError{Err: err}))
+		if err := checkNeonTerraform(ctx, e, os.Stdout); err != nil {
+			return stepErr("neon", err)
 		}
 		sess, clear, err := beginNeonRunSession(ctx, e, interactiveTerminal())
 		if err != nil {
@@ -201,8 +208,9 @@ func runCommandToDeploy(env string) error {
 			"narrow workload.github_oidc_subjects so the two projects do not overlap, then run the deploy again"))
 	}
 	if oidc.Regenerate {
-		// The config changed, so the generated terraform is now stale.
-		if err := applyTemplate(env); err != nil {
+		// The generated terraform still has the YAML's value.
+		overrides = oidc.overrides()
+		if err := generate(); err != nil {
 			return stepErr("generate", err)
 		}
 	}
@@ -254,7 +262,7 @@ func runCommandToDeploy(env string) error {
 			}
 			if changed {
 				// The config changed, so the generated terraform is now stale.
-				if err := applyTemplate(env); err != nil {
+				if err := generate(); err != nil {
 					return stepErr("generate", err)
 				}
 			}
@@ -302,7 +310,7 @@ func runCommandToDeploy(env string) error {
 			if _, err := applyDNSOutcome(env, &e, outcome); err != nil {
 				return stepErr("dns", err)
 			}
-			if err := applyTemplate(env); err != nil {
+			if err := generate(); err != nil {
 				return stepErr("generate", err)
 			}
 			if err := os.Chdir(filepath.Join("env", env)); err != nil {
@@ -326,8 +334,35 @@ func runCommandToDeploy(env string) error {
 	// handoff on a failed plan or apply reads both from here, never from the
 	// working directory or $AWS_PROFILE.
 	target := handoffTarget{ProjectRoot: wd, EnvName: env, Env: e}
+
+	// deployMain plans, shows and applies everything that is left. The provider
+	// setting is written first, once a person has chosen to apply, and is
+	// reported when the screen has closed.
+	deployMain := func(opts applyRunOptions) error {
+		recorded := ""
+		if oidc.Regenerate {
+			opts.BeforeApply = func() error {
+				backup, err := recordGithubOIDCCreateProvider(wd, env, oidc.CreateProvider)
+				if err != nil {
+					return fmt.Errorf("could not write github_oidc_create_provider to %s.yaml, so nothing was applied: %w", env, err)
+				}
+				if backup != "" {
+					recorded = fmt.Sprintf("✏️  Set github_oidc_create_provider: %t in %s.yaml (backup: %s)", oidc.CreateProvider, env, backup)
+				}
+				return nil
+			}
+		}
+		p := &preparedEnv{Root: wd, Name: env, Dir: envDir, Env: e, out: os.Stdout}
+		err := applyStage(ctx, p, stage{Name: stageMain, Targets: opts.Targets}, stageRunner{Terraform: func(context.Context, planOptions) error {
+			return runTerraformApplyWithOptions(target, opts)
+		}})
+		if recorded != "" {
+			fmt.Println(recorded)
+		}
+		return err
+	}
 	if neonSess == nil {
-		return runTerraformApply(target)
+		return deployMain(applyRunOptions{})
 	}
 
 	// Neon: releases, step 1, credentials and deploy-time files, then step 2.
@@ -343,7 +378,7 @@ func runCommandToDeploy(env string) error {
 	}
 	// A failed step 2 skips the Kept report: the next deploy prints it before
 	// anything else runs.
-	if err := runTerraformApplyWithOptions(target, applyRunOptions{Targets: res.Step2Targets, Title: res.Step2Title}); err != nil {
+	if err := deployMain(applyRunOptions{Targets: res.Step2Targets, Title: res.Step2Title}); err != nil {
 		return err
 	}
 	printNeonKeptReport(wd, env)
@@ -437,6 +472,9 @@ func handleGenerateCommand(args []string) error {
 	}
 
 	env := args[0]
+	if err := validEnvName(env); err != nil {
+		return err
+	}
 	fmt.Printf("Generating Terraform configuration for environment: %s\n", env)
 
 	if err := generateEnvironmentFiles(env); err != nil {
@@ -521,6 +559,12 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 		return err
 	}
 
+	// A feature without a setting it needs, or a reference to something that
+	// does not exist, renders Terraform that no plan or apply accepts.
+	if err := validateDependentSettingsConfigMap(env, envMap); err != nil {
+		return err
+	}
+
 	// A VPC range outside the rules (public, reserved, wrong size, host bits
 	// set) is refused before anything is built from it. Existing deployed
 	// environments opt out with allow_vpc_cidr_override: true.
@@ -531,31 +575,41 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 // failure instead of exiting, so the interactive deploy can offer the Claude
 // Code handoff and `meroku generate` can exit 1. A YAML that does not load or
 // migrate is tagged as the "migration" step.
-func applyTemplate(env string) error {
+func applyTemplate(env string) error { return applyTemplateWith(env, renderOverrides{}) }
+
+// applyTemplateWith is applyTemplate with values that replace the YAML's.
+func applyTemplateWith(env string, overrides renderOverrides) error {
+	return applyTemplateFrom(env, overrides, func() (string, map[string]interface{}, error) {
+		// Resolved rather than assumed to be at the working-directory root: this
+		// is the same order loadEnvWithMigration uses, so a project laid out as
+		// project/<env>.yaml generates exactly where it already deploys.
+		envFile, err := resolveEnvFilePath(env)
+		if err != nil {
+			return "", nil, err
+		}
+		envMap, err := loadEnvToMap(envFile)
+		return envFile, envMap, err
+	})
+}
+
+// applyTemplateFrom is applyTemplateWith for the YAML that load returns, with
+// its path seen from the working directory.
+func applyTemplateFrom(env string, overrides renderOverrides, load func() (envFile string, envMap map[string]interface{}, err error)) error {
 	// Before anything is migrated or rendered: an infrastructure/ older than
 	// this binary drops new settings silently. See checkInfrastructureVersion.
 	if err := checkInfrastructureVersion(); err != nil {
 		return err
 	}
 
-	// Read the template file
-	templateFile := filepath.Join("infrastructure", "env", "main.hbs")
-	templateContent, err := os.ReadFile(templateFile)
-	if err != nil {
+	// Before the YAML is migrated: without a template there is nothing to render.
+	templateFile := envTemplateFile(".")
+	if _, err := os.Stat(templateFile); err != nil {
 		return fmt.Errorf("reading template %s: %w", templateFile, err)
 	}
 
-	// Resolved rather than assumed to be at the working-directory root: this is
-	// the same order loadEnvWithMigration uses, so a project laid out as
-	// project/<env>.yaml generates exactly where it already deploys.
-	envFile, err := resolveEnvFilePath(env)
+	envFile, envMap, err := load()
 	if err != nil {
-		return stepErr("migration", fmt.Errorf("loading environment: %w", err))
-	}
-
-	envMap, err := loadEnvToMap(envFile)
-	if err != nil {
-		return stepErr("migration", fmt.Errorf("loading environment %s: %w", envFile, err))
+		return stepErr("migration", fmt.Errorf("%s: %w", strings.TrimSpace("loading environment "+envFile), err))
 	}
 
 	if err := validateConfigBeforePreprocess(env, envMap); err != nil {
@@ -598,56 +652,18 @@ func applyTemplate(env string) error {
 	printGenerateNotices(os.Stdout, generateNotices(envMap))
 	printConfigWarnings(os.Stdout, configWarnings(envMap, envLevel))
 
-	// Custom files share main.tf's root namespace; refuse one that redeclares a
-	// name the template uses before rendering anything.
-	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
+	for _, w := range customPreWarnings() {
+		fmt.Printf("⚠️  %s\n", w)
+	}
+	result, err := renderEnv(".", env, envMap, overrides)
+	if err != nil {
 		return err
-	}
-
-	envMap["modules"] = "../../infrastructure/modules"
-	envMap["custom_modules"] = "../../custom"
-
-	// Check for custom pre/post modules and set flags
-	envMap["has_custom_pre"] = hasCustomModule("pre")
-	envMap[customPreBackendPoliciesKey] = false
-	if envMap["has_custom_pre"] == true {
-		declared, warnings := customPreDeclaresBackendPolicies()
-		for _, w := range warnings {
-			fmt.Printf("⚠️  %s\n", w)
-		}
-		envMap[customPreBackendPoliciesKey] = declared
-	}
-	envMap["has_custom_post"] = hasCustomModule("post")
-
-	// Create a new template and parse the content
-	tmpl, err := raymond.Parse(string(templateContent))
-	if err != nil {
-		return fmt.Errorf("parsing template %s: %w", templateFile, err)
-	}
-	// Execute the template with the environment data
-	result, err := tmpl.Exec(envMap)
-	if err != nil {
-		return fmt.Errorf("executing template %s: %v", templateFile, describeArrayHelperError(err, string(templateContent), envMap))
-	}
-
-	// Append custom terraform files
-	customTf := getCustomTerraformContent(env)
-	if customTf != "" {
-		result = result + "\n" + customTf
 	}
 
 	// Generate bridge file for custom terraform reference
 	generateBridgeFile(env, envMap)
 
 	mainTf := filepath.Join("env", env, "main.tf")
-
-	// Checked before writing, so a bad render cannot replace a working main.tf
-	// with one that no longer parses. The custom terraform appended above is part
-	// of what gets checked, which is deliberate: it lands in this file and breaks
-	// it in exactly the same way.
-	if err := validateGeneratedHCL(mainTf, result); err != nil {
-		return err
-	}
 
 	// The error here was dropped. A full disk, a read-only checkout or a missing
 	// env/<env>/ directory all produced the same cheerful success message and no
@@ -660,6 +676,146 @@ func applyTemplate(env string) error {
 	// generated main.tf never inherits them.
 	if err := removeNeonDeployFiles(filepath.Join("env", env)); err != nil {
 		return fmt.Errorf("removing deploy-time Neon files in env/%s: %w", env, err)
+	}
+	return nil
+}
+
+// envTemplateFile is the template every environment's main.tf is rendered from.
+func envTemplateFile(root string) string {
+	return filepath.Join(root, "infrastructure", "env", "main.hbs")
+}
+
+// customPreWarnings returns what is wrong with the files of custom/pre, if the
+// project has that module.
+func customPreWarnings() []string {
+	if !hasCustomModule("pre") {
+		return nil
+	}
+	_, warnings := customPreDeclaresBackendPolicies()
+	return warnings
+}
+
+// renderOverrides are values that a render uses in place of the YAML's.
+type renderOverrides struct {
+	GitHubOIDCCreateProvider *bool
+}
+
+// apply puts the overrides into envMap, without changing the maps in it.
+func (o renderOverrides) apply(envMap map[string]interface{}) {
+	if o.GitHubOIDCCreateProvider == nil {
+		return
+	}
+	old, ok := envMap["workload"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	workload := make(map[string]interface{}, len(old)+1)
+	for key, value := range old {
+		workload[key] = value
+	}
+	workload["github_oidc_create_provider"] = *o.GitHubOIDCCreateProvider
+	envMap["workload"] = workload
+}
+
+// renderEnv returns the main.tf of env for a config map that passed
+// validateConfigBeforePreprocess and preprocessEnvMap. The result is checked to
+// be valid HCL. It prints nothing, writes nothing and leaves envMap alone.
+//
+// root must be the working directory: the custom terraform files that belong
+// to a render are found from there.
+func renderEnv(root, env string, envMap map[string]interface{}, o renderOverrides) (string, error) {
+	if err := requireWorkingDirectory(root); err != nil {
+		return "", err
+	}
+	registerCustomHelpers()
+
+	templateFile := envTemplateFile(root)
+	templateContent, err := os.ReadFile(templateFile)
+	if err != nil {
+		return "", fmt.Errorf("reading template %s: %w", templateFile, err)
+	}
+
+	// Custom files share main.tf's root namespace; refuse one that redeclares a
+	// name the template uses before rendering anything.
+	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
+		return "", err
+	}
+
+	data := make(map[string]interface{}, len(envMap)+5)
+	for key, value := range envMap {
+		data[key] = value
+	}
+	o.apply(data)
+	data["modules"] = "../../infrastructure/modules"
+	data["custom_modules"] = "../../custom"
+
+	// Check for custom pre/post modules and set flags
+	data["has_custom_pre"] = hasCustomModule("pre")
+	data[customPreBackendPoliciesKey] = false
+	if data["has_custom_pre"] == true {
+		data[customPreBackendPoliciesKey], _ = customPreDeclaresBackendPolicies()
+	}
+	data["has_custom_post"] = hasCustomModule("post")
+
+	tmpl, err := parseEnvTemplate(string(templateContent))
+	if err != nil {
+		return "", fmt.Errorf("parsing template %s: %w", templateFile, err)
+	}
+	// Execute the template with the environment data
+	result, err := tmpl.Exec(data)
+	if err != nil {
+		return "", fmt.Errorf("executing template %s: %v", templateFile, describeArrayHelperError(err, string(templateContent), data))
+	}
+
+	// Append custom terraform files
+	if customTf := getCustomTerraformContent(env); customTf != "" {
+		result = result + "\n" + customTf
+	}
+
+	// Checked before anything is written, so a bad render cannot replace a
+	// working main.tf with one that no longer parses. The custom terraform
+	// appended above is part of what gets checked, which is deliberate: it lands
+	// in this file and breaks it in exactly the same way.
+	if err := validateGeneratedHCL(filepath.Join("env", env, "main.tf"), result); err != nil {
+		return "", err
+	}
+	return result, nil
+}
+
+// parsedEnvTemplate is the last template that was parsed, with its text. To
+// parse main.hbs takes much longer than to render it, and a server renders it
+// for every change of a setting.
+var parsedEnvTemplate atomic.Pointer[struct {
+	source string
+	tmpl   *raymond.Template
+}]
+
+func parseEnvTemplate(source string) (*raymond.Template, error) {
+	if last := parsedEnvTemplate.Load(); last != nil && last.source == source {
+		return last.tmpl, nil
+	}
+	tmpl, err := raymond.Parse(source)
+	if err != nil {
+		return nil, err
+	}
+	parsedEnvTemplate.Store(&struct {
+		source string
+		tmpl   *raymond.Template
+	}{source, tmpl})
+	return tmpl, nil
+}
+
+func requireWorkingDirectory(root string) error {
+	want, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	got, err := os.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(want, got) {
+		return fmt.Errorf("the render must run in the project directory %s", root)
 	}
 	return nil
 }

@@ -1,0 +1,41 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+)
+
+// This file is compiled into meroku only by lab.Build. It sends requests to the
+// Neon API and to public DNS to the server in LAB_INTERNET, and refuses every
+// other host that is not this machine.
+
+type labInternet struct {
+	base string
+	next http.RoundTripper
+}
+
+func (l labInternet) RoundTrip(r *http.Request) (*http.Response, error) {
+	host := r.URL.Hostname()
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return l.next.RoundTrip(r)
+	}
+	if host != "console.neon.tech" && host != "dns.google" {
+		return nil, fmt.Errorf("%s is not in the lab", host)
+	}
+	target, err := url.Parse(l.base + host + r.URL.EscapedPath())
+	if err != nil {
+		return nil, err
+	}
+	target.RawQuery = r.URL.RawQuery
+	r = r.Clone(r.Context())
+	r.URL, r.Host = target, target.Host
+	return l.next.RoundTrip(r)
+}
+
+func init() {
+	http.DefaultTransport = labInternet{base: os.Getenv("LAB_INTERNET"), next: http.DefaultTransport}
+	delegationLookup = queryDNSOverHTTPS
+}

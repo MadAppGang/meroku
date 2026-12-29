@@ -13,30 +13,51 @@ import (
 	"github.com/charmbracelet/huh/spinner"
 )
 
+// terraformInit runs terraform init in the working directory behind a spinner
+// and returns once init has ended. Ctrl+C interrupts it and is an error.
 func terraformInit(flags ...string) (string, error) {
-	var e error
+	const title = "Initializing terraform for your environment..."
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var initErr error
+	done := make(chan struct{})
 	action := func() {
-		cmd, err := newTerraformCmd(context.Background(), tfState, workingDir(), append([]string{"init"}, flags...)...)
-		if err != nil {
-			e = fmt.Errorf("error initializing terraform: %w", err)
-			return
-		}
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			lines := strings.Split(string(output), "\n")
-			for _, line := range lines {
+		defer close(done)
+		var output []string
+		o := initOptions{Flags: flags, tfChildOptions: tfChildOptions{Interrupt: true}}
+		_, initErr = runInitProcess(ctx, workingDir(), o, func(l tfLine) { output = append(output, l.Text) })
+		if initErr != nil {
+			for _, line := range output {
 				fmt.Println(strings.TrimSpace(line))
 			}
-			e = fmt.Errorf("error initializing terraform: %w", err)
 		}
 	}
-	_ = spinner.New().Title("Initializing terraform for your environment...").Action(action).Run()
-	if e != nil {
-		return "", e
+	spinErr := spinner.New().Title(title).Action(action).Run()
+
+	// The spinner starts init and then draws. It returns before init has ended
+	// when there is no terminal to draw on, and on Ctrl+C.
+	select {
+	case <-done:
+	default:
+		if spinErr != nil {
+			fmt.Println(title)
+			<-done
+			break
+		}
+		cancel()
+		<-done
+		return "", fmt.Errorf("error initializing terraform: %w", errInitInterrupted)
+	}
+	if initErr != nil {
+		return "", fmt.Errorf("error initializing terraform: %w", initErr)
 	}
 	fmt.Println("✅ Terraform initialized successfully.")
 	return "", nil
 }
+
+// errInitInterrupted is an init the user stopped.
+var errInitInterrupted = errors.New("interrupted by user")
 
 // terraformInitIfNeeded runs the pre-flight and `terraform init` in env/<env>.
 // Failures come back tagged "preflight" or "init" for the deploy to report.
@@ -152,6 +173,9 @@ func runTerraformApply(target handoffTarget) error {
 type applyRunOptions struct {
 	Targets []string
 	Title   string
+	// BeforeApply runs once a person has chosen to apply, before Terraform
+	// starts. Its error is shown and nothing is applied.
+	BeforeApply func() error
 }
 
 // runTerraformApplyWithOptions is runTerraformApply limited to Targets and
@@ -212,11 +236,7 @@ func runTerraformApplyWithOptions(target handoffTarget, opts applyRunOptions) er
 
 	// Parse and format the plan
 	// Run terraform show to get JSON output
-	cmd, err := newTerraformCmd(context.Background(), tfState, dir, "show", "-json", "tfplan")
-	if err != nil {
-		return fmt.Errorf("error running terraform show: %w", err)
-	}
-	jsonOutput, err := cmd.Output()
+	jsonOutput, err := showPlanJSON(context.Background(), dir, defaultPlanFile)
 	if err != nil {
 		return fmt.Errorf("error running terraform show: %w", err)
 	}
@@ -254,27 +274,20 @@ func runTerraformApplyWithOptions(target handoffTarget, opts applyRunOptions) er
 			if len(change.Change.Actions) > 0 &&
 				change.Change.Actions[0] != "no-op" &&
 				change.Change.Actions[0] != "read" {
-				filteredPlan.ResourceChanges = append(filteredPlan.ResourceChanges, change)
+				filteredPlan.ResourceChanges = append(filteredPlan.ResourceChanges, change.forExport())
 
-				// Update summary - handle replace operations specially
-				// Replace operations have ["delete", "create"] actions
-				if len(change.Change.Actions) == 2 &&
-					change.Change.Actions[0] == "delete" &&
-					change.Change.Actions[1] == "create" {
-					// This is a replace operation
+				switch classifyActions(change.Change.Actions) {
+				case planReplace:
+					// A replacement also counts as one delete and one create.
 					filteredPlan.Summary.Replace++
 					filteredPlan.Summary.Delete++
 					filteredPlan.Summary.Create++
-				} else {
-					// Single action
-					switch change.Change.Actions[0] {
-					case "create":
-						filteredPlan.Summary.Create++
-					case "update":
-						filteredPlan.Summary.Update++
-					case "delete":
-						filteredPlan.Summary.Delete++
-					}
+				case planCreate:
+					filteredPlan.Summary.Create++
+				case planUpdate:
+					filteredPlan.Summary.Update++
+				case planDelete:
+					filteredPlan.Summary.Delete++
 				}
 			}
 		}
@@ -297,6 +310,7 @@ func runTerraformApplyWithOptions(target handoffTarget, opts applyRunOptions) er
 		Targets:      opts.Targets,
 		AllowReplace: !isNeonDir(dir),
 		Title:        opts.Title,
+		BeforeApply:  opts.BeforeApply,
 	})
 	if err != nil {
 		return fmt.Errorf("error showing plan TUI: %w", err)

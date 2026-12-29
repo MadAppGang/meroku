@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1945,5 +1946,24 @@ func TestSyncCommandGoesStraightToTheScreen(t *testing.T) {
 	}
 	if screen.calls[0].ask {
 		t.Error("meroku sync asked for permission to do the thing it was told to do")
+	}
+}
+
+// Terraform takes an empty state object for no state.
+func TestEmptyStateObjectIsNoState(t *testing.T) {
+	body := ""
+	localAWS(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) })
+	e := testEnv()
+	e.AWSProfile, e.Region = "example", "eu-west-1"
+	client, err := stateBucketClient(context.Background(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRemoteStateSummary(context.Background(), client, e); !errors.Is(err, errRemoteStateAbsent) {
+		t.Errorf("empty object: %v, want errRemoteStateAbsent", err)
+	}
+	body = " "
+	if _, err := readRemoteStateSummary(context.Background(), client, e); err == nil || errors.Is(err, errRemoteStateAbsent) {
+		t.Errorf("an object that is not a state: %v, want another error", err)
 	}
 }

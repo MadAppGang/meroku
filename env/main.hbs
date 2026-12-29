@@ -256,7 +256,7 @@ locals {
       project = "{{ project }}"
       domain_zone = "{{ domain.domain_name }}"
       env = "{{ env }}"
-      create_domain_zone = {{ domain.create_domain_zone }}
+      create_domain_zone = {{default domain.create_domain_zone true}}
       api_domain_prefix = "{{ domain.api_domain_prefix }}"
       add_env_domain_prefix = {{default domain.add_env_domain_prefix true}}
     }
@@ -365,9 +365,9 @@ module "postgres" {
   {{/if}}
   db_name = "{{postgres.dbname}}"
   username = "{{postgres.username}}"
-  public_access = {{ postgres.public_access }}
+  public_access = {{default postgres.public_access false}}
   engine_version = "{{ postgres.engine_version}}"
-  iam_database_authentication_enabled = {{postgres.iam_database_authentication_enabled}}
+  iam_database_authentication_enabled = {{default postgres.iam_database_authentication_enabled false}}
   {{#if postgres.aurora}}
   aurora = true
   {{!-- Use 'exists' helper to distinguish between "value is 0" (pause when idle) vs "value not set" --}}
@@ -380,12 +380,13 @@ module "postgres" {
   {{else}}
   {{!-- RDS-specific configuration (when aurora is false) --}}
   instance_class = "{{default postgres.instance_class "db.t4g.micro"}}"
-  allocated_storage = {{default postgres.allocated_storage 20}}
+  {{!-- No instance has a size of 0, so 0 is the same as not set. --}}
+  allocated_storage = {{#if postgres.allocated_storage}}{{postgres.allocated_storage}}{{else}}20{{/if}}
   storage_type = "{{default postgres.storage_type "gp3"}}"
-  multi_az = {{postgres.multi_az}}
-  storage_encrypted = {{postgres.storage_encrypted}}
-  deletion_protection = {{postgres.deletion_protection}}
-  skip_final_snapshot = {{postgres.skip_final_snapshot}}
+  multi_az = {{default postgres.multi_az false}}
+  storage_encrypted = {{default postgres.storage_encrypted true}}
+  deletion_protection = {{default postgres.deletion_protection false}}
+  skip_final_snapshot = {{default postgres.skip_final_snapshot true}}
   {{/if}}
 }
 {{/if}}
@@ -470,7 +471,7 @@ resource "aws_sns_topic" "ext_{{name}}" {
   {{/if}}
   {{#if fifo}}
   fifo_topic                  = true
-  content_based_deduplication = {{content_based_dedup}}
+  content_based_deduplication = {{default content_based_dedup false}}
   {{/if}}
   {{#if kms_key_id}}
   kms_master_key_id = "{{kms_key_id}}"
@@ -598,7 +599,7 @@ module "workloads" {
   # "${var.env}.${var.domain}" puts records outside the zone and the wildcard certificate.
   env_domain = module.domain.domain_name
   {{/if}}
-  ecr_strategy = "{{ecr_strategy}}"
+  ecr_strategy = "{{default ecr_strategy "local"}}"
   {{#if ecr_account_id}}
   ecr_account_id = "{{ecr_account_id}}"
   {{/if}}
@@ -2040,29 +2041,29 @@ resource "aws_route53_record" "cloudfront_{{../name}}_alias_{{@index}}" {
 {{#each origins}}
 {{#if create_bucket}}
 {{#compare type "==" "s3"}}
-resource "aws_s3_bucket" "cloudfront_{{@root.name}}_{{name}}" {
-  bucket = "{{@root.project}}-{{@root.env}}-cf-{{@root.name}}-{{name}}"
+resource "aws_s3_bucket" "cloudfront_{{../name}}_{{name}}" {
+  bucket = "{{@root.project}}-{{@root.env}}-cf-{{../name}}-{{name}}"
 
   tags = {
-    Name         = "{{@root.project}}-{{@root.env}}-cf-{{@root.name}}-{{name}}"
+    Name         = "{{@root.project}}-{{@root.env}}-cf-{{../name}}-{{name}}"
     Environment  = "{{@root.env}}"
     Project      = "{{@root.project}}"
-    Distribution = "{{@root.name}}"
+    Distribution = "{{../name}}"
     Origin       = "{{name}}"
     ManagedBy    = "meroku"
   }
 }
 
-resource "aws_s3_bucket_versioning" "cloudfront_{{@root.name}}_{{name}}" {
-  bucket = aws_s3_bucket.cloudfront_{{@root.name}}_{{name}}.id
+resource "aws_s3_bucket_versioning" "cloudfront_{{../name}}_{{name}}" {
+  bucket = aws_s3_bucket.cloudfront_{{../name}}_{{name}}.id
 
   versioning_configuration {
     status = "Enabled"
   }
 }
 
-resource "aws_s3_bucket_public_access_block" "cloudfront_{{@root.name}}_{{name}}" {
-  bucket = aws_s3_bucket.cloudfront_{{@root.name}}_{{name}}.id
+resource "aws_s3_bucket_public_access_block" "cloudfront_{{../name}}_{{name}}" {
+  bucket = aws_s3_bucket.cloudfront_{{../name}}_{{name}}.id
 
   block_public_acls       = true
   block_public_policy     = true
@@ -2094,7 +2095,7 @@ module "cloudfront_{{name}}" {
         {{/compare}}
         {{#compare type "==" "s3"}}
         {{#if create_bucket}}
-      domain_name = aws_s3_bucket.cloudfront_{{@root.name}}_{{name}}.bucket_regional_domain_name
+      domain_name = aws_s3_bucket.cloudfront_{{../name}}_{{name}}.bucket_regional_domain_name
         {{else}}
       domain_name = "{{bucket_name}}.s3.{{@root.region}}.amazonaws.com"
         {{/if}}
@@ -2227,8 +2228,8 @@ module "cloudfront_{{name}}" {
 {{#each origins}}
 {{#if create_bucket}}
 {{#compare type "==" "s3"}}
-resource "aws_s3_bucket_policy" "cloudfront_{{@root.name}}_{{name}}" {
-  bucket = aws_s3_bucket.cloudfront_{{@root.name}}_{{name}}.id
+resource "aws_s3_bucket_policy" "cloudfront_{{../name}}_{{name}}" {
+  bucket = aws_s3_bucket.cloudfront_{{../name}}_{{name}}.id
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -2240,10 +2241,10 @@ resource "aws_s3_bucket_policy" "cloudfront_{{@root.name}}_{{name}}" {
           Service = "cloudfront.amazonaws.com"
         }
         Action   = "s3:GetObject"
-        Resource = "${aws_s3_bucket.cloudfront_{{@root.name}}_{{name}}.arn}/*"
+        Resource = "${aws_s3_bucket.cloudfront_{{../name}}_{{name}}.arn}/*"
         Condition = {
           StringEquals = {
-            "AWS:SourceArn" = module.cloudfront_{{@root.name}}.distribution_arn
+            "AWS:SourceArn" = module.cloudfront_{{../name}}.distribution_arn
           }
         }
       }
@@ -2251,8 +2252,8 @@ resource "aws_s3_bucket_policy" "cloudfront_{{@root.name}}_{{name}}" {
   })
 
   depends_on = [
-    aws_s3_bucket_public_access_block.cloudfront_{{@root.name}}_{{name}},
-    module.cloudfront_{{@root.name}}
+    aws_s3_bucket_public_access_block.cloudfront_{{../name}}_{{name}},
+    module.cloudfront_{{../name}}
   ]
 }
 {{/compare}}
