@@ -1,5 +1,47 @@
 # Changelog
 
+## v6.18.0
+
+### Added
+- `meroku mcp [--project-dir <path>]`: an MCP server over stdio that lets an AI agent work with
+  one project through 21 typed tools: read and change settings, create environments, plan,
+  deploy, destroy, and follow a run. The tools use the same validators and the same deploy
+  steps as the terminal UI. A deploy takes the id of a plan, which works once and is refused
+  when the YAML, the modules, the generated files, an uploaded file or the state has changed.
+  Whatever is deleted or replaced has to be confirmed by name, in every environment. Secrets
+  are masked in answers and logs. Install steps and a `.mcp.json` example:
+  `ai_docs/MCP_SERVER.md`.
+- A configuration warning for a standard Postgres without storage encryption.
+- One operation per environment at a time, for the terminal UI, the command line and agents
+  (`.meroku/locks/`).
+
+### Changed
+- Migrations, the web UI, the wizards and every other writer of an environment's YAML keep its
+  comments and key order and change only the lines that differ. A save that has to drop a
+  comment shows it and makes a backup first.
+- Opening the terminal UI, planning or cancelling no longer writes the YAML, unless a schema
+  migration is due.
+- `meroku generate` refuses a feature that is turned on without a setting it needs, and a
+  reference to something that does not exist, and names the setting. Terraform failed on
+  these before.
+- The web UI takes over a change that an agent, the terminal UI or another tab has made
+  meanwhile, instead of undoing it with its next save, and says why a save was refused.
+- An empty `ecr_strategy` renders as `local`.
+
+### Fixed
+- A new environment with Postgres turned on asked AWS for an unencrypted database of size 0.
+  It now gets 20 GB, storage encryption and engine version 16. `allocated_storage: 0` in an
+  existing file renders as 20.
+- The default database name of a project with a hyphen has underscores, because AWS refuses
+  the hyphen. The web UI shows the same name.
+- Creating an environment never overwrites an existing file.
+- An environment with `domain.root_zone_id` can be deployed again when its first deploy
+  stopped before the delegation of its zone.
+- A missing `domain.create_domain_zone` counts as `true` everywhere, as in the generated
+  Terraform.
+- An S3 bucket that a CloudFront origin creates is named after its distribution.
+- Notices in the web UI have a background.
+
 ## v6.17.0
 
 ### Added
