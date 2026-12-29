@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,16 +25,12 @@ type applyState struct {
 	currentOps     map[string]*currentOperation // resource address -> operation (track multiple concurrent ops)
 	logs           []logEntry
 
-	// Terraform process
-	cmd *exec.Cmd
-	mu  sync.Mutex
-	// stderr collects what terraform writes outside its -json stream: crashes,
-	// plugin and backend failures. It used to go nowhere.
-	stderr *tailBuffer
+	mu sync.Mutex
 
 	// Why the apply ended in error, kept for the Claude Code handoff:
 	// failureCause is the error applyErrorMsg carried (exit status, pipe or
-	// start failure), stderrOutput is terraform's stderr at that moment.
+	// start failure), stderrOutput is what terraform wrote outside its -json
+	// stream: crashes, plugin and backend failures.
 	failureCause string
 	stderrOutput string
 
@@ -529,28 +523,14 @@ func (m *modernPlanModel) startTerraformApply() tea.Cmd {
 			m.initApplyState()
 		}
 
-		// Build command arguments
-		args := []string{"apply", "-json", "-auto-approve"}
-
 		// Where [r] is hidden nothing can be marked; a stray mark must not
 		// turn the reviewed plan into an unreviewed apply.
 		if m.noReplace {
 			m.markedForReplace = map[string]bool{}
 		}
-
-		// Add replace flags for marked resources
+		o := applyOptions{Dir: workingDir(), PlanFile: m.planFile}
 		for resource := range m.markedForReplace {
-			args = append(args, fmt.Sprintf("-replace=%s", resource))
-		}
-
-		// Only use plan file if no replacements are marked
-		// When using -replace, we need to let terraform create a new plan
-		if len(m.markedForReplace) == 0 {
-			planFile := m.planFile
-			if planFile == "" {
-				planFile = "tfplan"
-			}
-			args = append(args, planFile)
+			o.Replace = append(o.Replace, resource)
 		}
 
 		// A Neon token must outlive the apply.
@@ -566,212 +546,177 @@ func (m *modernPlanModel) startTerraformApply() tea.Cmd {
 			}
 		}
 
-		// Start terraform apply with JSON output
-		cmd, err := newTerraformCmd(runCtx, tfConfig, workingDir(), args...)
-		if err != nil {
-			return applyErrorMsg{err: err}
-		}
-		// runCtx is cancelled only before the start; should it end later,
-		// Terraform gets an interrupt (a clean cancel), never a kill.
-		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return applyErrorMsg{err: err}
-		}
-		stderr := newTailBuffer(maxBriefingErrorOutput)
-		m.applyState.stderr = stderr
-		cmd.Stderr = stderr
-
-		m.applyState.cmd = cmd
-
-		if err := m.applyRun.start(cmd); err != nil {
-			return applyErrorMsg{err: err, stderr: stderr.String()}
+		// The raw lines can carry provider values, so they are logged only with
+		// MEROKU_TUI_DEBUG=1, and redacted.
+		debugFile, debugErr := tuiDebugLog("terraform_debug.log")
+		if debugErr == nil {
+			o.OnRawLine = func(line string) {
+				fmt.Fprintf(debugFile, "[%s] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), line)
+			}
 		}
 
-		// Start parsing JSON output in goroutine; it waits for this worker's
-		// own process.
-		go m.parseTerraformOutput(stdout, cmd, stderr)
-
-		return applyStartMsg{}
+		// The screen follows the apply from here on; this worker only reports
+		// that it started, or why it did not.
+		started := make(chan struct{})
+		o.OnStarted = func() { close(started) }
+		notStarted := make(chan applyErrorMsg, 1)
+		go func() {
+			if debugErr == nil {
+				defer debugFile.Close()
+			}
+			run, err := runApplyProcess(runCtx, o, &m.applyRun, m.handleApplyEvent)
+			select {
+			case <-started:
+			default:
+				notStarted <- applyErrorMsg{err: err, stderr: run.Stderr}
+				return
+			}
+			if err != nil {
+				m.sendMsg(applyErrorMsg{err: err, stderr: run.Stderr})
+				return
+			}
+			m.sendMsg(applyCompleteMsg{success: true})
+		}()
+		select {
+		case <-started:
+			return applyStartMsg{}
+		case msg := <-notStarted:
+			return msg
+		}
 	}
 }
 
-// Parse terraform JSON output
-func (m *modernPlanModel) parseTerraformOutput(stdout interface{}, cmd *exec.Cmd, stderr *tailBuffer) {
-	scanner := bufio.NewScanner(stdout.(interface{ Read([]byte) (int, error) }))
-
-	// Open the debug log. Raw apply -json lines can carry provider values, so
-	// it is written only with MEROKU_TUI_DEBUG=1, and redacted.
-	debugFile, err := tuiDebugLog("terraform_debug.log")
-	if err == nil {
-		defer debugFile.Close()
-		// Log initial state
-		timestamp := time.Now().Format("2006-01-02 15:04:05.000")
-		fmt.Fprintf(debugFile, "[%s] [INIT] parseTerraformOutput started, applyState=%v\n", timestamp, m.applyState != nil)
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		// Write to debug file with timestamp
-		if debugFile != nil {
-			timestamp := time.Now().Format("2006-01-02 15:04:05.000")
-			fmt.Fprintf(debugFile, "[%s] %s\n", timestamp, line)
+// handleApplyEvent turns one event of the apply into messages for the screen.
+func (m *modernPlanModel) handleApplyEvent(msg TerraformJSONMessage) {
+	// Process based on message type
+	switch msg.Type {
+	case tfEventText:
+		m.sendLogMessage("info", msg.Message, "")
+	case "apply_start":
+		m.handleApplyStart(&msg)
+	case "apply_progress":
+		m.handleApplyProgress(&msg)
+	case "apply_complete":
+		m.handleApplyComplete(&msg)
+	case "apply_errored":
+		m.handleApplyError(&msg)
+	case "resource_drift":
+		// Handle resource drift messages
+		if msg.Hook != nil && msg.Hook.Resource != nil {
+			m.sendLogMessage("warning", fmt.Sprintf("Resource drift detected: %s", msg.Hook.Resource.Addr), msg.Hook.Resource.Addr)
 		}
+	case "diagnostic":
+		m.handleDiagnostic(&msg)
+	case "provision_start", "provision_progress", "provision_complete", "provision_errored":
+		m.handleProvisionMessage(&msg)
+	case "refresh_start":
+		m.sendLogMessage("info", "Starting refresh...", "")
+	case "refresh_complete":
+		m.sendLogMessage("info", "Refresh completed", "")
+	default:
 
-		var msg TerraformJSONMessage
-
-		if err := json.Unmarshal([]byte(line), &msg); err != nil {
-			// Not JSON, treat as plain log
-			m.sendLogMessage("info", line, "")
-			continue
-		}
-
-		// Debug: Log message type
-		if debugFile != nil && msg.Type != "" {
-			fmt.Fprintf(debugFile, "[%s] [MSG TYPE] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), msg.Type)
-		}
-
-		// Process based on message type
-		switch msg.Type {
-		case "apply_start":
-			if debugFile != nil {
-				fmt.Fprintf(debugFile, "[%s] [HANDLER] Calling handleApplyStart for %s\n", time.Now().Format("2006-01-02 15:04:05.000"), msg.Hook.Resource.Addr)
+		// Check if this is an error message by content
+		if msg.Message != "" {
+			// Use the level from the message
+			logLevel := "info"
+			if msg.Level != "" {
+				logLevel = msg.Level
 			}
-			m.handleApplyStart(&msg)
-		case "apply_progress":
-			m.handleApplyProgress(&msg)
-		case "apply_complete":
-			m.handleApplyComplete(&msg)
-		case "apply_errored":
-			m.handleApplyError(&msg)
-		case "resource_drift":
-			// Handle resource drift messages
-			if msg.Hook != nil && msg.Hook.Resource != nil {
-				m.sendLogMessage("warning", fmt.Sprintf("Resource drift detected: %s", msg.Hook.Resource.Addr), msg.Hook.Resource.Addr)
-			}
-		case "diagnostic":
-			m.handleDiagnostic(&msg)
-		case "provision_start", "provision_progress", "provision_complete", "provision_errored":
-			m.handleProvisionMessage(&msg)
-		case "refresh_start":
-			m.sendLogMessage("info", "Starting refresh...", "")
-		case "refresh_complete":
-			m.sendLogMessage("info", "Refresh completed", "")
-		default:
 
-			// Check if this is an error message by content
-			if msg.Message != "" {
-				// Use the level from the message
-				logLevel := "info"
-				if msg.Level != "" {
-					logLevel = msg.Level
+			// Check for completion patterns in the message
+			// NOTE: Completion signals are handled by apply_complete/apply_errored hooks.
+			// Text messages are only used for logging, not for progress tracking.
+			// Sending resourceCompleteMsg here would cause double-counting.
+			if strings.Contains(msg.Message, ": Creation complete after") ||
+				strings.Contains(msg.Message, ": Modifications complete after") ||
+				strings.Contains(msg.Message, ": Destroy complete after") ||
+				strings.Contains(msg.Message, ": Destruction complete after") {
+				// Handled by apply_complete hook - just log the message
+			} else if msg.Level == "error" ||
+				(msg.Message != "" && (strings.Contains(msg.Message, ": Creation errored after") ||
+					strings.Contains(msg.Message, ": Modification errored after") ||
+					strings.Contains(msg.Message, ": Destruction errored after"))) {
+				// Parse the resource address from error message
+				if strings.Contains(msg.Message, "errored after") {
+					// Override log level to error for these messages
+					logLevel = "error"
+					// Error completion is handled by apply_errored hook.
+					// Only override log level here, don't send duplicate resourceCompleteMsg.
 				}
-
-				// Check for completion patterns in the message
-				// NOTE: Completion signals are handled by apply_complete/apply_errored hooks.
-				// Text messages are only used for logging, not for progress tracking.
-				// Sending resourceCompleteMsg here would cause double-counting.
-				if strings.Contains(msg.Message, ": Creation complete after") ||
-					strings.Contains(msg.Message, ": Modifications complete after") ||
-					strings.Contains(msg.Message, ": Destroy complete after") ||
-					strings.Contains(msg.Message, ": Destruction complete after") {
-					// Handled by apply_complete hook - just log the message
-				} else if msg.Level == "error" ||
-					(msg.Message != "" && (strings.Contains(msg.Message, ": Creation errored after") ||
-						strings.Contains(msg.Message, ": Modification errored after") ||
-						strings.Contains(msg.Message, ": Destruction errored after"))) {
-					// Parse the resource address from error message
-					if strings.Contains(msg.Message, "errored after") {
-						// Override log level to error for these messages
-						logLevel = "error"
-						// Error completion is handled by apply_errored hook.
-						// Only override log level here, don't send duplicate resourceCompleteMsg.
+			} else if strings.Contains(msg.Message, ": Still destroying...") ||
+				strings.Contains(msg.Message, ": Destroying...") ||
+				strings.Contains(msg.Message, ": Still creating...") ||
+				strings.Contains(msg.Message, ": Creating...") ||
+				strings.Contains(msg.Message, ": Still modifying...") ||
+				strings.Contains(msg.Message, ": Modifying...") {
+				// Parse in-progress operations (actual apply phase, not planning)
+				parts := strings.SplitN(msg.Message, ":", 2)
+				if len(parts) >= 1 {
+					addr := strings.TrimSpace(parts[0])
+					// Remove any remote-exec or other provisioner suffixes
+					if strings.Contains(addr, " (") {
+						addr = strings.Split(addr, " (")[0]
 					}
-				} else if strings.Contains(msg.Message, ": Still destroying...") ||
-					strings.Contains(msg.Message, ": Destroying...") ||
-					strings.Contains(msg.Message, ": Still creating...") ||
-					strings.Contains(msg.Message, ": Creating...") ||
-					strings.Contains(msg.Message, ": Still modifying...") ||
-					strings.Contains(msg.Message, ": Modifying...") {
-					// Parse in-progress operations (actual apply phase, not planning)
-					parts := strings.SplitN(msg.Message, ":", 2)
-					if len(parts) >= 1 {
-						addr := strings.TrimSpace(parts[0])
-						// Remove any remote-exec or other provisioner suffixes
-						if strings.Contains(addr, " (") {
-							addr = strings.Split(addr, " (")[0]
+
+					// Determine action from message
+					action := "update"
+					if strings.Contains(msg.Message, "destroy") || strings.Contains(msg.Message, "Destroy") {
+						action = "delete"
+					} else if strings.Contains(msg.Message, "creat") || strings.Contains(msg.Message, "Creat") {
+						action = "create"
+					} else if strings.Contains(msg.Message, "modify") || strings.Contains(msg.Message, "Modify") {
+						action = "update"
+					}
+
+					// Extract elapsed time if present (e.g., "[10s elapsed]")
+					elapsedTime := ""
+					if strings.Contains(msg.Message, "elapsed]") {
+						// Find the pattern [XXs elapsed]
+						startIdx := strings.LastIndex(msg.Message, "[")
+						endIdx := strings.LastIndex(msg.Message, " elapsed]")
+						if startIdx != -1 && endIdx != -1 && startIdx < endIdx {
+							elapsedTime = msg.Message[startIdx+1 : endIdx]
 						}
+					}
 
-						// Determine action from message
-						action := "update"
-						if strings.Contains(msg.Message, "destroy") || strings.Contains(msg.Message, "Destroy") {
-							action = "delete"
-						} else if strings.Contains(msg.Message, "creat") || strings.Contains(msg.Message, "Creat") {
-							action = "create"
-						} else if strings.Contains(msg.Message, "modify") || strings.Contains(msg.Message, "Modify") {
-							action = "update"
-						}
+					// Always send start message for "Creating/Destroying/Modifying" (without "Still")
+					// These indicate a new operation is starting
+					if m.applyState != nil {
+						isStartMessage := strings.Contains(msg.Message, ": Creating...") ||
+							strings.Contains(msg.Message, ": Destroying...") ||
+							strings.Contains(msg.Message, ": Modifying...")
 
-						// Extract elapsed time if present (e.g., "[10s elapsed]")
-						elapsedTime := ""
-						if strings.Contains(msg.Message, "elapsed]") {
-							// Find the pattern [XXs elapsed]
-							startIdx := strings.LastIndex(msg.Message, "[")
-							endIdx := strings.LastIndex(msg.Message, " elapsed]")
-							if startIdx != -1 && endIdx != -1 && startIdx < endIdx {
-								elapsedTime = msg.Message[startIdx+1 : endIdx]
-							}
-						}
-
-						// Always send start message for "Creating/Destroying/Modifying" (without "Still")
-						// These indicate a new operation is starting
-						if m.applyState != nil {
-							isStartMessage := strings.Contains(msg.Message, ": Creating...") ||
-								strings.Contains(msg.Message, ": Destroying...") ||
-								strings.Contains(msg.Message, ": Modifying...")
-
-							if isStartMessage {
-								// New operation starting - add to currentOps map
+						if isStartMessage {
+							// New operation starting - add to currentOps map
+							m.sendMsg(resourceStartMsg{
+								Address: addr,
+								Action:  action,
+							})
+						} else {
+							// Update elapsed time for ongoing operation if it exists in map
+							m.applyState.mu.Lock()
+							if op, exists := m.applyState.currentOps[addr]; exists {
+								if elapsedTime != "" {
+									op.ElapsedTime = elapsedTime
+								}
+							} else {
+								// No current operation but we have a "Still X" message - start tracking
+								m.applyState.mu.Unlock()
 								m.sendMsg(resourceStartMsg{
 									Address: addr,
 									Action:  action,
 								})
-							} else {
-								// Update elapsed time for ongoing operation if it exists in map
+								// Re-acquire lock for consistent unlock below
 								m.applyState.mu.Lock()
-								if op, exists := m.applyState.currentOps[addr]; exists {
-									if elapsedTime != "" {
-										op.ElapsedTime = elapsedTime
-									}
-								} else {
-									// No current operation but we have a "Still X" message - start tracking
-									m.applyState.mu.Unlock()
-									m.sendMsg(resourceStartMsg{
-										Address: addr,
-										Action:  action,
-									})
-									// Re-acquire lock for consistent unlock below
-									m.applyState.mu.Lock()
-								}
-								m.applyState.mu.Unlock()
 							}
+							m.applyState.mu.Unlock()
 						}
 					}
 				}
-
-				m.sendLogMessage(logLevel, msg.Message, "")
 			}
-		}
-	}
 
-	// Check if process completed
-	err = cmd.Wait()
-	m.applyRun.reaped(cmd)
-	if err != nil {
-		m.sendMsg(applyErrorMsg{err: err, stderr: stderr.String()})
-	} else {
-		m.sendMsg(applyCompleteMsg{success: true})
+			m.sendLogMessage(logLevel, msg.Message, "")
+		}
 	}
 }
 

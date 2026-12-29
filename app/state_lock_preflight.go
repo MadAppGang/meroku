@@ -130,24 +130,47 @@ func classifyLockDeleteError(err error) error {
 	return err
 }
 
+// stateLockReport is the lock on an environment's state and what meroku found
+// about the run that took it.
+type stateLockReport struct {
+	Lock   stateLock
+	Holder lockHolder
+	// UnlockCommand releases the lock. It is safe only when that run has ended.
+	UnlockCommand string
+}
+
+// inspectStateLock reads the lock on e's state and looks for its holder. It
+// deletes nothing. The report is nil when the state is not locked.
+func inspectStateLock(ctx context.Context, e Env) (*stateLockReport, error) {
+	if e.StateBucket == "" || e.StateFile == "" {
+		return nil, nil
+	}
+	lock, held, err := stateLockReader(ctx, e)
+	if err != nil || !held {
+		return nil, err
+	}
+	envDir, _ := filepath.Abs(envTerraformDir(e.Env))
+	return &stateLockReport{
+		Lock:          lock,
+		Holder:        findLockHolder(lock, envDir),
+		UnlockCommand: terraformForceUnlockHint(e.Env, lock.ID),
+	}, nil
+}
+
 // clearStaleStateLock releases a lock left by a run that is gone, and stops
 // the deploy on a lock that something may still be using.
 func clearStaleStateLock(ctx context.Context, e Env) error {
-	if e.StateBucket == "" || e.StateFile == "" {
-		return nil
-	}
-	lock, held, err := stateLockReader(ctx, e)
+	report, err := inspectStateLock(ctx, e)
 	if err != nil {
 		// Unreadable is not proof of a lock. Terraform reports a real one.
 		fmt.Printf("⚠️  Could not check the state lock: %v\n", err)
 		return nil
 	}
-	if !held {
+	if report == nil {
 		return nil
 	}
 
-	envDir, _ := filepath.Abs(envTerraformDir(e.Env))
-	h := findLockHolder(lock, envDir)
+	lock, h := report.Lock, report.Holder
 	switch {
 	case h.Meroku && h.Liveness == lockAlive:
 		return fmt.Errorf("%s's state is locked by a meroku terraform upgrade still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
@@ -162,11 +185,11 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on this machine, and meroku could not check "+
 			"whether it has ended (the search for terraform processes failed), so the lock stays; "+
 			"if that run has ended, release it with: %s",
-			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
+			e.Env, lockOperation(lock), lock.Created, lock.Who, report.UnlockCommand)
 	case h.Liveness != lockDead:
 		return fmt.Errorf("%s's state is locked by a terraform %s started %s by %s on another machine; "+
 			"if that run has ended, release it with: %s",
-			e.Env, lockOperation(lock), lock.Created, lock.Who, terraformForceUnlockHint(e.Env, lock.ID))
+			e.Env, lockOperation(lock), lock.Created, lock.Who, report.UnlockCommand)
 	}
 
 	// Read again just before deleting, so a run that took the lock in between

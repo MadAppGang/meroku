@@ -46,7 +46,13 @@ type ResourceChange struct {
 	Type         string `json:"type"`
 	Name         string `json:"name"`
 	ProviderName string `json:"provider_config_key"`
-	Change       struct {
+	// PreviousAddress is set when a moved block renames the object. Deposed is
+	// the key of an object a create-before-destroy replacement left behind.
+	// ActionReason is why Terraform chose the actions.
+	PreviousAddress string `json:"previous_address,omitempty"`
+	Deposed         string `json:"deposed,omitempty"`
+	ActionReason    string `json:"action_reason,omitempty"`
+	Change          struct {
 		Actions []string               `json:"actions"`
 		Before  map[string]interface{} `json:"before"`
 		After   map[string]interface{} `json:"after"`
@@ -55,7 +61,23 @@ type ResourceChange struct {
 		// leaves mark sensitive values. maskPlanSensitive applies them.
 		BeforeSensitive interface{} `json:"before_sensitive"`
 		AfterSensitive  interface{} `json:"after_sensitive"`
+		// AfterUnknown marks the values known only after the apply.
+		AfterUnknown map[string]interface{} `json:"after_unknown,omitempty"`
+		// ReplacePaths are the attributes that force a replacement.
+		ReplacePaths [][]interface{} `json:"replace_paths,omitempty"`
+		// Importing is set when the change imports the object.
+		Importing map[string]interface{} `json:"importing,omitempty"`
+		// Changed are the names of the changed attributes, set by readPlan.
+		Changed []string `json:"-"`
 	} `json:"change"`
+}
+
+// forExport is rc with the fields of the saved and copied change list only:
+// address, type, actions, values and their sensitivity.
+func (rc ResourceChange) forExport() ResourceChange {
+	rc.PreviousAddress, rc.Deposed, rc.ActionReason = "", "", ""
+	rc.Change.AfterUnknown, rc.Change.ReplacePaths, rc.Change.Importing = nil, nil, nil
+	return rc
 }
 
 // planSensitiveMarker replaces a sensitive value in a parsed plan.
@@ -164,9 +186,14 @@ type TerraformPlanVisual struct {
 		} `json:"root_module"`
 	} `json:"planned_values"`
 	ResourceChanges []ResourceChange `json:"resource_changes"`
-	OutputChanges   map[string]struct {
+	// ResourceDrift are objects that changed outside Terraform.
+	ResourceDrift []ResourceChange `json:"resource_drift"`
+	OutputChanges map[string]struct {
 		Actions []string `json:"actions"`
 	} `json:"output_changes"`
+	// Applyable is false for a plan that changes nothing, and nil when
+	// Terraform did not say.
+	Applyable *bool `json:"applyable"`
 }
 
 type changeGroups struct {
@@ -3819,7 +3846,9 @@ func (m *modernPlanModel) copyChangesToClipboard() {
 	// Collect all actual changes (already filtered for no-ops)
 	for _, provider := range m.providers {
 		for _, service := range provider.services {
-			planExport.ResourceChanges = append(planExport.ResourceChanges, service.resources...)
+			for _, resource := range service.resources {
+				planExport.ResourceChanges = append(planExport.ResourceChanges, resource.forExport())
+			}
 		}
 	}
 
@@ -5314,50 +5343,26 @@ func (m *modernPlanModel) renderApplyDetailsView(header, elapsed string) string 
 	)
 }
 
-// isReplaceActions reports whether a plan change is a replacement.
-//
-// Terraform never emits a literal "replace" action. A replacement arrives as a
-// two-action pair: ["delete","create"] for the default destroy-then-create, and
-// ["create","delete"] when the resource sets create_before_destroy. Classifying
-// on Actions[0] therefore filed every replacement under delete or create and
-// counted it once, while apply emits a completion hook for each half -- which is
-// how a plan of 68 resources finished at "102/68" on the progress bar.
+// isReplaceActions reports whether a plan change is a replacement. Terraform
+// reports the completion of each half, so a replacement counts as two
+// operations.
 func isReplaceActions(actions []string) bool {
-	if len(actions) != 2 {
-		return false
-	}
-	return (actions[0] == "delete" && actions[1] == "create") ||
-		(actions[0] == "create" && actions[1] == "delete")
+	return classifyActions(actions) == planReplace
 }
 
 func groupResourceChanges(changes []ResourceChange) changeGroups {
 	groups := changeGroups{}
 
 	for _, change := range changes {
-		if len(change.Change.Actions) == 0 {
-			continue
-		}
-
-		// Skip no-op changes
-		if len(change.Change.Actions) == 1 && change.Change.Actions[0] == "no-op" {
-			continue
-		}
-
-		if isReplaceActions(change.Change.Actions) {
+		switch classifyActions(change.Change.Actions) {
+		case planReplace:
 			groups.replaces = append(groups.replaces, change)
-			continue
-		}
-
-		switch change.Change.Actions[0] {
-		case "create":
+		case planCreate:
 			groups.creates = append(groups.creates, change)
-		case "update":
+		case planUpdate:
 			groups.updates = append(groups.updates, change)
-		case "delete":
+		case planDelete:
 			groups.deletes = append(groups.deletes, change)
-		case "read":
-			// Skip read-only operations
-			continue
 		}
 	}
 

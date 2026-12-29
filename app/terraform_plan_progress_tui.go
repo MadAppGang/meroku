@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -44,7 +44,9 @@ type planProgressModel struct {
 	width        int
 	height       int
 	startTime    time.Time
-	cmd          *exec.Cmd
+	// ctx is the plan's; cancel, called when the user quits, kills it.
+	ctx          context.Context
+	cancel       context.CancelFunc
 	done         chan bool
 	ticker       *time.Ticker
 	spinnerFrame int
@@ -64,10 +66,7 @@ type planStepOptions struct {
 }
 
 func (o planStepOptions) planFile() string {
-	if o.PlanFile == "" {
-		return "tfplan"
-	}
-	return o.PlanFile
+	return planFileOrDefault(o.PlanFile)
 }
 
 func (o planStepOptions) dir() string {
@@ -79,15 +78,6 @@ func (o planStepOptions) dir() string {
 
 func (o planStepOptions) isZero() bool {
 	return len(o.Targets) == 0 && o.PlanFile == "" && o.Title == "" && o.Dir == ""
-}
-
-// planArgs are the terraform arguments of the plan.
-func (o planStepOptions) planArgs() []string {
-	args := []string{"plan", "-no-color", "-out=" + o.planFile()}
-	for _, t := range o.Targets {
-		args = append(args, "-target="+t)
-	}
-	return args
 }
 
 // planOutputWriter appends what is written to it to the plan screen's
@@ -120,7 +110,10 @@ type planErrorMsg struct {
 }
 
 func newPlanProgressModel(target handoffTarget) *planProgressModel {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &planProgressModel{
+		ctx:            ctx,
+		cancel:         cancel,
 		target:         target,
 		phase:          phaseInitializing,
 		processedItems: []string{},
@@ -149,88 +142,42 @@ type tickMsg time.Time
 func (m *planProgressModel) runTerraformPlan() tea.Cmd {
 	return func() tea.Msg {
 		// A Neon token must outlive the plan: wait for a refresh first.
-		if err := ensureActiveNeonSessionFresh(context.Background(), planOutputWriter{m}); err != nil {
-			return planErrorMsg{err: err, output: []string{err.Error()}}
-		}
-		// Create the terraform plan command with no color output for easier parsing
-		cmd, err := newTerraformCmd(context.Background(), tfConfig, m.opts.dir(), m.opts.planArgs()...)
-		if err != nil {
-			return planErrorMsg{err: err, output: []string{err.Error()}}
-		}
-		m.cmd = cmd
-
-		// Create pipes for stdout and stderr
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
+		if err := ensureActiveNeonSessionFresh(m.ctx, planOutputWriter{m}); err != nil {
 			return planErrorMsg{err: err, output: []string{err.Error()}}
 		}
 
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			return planErrorMsg{err: err, output: []string{err.Error()}}
-		}
+		o := planOptions{Dir: m.opts.dir(), PlanFile: m.opts.planFile(), Targets: m.opts.Targets}
+		_, err := runPlanProcess(m.ctx, o, m.addOutput)
 
-		// Start the command
-		if err := cmd.Start(); err != nil {
-			return planErrorMsg{err: err, output: []string{err.Error()}}
-		}
-
-		// Process stdout in a goroutine
-		go func() {
-			scanner := bufio.NewScanner(stdout)
-			for scanner.Scan() {
-				line := scanner.Text()
-				m.outputMutex.Lock()
-				m.outputLines = append(m.outputLines, line)
-				// Keep only last 100 lines to prevent memory issues
-				if len(m.outputLines) > 100 {
-					m.outputLines = m.outputLines[len(m.outputLines)-100:]
-				}
-				m.outputMutex.Unlock()
-			}
-		}()
-
-		// Process stderr in a goroutine
-		go func() {
-			scanner := bufio.NewScanner(stderr)
-			for scanner.Scan() {
-				line := scanner.Text()
-				m.outputMutex.Lock()
-				m.errorOutput = append(m.errorOutput, line)
-				// Also add to output lines so we can see errors in the display
-				m.outputLines = append(m.outputLines, "ERROR: "+line)
-				if len(m.outputLines) > 100 {
-					m.outputLines = m.outputLines[len(m.outputLines)-100:]
-				}
-				m.outputMutex.Unlock()
-			}
-		}()
-
-		// Wait for command to complete
-		err = cmd.Wait()
-
-		if err != nil {
-			m.outputMutex.Lock()
-			errorLines := make([]string, len(m.errorOutput))
-			copy(errorLines, m.errorOutput)
-			m.outputMutex.Unlock()
-
-			if len(errorLines) == 0 {
-				m.outputMutex.Lock()
-				errorLines = make([]string, len(m.outputLines))
-				copy(errorLines, m.outputLines)
-				m.outputMutex.Unlock()
-			}
-			return planErrorMsg{err: err, output: errorLines}
-		}
-
-		// Get final output for next stage
 		m.outputMutex.Lock()
-		finalLines := make([]string, len(m.outputLines))
-		copy(finalLines, m.outputLines)
-		m.outputMutex.Unlock()
+		defer m.outputMutex.Unlock()
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				return planErrorMsg{err: err, output: []string{err.Error()}}
+			}
+			lines := m.errorOutput
+			if len(lines) == 0 {
+				lines = m.outputLines
+			}
+			return planErrorMsg{err: err, output: append([]string{}, lines...)}
+		}
+		return planCompleteMsg{output: strings.Join(m.outputLines, "\n")}
+	}
+}
 
-		return planCompleteMsg{output: strings.Join(finalLines, "\n")}
+// addOutput adds a line of the plan to the screen, which keeps the last 100.
+func (m *planProgressModel) addOutput(l tfLine) {
+	m.outputMutex.Lock()
+	defer m.outputMutex.Unlock()
+	text := l.Text
+	if l.Stderr {
+		m.errorOutput = append(m.errorOutput, text)
+		text = "ERROR: " + text
+	}
+	m.outputLines = append(m.outputLines, text)
+	if len(m.outputLines) > 100 {
+		m.outputLines = m.outputLines[len(m.outputLines)-100:]
 	}
 }
 
@@ -338,9 +285,7 @@ func (m *planProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c", "esc":
-			if m.cmd != nil {
-				m.cmd.Process.Kill()
-			}
+			m.cancel()
 			return m, tea.Quit
 		case "a":
 			// Fix with AI: leave the TUI and let the caller hand off to

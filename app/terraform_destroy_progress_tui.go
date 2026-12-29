@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -249,14 +248,15 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 
 		envDir := filepath.Join(wd, envPath)
 
-		// Initialize terraform first
-		initCmd, err := newTerraformCmd(runCtx, tfState, envDir, "init", "-reconfigure")
-		if err != nil {
+		// A failed init does not stop here: the destroy then fails too, and its
+		// message says what is missing.
+		var initOutput []string
+		init := initOptions{Flags: []string{"-reconfigure"}}
+		if run, err := runInitProcess(runCtx, envDir, init, func(l tfLine) { initOutput = append(initOutput, l.Text) }); err != nil && run.ExitCode < 0 && runCtx.Err() == nil {
 			return destroyErrorMsg{err: err, output: []string{err.Error()}}
 		}
-		initOut, _ := initCmd.CombinedOutput()
 		m.outputMutex.Lock()
-		m.outputLines = append(m.outputLines, strings.Split(string(initOut), "\n")...)
+		m.outputLines = append(append(m.outputLines, initOutput...), "")
 		m.outputMutex.Unlock()
 
 		if runCtx.Err() != nil {
@@ -291,114 +291,47 @@ func (m *destroyProgressModel) runTerraformDestroy() tea.Cmd {
 			}
 		}
 
-		// Run terraform destroy with no color output for easier parsing
-		// Use -refresh=false to skip data source reads and prevent errors from already-deleted resources
-		cmd, err := newTerraformCmd(runCtx, tfConfig, envDir, "destroy", "-auto-approve", "-no-color", "-refresh=false")
+		run, err := runDestroyProcess(runCtx, envDir, tfChildOptions{Start: m.startDestroy}, m.addOutput)
 		if err != nil {
-			return destroyErrorMsg{err: err, output: []string{err.Error()}}
-		}
-
-		// Create pipes for stdout and stderr
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return destroyErrorMsg{err: err, output: []string{err.Error()}}
-		}
-
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			return destroyErrorMsg{err: err, output: []string{err.Error()}}
-		}
-
-		// Start the command, unless the user has quit in the meantime. The
-		// check and the start hold runMu, which interrupt also takes.
-		m.runMu.Lock()
-		if runCtx.Err() != nil {
-			m.runMu.Unlock()
-			return destroyErrorMsg{err: errDestroyInterrupted, output: []string{errDestroyInterrupted.Error()}}
-		}
-		m.terraformCmd = cmd
-		startErr := cmd.Start()
-		m.runMu.Unlock()
-		if startErr != nil {
-			return destroyErrorMsg{err: startErr, output: []string{startErr.Error()}}
-		}
-
-		// Process stdout in a goroutine
-		go func() {
-			scanner := bufio.NewScanner(stdout)
-			// Increase buffer size to handle long output lines (default is 64KB)
-			buf := make([]byte, 0, 64*1024)
-			scanner.Buffer(buf, 1024*1024) // Allow up to 1MB per line
-
-			for scanner.Scan() {
-				line := scanner.Text()
-				m.outputMutex.Lock()
-				m.outputLines = append(m.outputLines, line)
-				// Keep only last 100 lines
-				if len(m.outputLines) > 100 {
-					m.outputLines = m.outputLines[len(m.outputLines)-100:]
-				}
-				m.outputMutex.Unlock()
+			if run.ExitCode < 0 && len(run.Output) == 0 {
+				return destroyErrorMsg{err: err, output: []string{err.Error()}}
 			}
-
-			// Check if scanner had an error (like buffer overflow)
-			if err := scanner.Err(); err != nil {
-				m.outputMutex.Lock()
-				m.outputLines = append(m.outputLines, fmt.Sprintf("Scanner error: %v", err))
-				m.outputMutex.Unlock()
-			}
-		}()
-
-		// Process stderr in a goroutine
-		go func() {
-			scanner := bufio.NewScanner(stderr)
-			// Increase buffer size to handle long error lines (default is 64KB)
-			buf := make([]byte, 0, 64*1024)
-			scanner.Buffer(buf, 1024*1024) // Allow up to 1MB per line
-
-			for scanner.Scan() {
-				line := scanner.Text()
-				m.outputMutex.Lock()
-				m.errorOutput = append(m.errorOutput, line)
-				m.outputLines = append(m.outputLines, "ERROR: "+line)
-				if len(m.outputLines) > 100 {
-					m.outputLines = m.outputLines[len(m.outputLines)-100:]
-				}
-				m.outputMutex.Unlock()
-			}
-
-			// Check if scanner had an error (like buffer overflow)
-			if err := scanner.Err(); err != nil {
-				m.outputMutex.Lock()
-				m.errorOutput = append(m.errorOutput, fmt.Sprintf("Scanner error: %v", err))
-				m.outputMutex.Unlock()
-			}
-		}()
-
-		// Wait for command to complete
-		err = cmd.Wait()
-
-		if err != nil {
 			m.outputMutex.Lock()
-			errorLines := make([]string, len(m.errorOutput))
-			copy(errorLines, m.errorOutput)
-			m.outputMutex.Unlock()
-
-			// Check if it's actually successful (no resources to destroy)
-			if len(errorLines) == 0 || strings.Contains(strings.Join(errorLines, " "), "No changes") {
-				return destroyCompleteMsg{}
+			defer m.outputMutex.Unlock()
+			lines := append([]string{}, m.errorOutput...)
+			if len(lines) == 0 {
+				lines = run.Output
 			}
-
-			if len(errorLines) == 0 {
-				m.outputMutex.Lock()
-				errorLines = make([]string, len(m.outputLines))
-				copy(errorLines, m.outputLines)
-				m.outputMutex.Unlock()
-			}
-			return destroyErrorMsg{err: err, output: errorLines}
+			return destroyErrorMsg{err: err, output: lines}
 		}
-
 		return destroyCompleteMsg{}
+	}
+}
+
+// startDestroy starts the destroy, unless the user has quit in the meantime.
+// The check and the start hold runMu, which interrupt also takes.
+func (m *destroyProgressModel) startDestroy(cmd *exec.Cmd) error {
+	m.runMu.Lock()
+	defer m.runMu.Unlock()
+	if m.runCtx.Err() != nil {
+		return errDestroyInterrupted
+	}
+	m.terraformCmd = cmd
+	return cmd.Start()
+}
+
+// addOutput adds a line of the destroy to the screen, which keeps the last 100.
+func (m *destroyProgressModel) addOutput(l tfLine) {
+	m.outputMutex.Lock()
+	defer m.outputMutex.Unlock()
+	text := l.Text
+	if l.Stderr {
+		m.errorOutput = append(m.errorOutput, text)
+		text = "ERROR: " + text
+	}
+	m.outputLines = append(m.outputLines, text)
+	if len(m.outputLines) > 100 {
+		m.outputLines = m.outputLines[len(m.outputLines)-100:]
 	}
 }
 
@@ -425,6 +358,11 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.outputMutex.Unlock()
 
+		// Only the end of the terraform process decides between complete and
+		// error. Lines read after it still count what was destroyed.
+		phase := m.phase
+		ended := phase == destroyComplete || phase == destroyError
+
 		// If we have output and still initializing, move to planning
 		if totalLines > 0 && m.phase == destroyInitializing {
 			m.phase = destroyPlanning
@@ -437,8 +375,6 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.phase = destroyInitializing
 					m.currentResource = "Initializing Terraform..."
 				}
-			} else if strings.Contains(line, "Destroy complete!") {
-				m.phase = destroyComplete
 			} else if strings.Contains(line, "Destroying...") {
 				m.phase = destroyDestroying
 				// Extract resource name from "Destroying... [resource_name]"
@@ -474,7 +410,6 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.phase = destroyPlanning
 				m.currentResource = "Planning destruction..."
 			} else if strings.Contains(line, "No changes") || strings.Contains(line, "0 destroyed") {
-				m.phase = destroyComplete
 				m.currentResource = "No resources to destroy"
 			} else if strings.Contains(line, "Terraform will perform") || strings.Contains(line, "Plan:") {
 				// Detected plan output - about to start destroying
@@ -482,11 +417,11 @@ func (m *destroyProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Continue ticking if not complete
-		if m.phase != destroyComplete && m.phase != destroyError {
-			return m, m.tickCmd()
+		if ended {
+			m.phase = phase
+			return m, nil
 		}
-		return m, nil
+		return m, m.tickCmd()
 
 	case destroyCompleteMsg:
 		m.phase = destroyComplete
