@@ -1411,15 +1411,20 @@ func createEnv(name, env, vpcCIDR string) Env {
 			Dbname:        "",
 			Username:      "",
 			PublicAccess:  false,
-			EngineVersion: "16.x",
+			EngineVersion: "16",
 			// Aurora defaults (schema v2)
 			Aurora:      false,
 			MinCapacity: 0.5,
 			MaxCapacity: 1.0,
+			// A standard instance: what a file without these keys gets from the
+			// migrations and the template.
+			AllocatedStorage:  20,
+			StorageEncrypted:  true,
+			SkipFinalSnapshot: true,
 		},
 		Cognito: Cognito{
 			Enabled:                false,
-			EnableWebClient:        false,
+			EnableWebClient:        true,
 			EnableDashboardClient:  false,
 			DashboardCallbackURLs:  []string{},
 			EnableUserPoolDomain:   false,

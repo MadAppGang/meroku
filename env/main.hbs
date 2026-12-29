@@ -380,7 +380,8 @@ module "postgres" {
   {{else}}
   {{!-- RDS-specific configuration (when aurora is false) --}}
   instance_class = "{{default postgres.instance_class "db.t4g.micro"}}"
-  allocated_storage = {{default postgres.allocated_storage 20}}
+  {{!-- No instance has a size of 0, so 0 is the same as not set. --}}
+  allocated_storage = {{#if postgres.allocated_storage}}{{postgres.allocated_storage}}{{else}}20{{/if}}
   storage_type = "{{default postgres.storage_type "gp3"}}"
   multi_az = {{postgres.multi_az}}
   storage_encrypted = {{postgres.storage_encrypted}}

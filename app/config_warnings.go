@@ -95,6 +95,7 @@ const (
 	warnCodeXRayIndexingConflict         = "xray_indexing_conflict"
 	warnCodeXRayIndexingUnused           = "xray_indexing_unused"
 	warnCodeAppSyncIAMBundledSchema      = "appsync_iam_bundled_schema"
+	warnCodePostgresStorageNotEncrypted  = "postgres_storage_not_encrypted"
 )
 
 // Codes of the warnings that only the answer to a typed change has.
@@ -270,9 +271,9 @@ func webWarningInputs(env string) warningInputs {
 // envLevelWarnings are the warnings computed from the raw env map before
 // preprocessing: region drift, VPC range overlap with a sibling, an X-Ray
 // indexing percentage a sibling in the same account sets differently, an
-// X-Ray indexing percentage that renders into nothing, and an AppSync AWS_IAM
-// provider on the bundled schema. Reads only the map and the inputs; prints
-// nothing.
+// X-Ray indexing percentage that renders into nothing, an AppSync AWS_IAM
+// provider on the bundled schema, and a database without storage encryption.
+// Reads only the map and the inputs; prints nothing.
 func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigWarning {
 	var out []ConfigWarning
 
@@ -313,7 +314,34 @@ func envLevelWarnings(envMap map[string]interface{}, in warningInputs) []ConfigW
 	if w, ok := appsyncIAMBundledSchemaWarning(envMap); ok {
 		out = append(out, w)
 	}
+	if w, ok := postgresStorageNotEncryptedWarning(envMap); ok {
+		out = append(out, w)
+	}
 	return out
+}
+
+// postgresStorageNotEncryptedWarning is the warning for a standard RDS instance
+// with storage_encrypted: false. The setting does not reach Aurora.
+func postgresStorageNotEncryptedWarning(envMap map[string]interface{}) (ConfigWarning, bool) {
+	postgres, ok := yamlSubMap(envMap, "postgres")
+	if !ok || !yamlTrue(postgres["enabled"]) || yamlTrue(postgres["aurora"]) {
+		return ConfigWarning{}, false
+	}
+	if encrypted := postgres["storage_encrypted"]; encrypted == nil || yamlTrue(encrypted) {
+		return ConfigWarning{}, false
+	}
+	return ConfigWarning{
+		Code:  warnCodePostgresStorageNotEncrypted,
+		Item:  envItem(),
+		Title: "the postgres database does not encrypt its storage",
+		Detail: "postgres.storage_encrypted is false, so the data, backups and snapshots of the RDS\n" +
+			"instance are stored unencrypted.\n\n" +
+			"If the database is already deployed, do not just set it to true: AWS cannot encrypt\n" +
+			"an existing instance, so the next deploy would replace the database and delete its\n" +
+			"data. Moving the data needs a snapshot and a restore, planned before the change.\n\n" +
+			"If the database is not deployed yet, set postgres.storage_encrypted: true now.",
+		Docs: docsLink("ai_docs/CONFIG_WARNINGS.md#a-database-without-storage-encryption"),
+	}, true
 }
 
 // configWarnings is every warning for a map preprocessEnvMap has already run
