@@ -61,6 +61,9 @@ const (
 	kmsAccessBoth   = "both"
 )
 
+// kmsAccessLevels are the values a connection's access takes.
+var kmsAccessLevels = []string{kmsAccessSign, kmsAccessVerify, kmsAccessBoth}
+
 // kmsDeclaredKey is one validated entry of the top-level kms_keys list.
 type kmsDeclaredKey struct {
 	keySpec string
@@ -200,11 +203,9 @@ func validateKMSKeysConfigMap(envMap map[string]interface{}) error {
 			seen[name] = i
 
 			access, _ := entry["access"].(string)
-			switch access {
-			case kmsAccessSign, kmsAccessVerify, kmsAccessBoth:
-			default:
+			if !containsString(kmsAccessLevels, access) {
 				problems = append(problems, fmt.Sprintf(
-					"%s access %s: use sign, verify or both", where, formatYAMLValue(entry["access"])))
+					"%s access %s: use %s", where, formatYAMLValue(entry["access"]), orList(kmsAccessLevels)))
 				continue
 			}
 

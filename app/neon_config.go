@@ -40,9 +40,21 @@ const (
 	// neonBackendKey is the backend's key in role names, SSM paths and the
 	// template input; a named service uses its name.
 	neonBackendKey = "backend"
+	// The Postgres major versions meroku accepts: a reused project may be one
+	// version older than a project meroku creates.
+	neonReuseMinPGVersion  = 14
+	neonCreateMinPGVersion = 15
+	neonMaxPGVersion       = 18
 	// neonRoleNameBudget is how much of a role name the readable prefix may
 	// use: 63 bytes (Postgres NAMEDATALEN-1) minus "_" and the 8-hex id.
 	neonRoleNameBudget = 54
+)
+
+// neonModes and neonAccessLevels are the values neon.mode and a service's neon
+// access take.
+var (
+	neonModes        = []string{NeonModeCreate, NeonModeReuse}
+	neonAccessLevels = []string{NeonAccessReadonly, NeonAccessReadwrite}
 )
 
 var (
@@ -345,7 +357,7 @@ func validateNeonConfigMap(envMap map[string]interface{}) error {
 	}
 
 	mode, _, _ := neonString(neon, "mode")
-	modeValid := mode == NeonModeCreate || mode == NeonModeReuse
+	modeValid := containsString(neonModes, mode)
 	if !modeValid {
 		problem := "mode is missing"
 		if _, present := neon["mode"]; present && neon["mode"] != nil {
@@ -377,7 +389,7 @@ func validateNeonConfigMap(envMap map[string]interface{}) error {
 			if isInt {
 				reusePG = v
 			}
-			if !isInt || v < 14 || v > 18 {
+			if !isInt || v < neonReuseMinPGVersion || v > neonMaxPGVersion {
 				add("V-N2", "neon.pg_version", fmt.Sprintf("%s is not a supported Postgres version", formatYAMLValue(pgRaw)),
 					"set pg_version to 14, 15, 16, 17 or 18, as the project reports it")
 			}
@@ -468,7 +480,7 @@ func neonProjectProblems(raw interface{}, present bool) []NeonProblem {
 		add("neon.project.region_id", "not a Neon region id", "use a Neon region such as aws-us-east-1")
 	}
 	if pg, present := project["pg_version"]; present && pg != nil {
-		if v, isInt := neonInt(pg); !isInt || v < 15 || v > 18 {
+		if v, isInt := neonInt(pg); !isInt || v < neonCreateMinPGVersion || v > neonMaxPGVersion {
 			add("neon.project.pg_version", fmt.Sprintf("%s is not a version meroku creates", formatYAMLValue(pg)),
 				"set pg_version to 15, 16, 17 or 18 (default 17)")
 		}
@@ -555,7 +567,7 @@ func neonAccessProblems(path string, access map[string]interface{}, add func(rul
 		add("V-N10", path+".database", problem, "name one of the databases in neon.databases")
 	}
 
-	if a, _, isStr := neonString(access, "access"); !isStr || (a != NeonAccessReadonly && a != NeonAccessReadwrite) {
+	if a, _, isStr := neonString(access, "access"); !isStr || !containsString(neonAccessLevels, a) {
 		problem := "access is missing"
 		if v, present := access["access"]; present && v != nil {
 			problem = fmt.Sprintf("access %s is not an access level", formatYAMLValue(v))

@@ -53,7 +53,7 @@ const (
 
 // amplifyRuleStatuses are the statuses a rule may use. 404-200 serves the
 // target with a 200 only when the source path does not exist.
-var amplifyRuleStatuses = map[string]bool{"200": true, "301": true, "302": true, "404-200": true}
+var amplifyRuleStatuses = []string{"200", "301", "302", "404-200"}
 
 // prepareAmplifyRewriteRules validates every amplify_apps[].custom_rules entry
 // and, when they are valid, normalises them for the template: `status` becomes
@@ -337,7 +337,7 @@ func amplifyRuleStatus(raw interface{}) (string, bool) {
 	default:
 		return "", false
 	}
-	return s, amplifyRuleStatuses[s]
+	return s, containsString(amplifyRuleStatuses, s)
 }
 
 // amplifyAPIBase reports whether the rewrite base URL is the API domain, and

@@ -40,8 +40,20 @@ const (
 	computeAMIFamilyAL2023ARM64 = "al2023_arm64"
 	computeAMIFamilyAL2023GPU   = "al2023_gpu"
 
+	computeCapacityOnDemand     = "on_demand"
+	computeCapacitySpot         = "spot"
+	computeCapacitySpotWithBase = "spot_with_base"
+
 	computeArchX86   = "x86_64"
 	computeArchARM64 = "arm64"
+)
+
+// The values the compute settings take.
+var (
+	computeRuntimes      = []string{runtimeFargate, computeRuntimeEC2}
+	computeNetworkModes  = []string{computeNetworkBridge, computeNetworkAWSVPC}
+	computeAMIFamilies   = []string{computeAMIFamilyAL2023, computeAMIFamilyAL2023ARM64, computeAMIFamilyAL2023GPU}
+	computeCapacityTypes = []string{computeCapacityOnDemand, computeCapacitySpot, computeCapacitySpotWithBase}
 )
 
 // computePoolView is one entry of compute.pools, read once and normalised, so
@@ -152,11 +164,11 @@ func computeCheckPool(p computePoolView) error {
 	// spot AND suppresses the pure-spot advisory below, which fires only when
 	// on_demand_base is absent. The operator asks for one guaranteed instance
 	// and is left with none and no warning.
-	if p.capacityType != "spot_with_base" && p.onDemandBase != nil {
+	if p.capacityType != computeCapacitySpotWithBase && p.onDemandBase != nil {
 		consequence := "Under on_demand every instance is on-demand already, so the value is ignored — and a\n" +
 			"config that reads as \"one guaranteed instance, the rest spot\" quietly costs full price\n" +
 			"for all of them."
-		if p.capacityType == "spot" {
+		if p.capacityType == computeCapacitySpot {
 			consequence = "Under spot the module renders the base as 0, so the pool is 100% spot and the instance\n" +
 				"you asked to keep on-demand is never launched. A capacity rebalance can then reclaim\n" +
 				"every instance at once with nothing left to serve traffic — the exact outcome\n" +
@@ -459,7 +471,7 @@ func computeWarnings(envMap map[string]interface{}) []ConfigWarning {
 
 		// Pure spot behind an ALB: an interruption can take the whole pool at
 		// once, because every instance in it is interruptible.
-		if p.capacityType == "spot" && p.onDemandBase == nil && albEnabled {
+		if p.capacityType == computeCapacitySpot && p.onDemandBase == nil && albEnabled {
 			out = append(out, computePoolWarning(p, warnCodeComputePoolSpotWithoutBase,
 				fmt.Sprintf("Compute pool '%s' is Spot-only behind the ALB", p.name),
 				fmt.Sprintf(
@@ -546,7 +558,7 @@ func computePoolViews(envMap map[string]interface{}) []computePoolView {
 			p.amiFamily = computeAMIFamilyAL2023
 		}
 		if p.capacityType == "" {
-			p.capacityType = "on_demand"
+			p.capacityType = computeCapacityOnDemand
 		}
 		out = append(out, p)
 	}

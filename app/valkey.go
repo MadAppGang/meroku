@@ -31,6 +31,7 @@ var valkeyEngineVersions = []string{"7", "8", "9"}
 const (
 	valkeyDefaultEngineVersion = "8"
 	valkeyDefaultMaxStorageGB  = 1
+	valkeyMinStorageGB         = 1
 )
 
 // validateValkeyConfigMap checks an enabled valkey block and writes the
@@ -173,7 +174,7 @@ func valkeyMaxStorageGB(raw interface{}) (int, error) {
 	default:
 		return 0, fmt.Errorf("valkey.max_storage_gb must be a whole number of GB, at least 1; got %v", formatYAMLValue(raw))
 	}
-	if gb < 1 || gb != math.Trunc(gb) {
+	if gb < valkeyMinStorageGB || gb != math.Trunc(gb) {
 		return 0, fmt.Errorf("valkey.max_storage_gb must be a whole number of GB, at least 1; got %v", formatYAMLValue(raw))
 	}
 	return int(gb), nil

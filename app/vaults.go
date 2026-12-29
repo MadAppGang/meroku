@@ -54,6 +54,9 @@ const (
 	vaultAccessReadWrite = "read_write"
 )
 
+// vaultAccessLevels are the values a connection's access takes.
+var vaultAccessLevels = []string{vaultAccessRead, vaultAccessReadWrite}
+
 // workloadConnectionSource is one workload's YAML list under a capability key
 // (vaults, kms_keys) and where it lives.
 type workloadConnectionSource struct {
@@ -269,12 +272,12 @@ func validateVaultsConfigMap(envMap map[string]interface{}) error {
 				// the default, which would quietly downgrade read_write to read.
 				s, isString := rawAccess.(string)
 				switch {
-				case isString && (s == vaultAccessRead || s == vaultAccessReadWrite):
+				case isString && containsString(vaultAccessLevels, s):
 					access = s
 				case isString && s == "":
 				default:
 					problems = append(problems, fmt.Sprintf(
-						"%s access %s: use read or read_write", where, formatYAMLValue(rawAccess)))
+						"%s access %s: use %s", where, formatYAMLValue(rawAccess), orList(vaultAccessLevels)))
 					continue
 				}
 			}

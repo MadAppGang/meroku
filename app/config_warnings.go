@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -94,6 +95,14 @@ const (
 	warnCodeXRayIndexingConflict         = "xray_indexing_conflict"
 	warnCodeXRayIndexingUnused           = "xray_indexing_unused"
 	warnCodeAppSyncIAMBundledSchema      = "appsync_iam_bundled_schema"
+)
+
+// Codes of the warnings that only the answer to a typed change has.
+const (
+	warnCodeUnknownKey          = "unknown_key"
+	warnCodeProfileNotChecked   = "profile_not_checked"
+	warnCodeRenderNotChecked    = "render_not_checked"
+	warnCodeDisabledItemInvalid = "disabled_item_invalid"
 )
 
 // ConfigWarningReport is what GET /api/config-warnings returns and the TUI
@@ -348,29 +357,46 @@ func collectEnvConfigWarnings(env string, in warningInputs) (report ConfigWarnin
 		in.EnvName = env
 	}
 
-	if err := validateConfigBeforePreprocess(env, envMap); err != nil {
-		report.ConfigError = invalidConfigurationError(envFile, err).Error()
-		return report
+	var refusal error
+	report.Warnings, refusal = checkEnvMap(envMap, in)
+	switch {
+	case refusal == nil:
+	case errors.As(refusal, new(customTerraformRefusal)):
+		report.ConfigError = refusal.Error()
+	default:
+		report.ConfigError = invalidConfigurationError(envFile, refusal).Error()
+	}
+	return report
+}
+
+// customTerraformRefusal is a refusal of the project's own Terraform files, not
+// of the env YAML.
+type customTerraformRefusal struct{ error }
+
+// checkEnvMap runs the checks and the preprocessing of generate on a loaded env
+// map and changes the map into the one the template renders from. refusal is
+// what generate would refuse, in the validator's own words; warnings then holds
+// what generate prints before it. in names the environment and its file.
+func checkEnvMap(envMap map[string]interface{}, in warningInputs) (warnings []ConfigWarning, refusal error) {
+	if err := validateConfigBeforePreprocess(in.EnvName, envMap); err != nil {
+		return []ConfigWarning{}, err
 	}
 
 	envLevel := envLevelWarnings(envMap, in)
 
 	// Markers only: this path never runs Terraform, so its answers about what
 	// was deployed are advisory; generate decides from state.
-	prepareEventInputs(envMap, env, envFile)
+	prepareEventInputs(envMap, in.EnvName, in.EnvFile)
 
 	if err := preprocessEnvMap(envMap); err != nil {
-		report.Warnings = normalizeConfigWarnings(envLevel)
-		report.ConfigError = invalidConfigurationError(envFile, err).Error()
-		return report
+		return normalizeConfigWarnings(envLevel), err
 	}
 
-	report.Warnings = configWarnings(envMap, envLevel)
-
-	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
-		report.ConfigError = err.Error()
+	warnings = configWarnings(envMap, envLevel)
+	if err := validateCustomTerraformRootNamesFor(in.EnvName, envMap[awsccRenderKey] == true); err != nil {
+		return warnings, customTerraformRefusal{err}
 	}
-	return report
+	return warnings, nil
 }
 
 // invalidConfigurationError wraps a refusal the way generate reports it.
