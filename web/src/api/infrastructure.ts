@@ -1100,11 +1100,6 @@ export const infrastructureApi = {
 		return response.json();
 	},
 
-	async getEnvironmentConfig(name: string): Promise<string> {
-		const { content } = await infrastructureApi.readEnvironmentConfig(name);
-		return content;
-	},
-
 	async readEnvironmentConfig(name: string): Promise<ConfigResponse> {
 		const response = await fetchWithTokenRetry(
 			`${API_BASE_URL}/api/environment?name=${encodeURIComponent(name)}`,

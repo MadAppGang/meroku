@@ -7,6 +7,7 @@ import type {
 } from "../api/infrastructure";
 import { infrastructureApi } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { type ChangeOnServer, sendOnly } from "../utils/environmentFile";
 import { Alert, AlertDescription } from "./ui/alert";
 import {
 	Card,
@@ -21,12 +22,15 @@ import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 interface ECRNodePropertiesProps {
 	config: YamlInfrastructureConfig;
 	onConfigChange: (config: Partial<YamlInfrastructureConfig>) => void;
+	/** Shows the environment file again after the request has changed it. */
+	changeOnServer?: ChangeOnServer;
 	accountInfo?: AccountInfo;
 }
 
 export function ECRNodeProperties({
 	config,
 	onConfigChange,
+	changeOnServer = sendOnly,
 	accountInfo,
 }: ECRNodePropertiesProps) {
 	const uid = useId();
@@ -134,18 +138,13 @@ export function ECRNodeProperties({
 		setDeploymentStatus(null); // Reset deployment status
 
 		try {
-			const response = await infrastructureApi.configureCrossAccountECR({
-				source_env: sourceEnvName,
-				target_env: config.env,
-			});
+			const response = await changeOnServer(() =>
+				infrastructureApi.configureCrossAccountECR({
+					source_env: sourceEnvName,
+					target_env: config.env,
+				}),
+			);
 			setConfigResult(response);
-
-			// Update local config to reflect changes
-			onConfigChange({
-				ecr_strategy: "cross_account",
-				ecr_account_id: response.source_env.account_id,
-				ecr_account_region: response.source_env.region,
-			});
 
 			// Check deployment status after configuration
 			await checkDeploymentStatus(sourceEnvName);

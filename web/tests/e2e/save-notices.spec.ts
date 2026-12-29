@@ -76,7 +76,7 @@ test("Service deletion · without notes in the YAML there is no notice", async (
 	await expect(notice(page, "Your notes")).toHaveCount(0);
 });
 
-test("Refused save · the page shows the server's reason until a later save works", async ({
+test("Refused save · the page shows the reason until a later save works", async ({
 	page,
 	app,
 	envYaml,
@@ -96,12 +96,14 @@ test("Refused save · the page shows the server's reason until a later save work
 	const answer = page.waitForResponse("**/api/environment/update**");
 	await openPanel(page, app, "worker", "Settings");
 	await page.getByRole("button", { name: "Delete", exact: true }).click();
-	const refused = await answer;
-	expect(refused.ok()).toBe(false);
-	const reason: string = (await refused.json()).error;
+	expect((await answer).ok()).toBe(false);
 
 	const shown = notice(page, "Your change to dev was not saved");
-	await expect(shown).toContainText(reason);
+	await expect(shown).toContainText(
+		"The file of dev was changed elsewhere, and this page cannot load it: duplicated mapping key",
+	);
+	// Not the lines of the file around the error.
+	await expect(shown).not.toContainText("scheduled_tasks");
 	expect(envYaml.text()).toBe(broken);
 	await expect(page.getByText("Failed to save configuration")).toBeHidden();
 	await page.waitForTimeout(2_000);

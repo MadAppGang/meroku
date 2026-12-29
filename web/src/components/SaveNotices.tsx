@@ -68,6 +68,38 @@ export function noticeSaveRefused(environment: string, error: unknown) {
 	});
 }
 
+/**
+ * Says that the page took over what somebody else saved, and that the last
+ * change made here is not in it.
+ */
+export function noticeChangeDropped(environment: string) {
+	toast.error(`Your last change to ${environment} was not saved`, {
+		...untilClosed,
+		id: `change-dropped-${environment}`,
+		description: (
+			<p>
+				The same settings were changed elsewhere, for example by an agent or in
+				another tab. This page now shows the current settings. Check them, and
+				make your change again.
+			</p>
+		),
+	});
+}
+
+/** Says that the page took over what somebody else saved, next to the change made here. */
+export function noticeOtherChange(environment: string) {
+	toast.info(`${environment} was also changed elsewhere`, {
+		...untilClosed,
+		id: `other-change-${environment}`,
+		description: (
+			<p>
+				Other settings were changed, for example by an agent or in another tab.
+				This page now shows them too. Your own change is saved.
+			</p>
+		),
+	});
+}
+
 /** Closes the notice of a refused save: a later save has stored the change too. */
 export function clearSaveRefused(environment: string) {
 	toast.dismiss(refusedId(environment));

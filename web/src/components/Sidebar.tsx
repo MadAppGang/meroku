@@ -39,6 +39,7 @@ import type { RereadDeployedEvents } from "../hooks/use-deployed-events";
 import type { ComponentNode } from "../types";
 import type { ConfigWarning } from "../types/configWarnings";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import type { ChangeOnServer } from "../utils/environmentFile";
 import {
 	type ConfigUpdate,
 	type ConfigUpdateResult,
@@ -138,6 +139,10 @@ interface SidebarProps {
 	rereadDeployedEvents?: RereadDeployedEvents;
 	/** The environment file `config` was loaded from and is saved to. */
 	environment?: string;
+	/** Changes when `config` was replaced by one that somebody else saved. */
+	configRevision?: number;
+	/** Sends a request with which the server may change the environment file. */
+	changeOnServer?: ChangeOnServer;
 	/**
 	 * Applies `update` to the config the owner holds when it is called, only
 	 * while that is the config of the environment file `file` and `file` is
@@ -161,6 +166,8 @@ export function Sidebar({
 	deployedEvents,
 	rereadDeployedEvents,
 	environment,
+	configRevision,
+	changeOnServer,
 	onConfigUpdate,
 	accountInfo,
 	onDeleteNode,
@@ -596,7 +603,9 @@ export function Sidebar({
 				</div>
 			</div>
 
-			<div className="flex-1 overflow-y-auto p-4 min-h-0">
+			{/* A panel may keep a draft of the settings it was opened with, so all of
+			    them start again when somebody else's settings replace these. */}
+			<div key={configRevision} className="flex-1 overflow-y-auto p-4 min-h-0">
 				{warnings.length > 0 && (
 					<div className="mb-4">
 						<ConfigWarningSection warnings={warnings} />
@@ -636,11 +645,13 @@ export function Sidebar({
 					) : selectedNode.type === "github" && config && onConfigChange ? (
 						<GitHubNodeProperties
 							config={config}
+							changeOnServer={changeOnServer}
 							onConfigChange={onConfigChange}
 						/>
 					) : selectedNode.type === "ecr" && config && onConfigChange ? (
 						<ECRNodeProperties
 							config={config}
+							changeOnServer={changeOnServer}
 							onConfigChange={onConfigChange}
 							accountInfo={accountInfo}
 						/>

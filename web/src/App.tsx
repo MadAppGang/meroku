@@ -1,4 +1,3 @@
-import * as yaml from "js-yaml";
 import { AlertCircle, CheckCircle, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReactFlowProvider } from "reactflow";
@@ -14,7 +13,9 @@ import { DeploymentCanvas } from "./components/DeploymentCanvas";
 import { EnvironmentSelector } from "./components/EnvironmentSelector";
 import {
 	clearSaveRefused,
+	noticeChangeDropped,
 	noticeLostNotes,
+	noticeOtherChange,
 	noticeSaveRefused,
 } from "./components/SaveNotices";
 import { Sidebar } from "./components/Sidebar";
@@ -29,7 +30,7 @@ import type { ConfigWarning } from "./types/configWarnings";
 import type { YamlInfrastructureConfig } from "./types/yamlConfig";
 import { mergeConfigUpdates } from "./utils/configMerge";
 import { warningsForNode } from "./utils/configWarnings";
-import { pruneUndefined } from "./utils/pruneUndefined";
+import { EnvironmentFile } from "./utils/environmentFile";
 import {
 	applyConfigUpdate,
 	type ConfigUpdate,
@@ -72,6 +73,10 @@ export default function App() {
 		},
 		[],
 	);
+	// The files of the environments opened so far, by environment.
+	const environmentFilesRef = useRef(new Map<string, EnvironmentFile>());
+	// Grows when the config on the page is replaced by another writer's.
+	const [configRevision, setConfigRevision] = useState(0);
 	const [accountInfo, setAccountInfo] = useState<AccountInfo | null>(null);
 	const [showAddServiceDialog, setShowAddServiceDialog] = useState(false);
 	const [showAddScheduledTaskDialog, setShowAddScheduledTaskDialog] =
@@ -181,20 +186,78 @@ export default function App() {
 		checkActiveEnvironment();
 	}, [setSelectedEnvironment]);
 
+	const environmentFile = useCallback(
+		(envName: string): EnvironmentFile => {
+			const files = environmentFilesRef.current;
+			let file = files.get(envName);
+			if (!file) {
+				file = new EnvironmentFile(
+					envName,
+					{
+						read: infrastructureApi.readEnvironmentConfig,
+						write: (name, content, digest) =>
+							infrastructureApi.updateEnvironmentConfig(name, content, {
+								digest,
+							}),
+					},
+					{
+						show: (name, shown, changedElsewhere) => {
+							// A load answered after another environment was opened is not
+							// that environment's config.
+							if (
+								selectedEnvironmentRef.current !== name &&
+								heldConfigRef.current.file !== name
+							)
+								return;
+							setConfig(shown, name);
+							if (changedElsewhere) setConfigRevision((prev) => prev + 1);
+						},
+						saving: () => setSaveStatus("saving"),
+						saved: (name, result) => {
+							console.log("Configuration saved successfully");
+							clearSaveRefused(name);
+							noticeLostNotes(result);
+							setSaveStatus("success");
+
+							// Refresh pricing and warnings after configuration update
+							setPricingRefreshTrigger((prev) => prev + 1);
+							setWarningsRefreshKey((prev) => prev + 1);
+
+							// Reset status after 2 seconds
+							setTimeout(() => setSaveStatus("idle"), 2000);
+						},
+						saveFailed: (name, error) => {
+							console.error("Failed to save configuration:", error);
+							noticeSaveRefused(name, error);
+							setSaveStatus("error");
+							// Reset status after 3 seconds
+							setTimeout(() => setSaveStatus("idle"), 3000);
+						},
+						savedWithOtherChange: noticeOtherChange,
+						droppedForOtherChange: (name) => {
+							clearSaveRefused(name);
+							noticeChangeDropped(name);
+							setSaveStatus("error");
+							setTimeout(() => setSaveStatus("idle"), 3000);
+						},
+					},
+				);
+				files.set(envName, file);
+			}
+			return file;
+		},
+		[setConfig],
+	);
+
 	const loadConfiguration = useCallback(
 		async (envName: string) => {
 			try {
-				const content = await infrastructureApi.getEnvironmentConfig(envName);
-				// A load answered after another environment was opened is not
-				// that environment's config.
-				if (selectedEnvironmentRef.current !== envName) return;
-				const parsed = yaml.load(content) as YamlInfrastructureConfig;
-				setConfig(parsed, envName);
+				await environmentFile(envName).load();
 			} catch (error) {
 				console.error("Failed to load configuration:", error);
 			}
 		},
-		[setConfig],
+		[environmentFile],
 	);
 
 	const loadAccountInfo = useCallback(async () => {
@@ -220,43 +283,18 @@ export default function App() {
 			updatedConfig: YamlInfrastructureConfig,
 			file: string | null = heldConfigRef.current.file,
 		) => {
-			if (!file) return;
-
-			setSaveStatus("saving");
-
-			try {
-				// Editors remove a key by setting it to undefined; the YAML has no
-				// such value, so the key is left out of the file.
-				const yamlContent = yaml.dump(pruneUndefined(updatedConfig), {
-					indent: 2,
-					lineWidth: -1,
-					noRefs: true,
-					sortKeys: false,
-				});
-				const saved = await infrastructureApi.updateEnvironmentConfig(
-					file,
-					yamlContent,
-				);
-				console.log("Configuration saved successfully");
-				clearSaveRefused(file);
-				noticeLostNotes(saved);
-				setSaveStatus("success");
-
-				// Refresh pricing and warnings after configuration update
-				setPricingRefreshTrigger((prev) => prev + 1);
-				setWarningsRefreshKey((prev) => prev + 1);
-
-				// Reset status after 2 seconds
-				setTimeout(() => setSaveStatus("idle"), 2000);
-			} catch (error) {
-				console.error("Failed to save configuration:", error);
-				noticeSaveRefused(file, error);
-				setSaveStatus("error");
-				// Reset status after 3 seconds
-				setTimeout(() => setSaveStatus("idle"), 3000);
-			}
+			if (file) await environmentFile(file).save(updatedConfig);
 		},
-		[],
+		[environmentFile],
+	);
+
+	// Sends a request with which the server may change the open file itself.
+	const changeOnServer = useCallback(
+		<T,>(request: () => Promise<T>): Promise<T> => {
+			const { file } = heldConfigRef.current;
+			return file ? environmentFile(file).changeOnServer(request) : request();
+		},
+		[environmentFile],
 	);
 
 	const handleConfigChange = useCallback(
@@ -307,6 +345,7 @@ export default function App() {
 	const handleAddService = async (
 		service: NonNullable<YamlInfrastructureConfig["services"]>[0],
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		const updatedConfig = {
@@ -322,6 +361,7 @@ export default function App() {
 	const handleAddScheduledTask = async (
 		task: NonNullable<YamlInfrastructureConfig["scheduled_tasks"]>[0],
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		const updatedConfig = {
@@ -335,6 +375,7 @@ export default function App() {
 	const handleAddEventTask = async (
 		task: NonNullable<YamlInfrastructureConfig["event_processor_tasks"]>[0],
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		const updatedConfig = {
@@ -348,6 +389,7 @@ export default function App() {
 	const handleAddAmplify = async (
 		amplifyApp: NonNullable<YamlInfrastructureConfig["amplify_apps"]>[0],
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		const updatedConfig = {
@@ -363,6 +405,7 @@ export default function App() {
 			YamlInfrastructureConfig["cloudfront_distributions"]
 		>[0],
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		const updatedConfig = {
@@ -385,6 +428,7 @@ export default function App() {
 		nodeType: string,
 		name?: string,
 	) => {
+		const config = heldConfigRef.current.config;
 		if (!config) return;
 
 		if (
@@ -696,6 +740,8 @@ export default function App() {
 										deployedEvents={deployedEvents}
 										rereadDeployedEvents={rereadDeployedEvents}
 										environment={selectedEnvironment || undefined}
+										configRevision={configRevision}
+										changeOnServer={changeOnServer}
 										onConfigUpdate={handleConfigUpdate}
 										onConfigChange={handleConfigChange}
 										accountInfo={accountInfo || undefined}
