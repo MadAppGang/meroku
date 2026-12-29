@@ -706,10 +706,17 @@ aws ecs describe-task-definition \\
   --task-definition "$RUNNING" \\
   --region ${r} \\
   --query taskDefinition --output json > running.json
-jq --arg name ${n} --arg image ${i} '
-  (.containerDefinitions[] | select(.name == $name)).image = $image
+jq --arg image ${i} '
+  def repository: split("@")[0] | sub(":[^/:]*$"; "");
+  def outdated: select((.image | repository) == ($image | repository));
+  if any(.containerDefinitions[]; outdated) then
+    (.containerDefinitions[] | outdated).image = $image
+  else
+    error("no container uses the repository of " + $image)
+  end
   | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
-        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt,
+        .deleteRequestedAt)
 ' running.json > next.json
 NEXT=$(aws ecs register-task-definition \\
   --cli-input-json file://next.json \\

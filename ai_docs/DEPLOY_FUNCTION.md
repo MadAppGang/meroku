@@ -79,10 +79,17 @@ aws ecs describe-task-definition \
   --task-definition "$RUNNING" \
   --region us-east-1 \
   --query taskDefinition --output json > running.json
-jq --arg name myapp_service_dev --arg image "$IMAGE" '
-  (.containerDefinitions[] | select(.name == $name)).image = $image
+jq --arg image "$IMAGE" '
+  def repository: split("@")[0] | sub(":[^/:]*$"; "");
+  def outdated: select((.image | repository) == ($image | repository));
+  if any(.containerDefinitions[]; outdated) then
+    (.containerDefinitions[] | outdated).image = $image
+  else
+    error("no container uses the repository of " + $image)
+  end
   | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
-        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt,
+        .deleteRequestedAt)
 ' running.json > next.json
 NEXT=$(aws ecs register-task-definition \
   --cli-input-json file://next.json \
@@ -94,8 +101,15 @@ aws ecs update-service \
   --task-definition "$NEXT" \
   --region us-east-1
 
-aws ecs wait services-stable --cluster myapp_cluster_dev --services myapp_service_dev
+aws ecs wait services-stable \
+  --cluster myapp_cluster_dev \
+  --services myapp_service_dev \
+  --region us-east-1
 ```
+
+Each command needs the result of the one before, so stop at the first error (`set -e` in a
+script; GitHub Actions does that itself). The commands also stop when no container of the
+service uses the repository of `IMAGE`: they replace the version of an image, not its source.
 
 After a manual rollback this keeps the revision you rolled back to and changes only its image.
 Do not pass the bare name `myapp_service_dev` here: it means the newest revision, which can be
@@ -112,7 +126,8 @@ aws ecs update-service \
   --cluster myapp_cluster_dev \
   --service myapp_service_dev \
   --task-definition myapp_service_dev \
-  --force-new-deployment
+  --force-new-deployment \
+  --region us-east-1
 ```
 
 **It starts the newest revision, even one you rolled back from.** Right after such an apply the
@@ -121,6 +136,8 @@ above, without the new settings. To choose a revision yourself, add its number:
 `myapp_service_dev:18`.
 
 The GitHub Actions role meroku creates (`workload.enable_github_oidc: true`) allows these
-calls.
+calls. The exception is a service whose role name `<project>_service_<name>_task_execution_<env>`
+is over 64 characters: meroku shortens it, and `iam:PassRole` does not cover the short name.
+Registering a revision for such a service needs a role of your own.
 
 Scheduled tasks need no rollout after an apply: each run starts the newest revision.

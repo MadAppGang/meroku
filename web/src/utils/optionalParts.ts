@@ -79,7 +79,8 @@ function workflowLines(script: string): string {
  * Without the deploy function the image goes into a copy of the revision the
  * service runs, and that copy is rolled out by its ARN. The family name alone
  * means the newest revision, which can be one the service was rolled back from.
- * The container has the same name as the service.
+ * Like the deploy function, it only replaces an image from the same repository,
+ * and stops when no container uses that repository.
  */
 export function imageRolloutCommands(
 	config: YamlInfrastructureConfig | undefined,
@@ -102,10 +103,17 @@ aws ecs describe-task-definition \\
   --task-definition "$RUNNING" \\
   --region ${region} \\
   --query taskDefinition --output json > running.json
-jq --arg name ${service} --arg image ${image} '
-  (.containerDefinitions[] | select(.name == $name)).image = $image
+jq --arg image ${image} '
+  def repository: split("@")[0] | sub(":[^/:]*$"; "");
+  def outdated: select((.image | repository) == ($image | repository));
+  if any(.containerDefinitions[]; outdated) then
+    (.containerDefinitions[] | outdated).image = $image
+  else
+    error("no container uses the repository of " + $image)
+  end
   | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
-        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt,
+        .deleteRequestedAt)
 ' running.json > next.json
 NEXT=$(aws ecs register-task-definition \\
   --cli-input-json file://next.json \\
