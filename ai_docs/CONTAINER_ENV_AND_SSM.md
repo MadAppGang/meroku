@@ -99,7 +99,12 @@ Two checks guard against a name in both lists.
 1. **Generate time, Go.** `validateReservedEnvNamesConfigMap` in
    `app/env_reserved.go`, run from `preprocessEnvMap`, refuses `ENV` in any of
    the four YAML fields. The error names the workload and the parameter to set.
-   It sees only the YAML, so it covers only the reserved name.
+   It sees only the YAML, so it covers only names that meroku knows before the
+   plan. `validateWorkloadReservedEnvConfigMap` in
+   `app/workload_env_reserved.go` does the same for the names meroku sets for
+   one workload, such as `PG_DATABASE_PASSWORD` in
+   `workload.backend_env_variables` when `postgres.enabled` is on. Without
+   `postgres`, and for services and tasks, that name is free.
 2. **Plan time, Terraform.** A precondition on each task definition compares
    the rendered `environment` names with the discovered secret names, using the
    `modules/env_secret_check` module (called from
@@ -116,7 +121,7 @@ deleting the parameter is possible.
 
 ## Tests
 
-- `go test ./app/ -run TestReservedEnv`
+- `go test ./app/ -run 'TestReservedEnv|TestPostgresPassword'`
 - `terraform -chdir=modules/env_secret_check test`
 - `terraform -chdir=modules/workloads test -filter=tests/env_secret_collision.tftest.hcl`
 - `terraform -chdir=modules/workloads test -filter=tests/ssm_dependencies.tftest.hcl` and
