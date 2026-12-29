@@ -87,13 +87,13 @@ Happens automatically when you load any YAML file:
   YAML Schema Migration Required
 ═══════════════════════════════════════════════════════════
 File: project/dev.yaml
-  ✓ Backup created: project/dev.yaml.backup_20251015_211246
 Schema version detected: v2 (current: v5)
 Applying migrations...
   → Migrating to v3: Adding DNS management fields
   → Migrating to v4: Adding backend scaling configuration
   → Migrating to v5: Adding Account ID and AWS Profile fields
 ✓ Successfully migrated to v5
+  ✓ Backup created: project/backup/dev.yaml.backup_20251015_211246
 ```
 
 ### Manual Migration
@@ -117,7 +117,7 @@ No need to manually specify version - system detects based on fields present.
 ### 2. **Safe Backups**
 Every migration creates a timestamped backup:
 ```
-dev.yaml.backup_20251015_211246
+backup/dev.yaml.backup_20251015_211246
 ```
 
 ### 3. **Idempotent**
@@ -151,14 +151,14 @@ User runs: ./meroku --env dev
   currentVersion < 5?
   Yes → Apply migrations
            ↓
-  Create backup
-  dev.yaml.backup_20251015_211246
-           ↓
   Apply v3 migration
   Apply v4 migration
   Apply v5 migration
            ↓
   Set schema_version: 5
+           ↓
+  Create backup
+  backup/dev.yaml.backup_20251015_211246
            ↓
   Save updated dev.yaml
            ↓
@@ -259,19 +259,19 @@ cd app
 go build -o ../meroku
 ```
 
-### For client project (/Users/jack/dev/salpha/sava-p-infra)
+### For a project (~/projects/myapp-infra)
 ```bash
 # Copy updated binary
-cp /Users/jack/mag/infrastructure/app/meroku /Users/jack/dev/salpha/sava-p-infra/
+cp ~/projects/infrastructure/app/meroku ~/projects/myapp-infra/
 
 # Or rebuild from source
-cd /Users/jack/mag/infrastructure/app
-go build -o /Users/jack/dev/salpha/sava-p-infra/meroku
+cd ~/projects/infrastructure/app
+go build -o ~/projects/myapp-infra/meroku
 ```
 
 ### First run will auto-migrate
 ```bash
-cd /Users/jack/dev/salpha/sava-p-infra
+cd ~/projects/myapp-infra
 ./meroku --env dev
 # Will automatically migrate project/dev.yaml if needed
 ```

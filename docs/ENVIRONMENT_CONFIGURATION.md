@@ -410,9 +410,9 @@ The `postgres` section configures RDS Aurora PostgreSQL databases.
 ### `engine_version`
 - **Type**: String
 - **Description**: PostgreSQL engine version
-- **Default**: `"16.x"`
-- **Example**: `"14.x"`, `"15.x"`, `"16.x"`
-- **Notes**: Use the latest stable version. Minor versions auto-update.
+- **Default**: `"16"` in environments created by meroku
+- **Example**: `"15"`, `"16"`, `"17.5"`
+- **Notes**: A major version or a full one. AWS refuses `"16.x"`. Minor versions auto-update. An existing Aurora cluster ignores a change.
 
 ### Aurora Serverless v2
 
@@ -459,7 +459,7 @@ The `cognito` section configures AWS Cognito user pools for authentication.
 ### `enable_web_client`
 - **Type**: Boolean
 - **Description**: Create an app client for web applications
-- **Default**: `true` when the key is left out. Environments created by meroku write `false` explicitly.
+- **Default**: `true` when the key is left out. Environments created by meroku write `true`.
 - **Example**: `true`
 - **Notes**: Generates a client ID for frontend authentication.
 
@@ -1287,7 +1287,7 @@ postgres:
   dbname: myapp
   username: dbadmin
   public_access: false
-  engine_version: "16.x"
+  engine_version: "16"
   aurora: true
   min_capacity: 0.5
   max_capacity: 2

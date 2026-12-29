@@ -136,20 +136,19 @@ Configures cross-account ECR access bidirectionally.
 ```
 
 **Actions:**
-1. Load `staging.yaml` and update:
+1. Bring both files to the current schema, with a backup if a migration is due
+2. Update `dev.yaml`:
+   - Add staging to `ecr_trusted_accounts[]`
+3. Update `staging.yaml`:
    - `ecr_strategy: "cross_account"`
    - `ecr_account_id: "<dev_account_id>"`
    - `ecr_account_region: "<dev_region>"`
-2. Load `dev.yaml` and update:
-   - Add staging to `ecr_trusted_accounts[]`
-3. Save both files
-4. Create backups before modification
 
 **Response:**
 ```json
 {
   "success": true,
-  "modified_files": ["staging.yaml", "dev.yaml"],
+  "modified_files": ["dev.yaml", "staging.yaml"],
   "source_env": {
     "name": "dev",
     "account_id": "123456789012",
@@ -161,9 +160,11 @@ Configures cross-account ECR access bidirectionally.
     "region": "ap-southeast-2"
   },
   "next_steps": [
-    "Apply changes to source: make infra-apply env=dev",
-    "Apply changes to target: make infra-apply env=staging",
-    "Push images to: 123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/myapp_backend"
+    "1. Generate Terraform configuration: make infra-gen-staging",
+    "2. Deploy target environment first, so it can accept image events: make infra-apply env=staging",
+    "3. Generate Terraform configuration: make infra-gen-dev",
+    "4. Deploy source environment: make infra-apply env=dev",
+    "5. Verify cross-account access is working"
   ]
 }
 ```
@@ -341,114 +342,51 @@ func getECRSources(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/environments/configure-cross-account-ecr
 func configureCrossAccountECR(w http.ResponseWriter, r *http.Request) {
-    var req struct {
-        SourceEnv string `json:"source_env"`
-        TargetEnv string `json:"target_env"`
-    }
+    // ... decodes the request; the two names must be given and must differ
 
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        http.Error(w, err.Error(), http.StatusBadRequest)
-        return
-    }
-
-    projectDir := "project"
-
-    // Load source environment
-    sourceFile := filepath.Join(projectDir, req.SourceEnv+".yaml")
-    sourceData, err := os.ReadFile(sourceFile)
+    connected, err := connectCrossAccountECR("", req.SourceEnv, req.TargetEnv)
     if err != nil {
-        http.Error(w, "Source environment not found", http.StatusNotFound)
+        writeEnvFileError(w, err)
         return
     }
 
-    var sourceEnv Env
-    if err := yaml.Unmarshal(sourceData, &sourceEnv); err != nil {
-        http.Error(w, err.Error(), http.StatusInternalServerError)
-        return
+    response := ConfigureCrossAccountECRResponse{
+        Success:       true,
+        ModifiedFiles: connected.Written, // only the files that changed
+        // ... NextSteps
     }
-
-    if sourceEnv.ECRStrategy != "local" {
-        http.Error(w, "Source environment does not have local ECR", http.StatusBadRequest)
-        return
-    }
-
-    // Load target environment
-    targetFile := filepath.Join(projectDir, req.TargetEnv+".yaml")
-    targetData, err := os.ReadFile(targetFile)
-    if err != nil {
-        http.Error(w, "Target environment not found", http.StatusNotFound)
-        return
-    }
-
-    var targetEnv Env
-    if err := yaml.Unmarshal(targetData, &targetEnv); err != nil {
-        http.Error(w, err.Error(), http.StatusInternalServerError)
-        return
-    }
-
-    // Create backups
-    timestamp := time.Now().Format("20060102_150405")
-    os.WriteFile(sourceFile+".backup_"+timestamp, sourceData, 0644)
-    os.WriteFile(targetFile+".backup_"+timestamp, targetData, 0644)
-
-    // Update target environment
-    targetEnv.ECRStrategy = "cross_account"
-    targetEnv.ECRAccountID = sourceEnv.AccountID
-    targetEnv.ECRAccountRegion = sourceEnv.Region
-
-    // Update source environment trusted accounts
-    alreadyTrusted := false
-    for _, acct := range sourceEnv.ECRTrustedAccounts {
-        if acct.AccountID == targetEnv.AccountID && acct.Env == targetEnv.Env {
-            alreadyTrusted = true
-            break
-        }
-    }
-
-    if !alreadyTrusted {
-        sourceEnv.ECRTrustedAccounts = append(sourceEnv.ECRTrustedAccounts, ECRTrustedAccount{
-            AccountID: targetEnv.AccountID,
-            Env:       targetEnv.Env,
-            Region:    targetEnv.Region,
-        })
-    }
-
-    // Save both environments
-    if err := saveEnvToFile(sourceEnv, sourceFile); err != nil {
-        http.Error(w, err.Error(), http.StatusInternalServerError)
-        return
-    }
-
-    if err := saveEnvToFile(targetEnv, targetFile); err != nil {
-        http.Error(w, err.Error(), http.StatusInternalServerError)
-        return
-    }
-
-    // Return success response
-    response := map[string]interface{}{
-        "success":        true,
-        "modified_files": []string{req.TargetEnv + ".yaml", req.SourceEnv + ".yaml"},
-        "source_env": map[string]string{
-            "name":       sourceEnv.Env,
-            "account_id": sourceEnv.AccountID,
-            "region":     sourceEnv.Region,
-        },
-        "target_env": map[string]string{
-            "name":       targetEnv.Env,
-            "account_id": targetEnv.AccountID,
-            "region":     targetEnv.Region,
-        },
-        "next_steps": []string{
-            fmt.Sprintf("Apply changes to source: make infra-apply env=%s", req.SourceEnv),
-            fmt.Sprintf("Apply changes to target: make infra-apply env=%s", req.TargetEnv),
-            fmt.Sprintf("Push images to: %s.dkr.ecr.%s.amazonaws.com/%s_backend",
-                sourceEnv.AccountID, sourceEnv.Region, sourceEnv.Project),
-        },
-    }
-
-    json.NewEncoder(w).Encode(response)
+    // ... SourceEnv and TargetEnv: name, account_id, region
+    writeJSON(w, http.StatusOK, response)
 }
 ```
+
+`connectCrossAccountECR(root, source, target)` finds both files, brings them to the current schema,
+and then edits them under the lock of the project's YAML files:
+
+```go
+sourceChange, err := sourceFile.applyEdits(trustECRTarget(c.Source, sourceData, c.Target))
+// ...
+targetChange, err := targetFile.applyEdits(useECROf(c.Source, targetData))
+// ...
+for _, change := range []yamlChange{sourceChange, targetChange} {
+    if !change.changed() {
+        continue
+    }
+    if _, err := change.write(envWriteOptions{Locked: true}); err != nil {
+        return unfinishedECRError(c.Written, change.From.Path, err)
+    }
+    c.Written = append(c.Written, change.From.Path)
+}
+```
+
+- Only the ECR keys change. Comments, key order and every other line stay as they were.
+- Both changes are computed before the first write, so a file that cannot be edited stops the
+  request with nothing saved.
+- The source is written first. Its trust alone breaks nothing, while a target that names a registry
+  which does not trust it cannot pull images.
+- If the second write fails, the error names the file that was saved. Send the same request again:
+  what is saved already is kept.
+- A backup is made only when a file needs a schema migration, in `backup/` beside the file.
 
 ### 6. Schema Migration (v7 → v8)
 
@@ -738,7 +676,7 @@ After successful configuration, show a modal or notification:
 - [ ] Create schema migration v7→v8 in `app/migrations.go`
 - [ ] Add `GET /api/environments/ecr-sources` endpoint
 - [ ] Add `POST /api/environments/configure-cross-account-ecr` endpoint
-- [ ] Test YAML bidirectional updates with backups
+- [ ] Test YAML bidirectional updates, with comments kept
 
 ### Phase 2: Terraform Module
 - [ ] Add `ecr_trusted_accounts` variable to `modules/workloads/variables.tf`
@@ -761,7 +699,7 @@ After successful configuration, show a modal or notification:
 - [ ] Test Terraform apply on source environment (creates repository policy)
 - [ ] Test Terraform apply on target environment (creates IAM policy)
 - [ ] Test actual cross-account ECR pull from ECS
-- [ ] Verify backups are created before modifications
+- [ ] Verify that only the ECR keys of both files change
 
 ### Phase 5: Documentation
 - [ ] Update `CLAUDE.md` with new ECR workflow
@@ -852,7 +790,7 @@ Consumer Account → IAM Policy → Source ECR Repository Policy → Allows Pull
 - UI dropdown shows correct environments
 - Selection updates configuration immediately
 - Notification shows correct next steps
-- Files can be reverted from backups
+- Files can be reverted from Git
 - Multiple environments can trust same source
 
 ## Future Enhancements
@@ -906,7 +844,7 @@ Consumer Account → IAM Policy → Source ECR Repository Policy → Allows Pull
 ✅ Terraform creates IAM policy on target
 ✅ ECS tasks can pull images from cross-account ECR
 ✅ User sees clear notification about what was changed
-✅ Backups are created before modifications
+✅ Only the ECR keys change; comments and key order stay
 ✅ System is idempotent (re-running doesn't break)
 
 ## Timeline Estimate
@@ -939,7 +877,7 @@ Consumer Account → IAM Policy → Source ECR Repository Policy → Allows Pull
      - `GET /api/environments/ecr-sources` - Lists environments with local ECR
      - `POST /api/environments/configure-cross-account-ecr` - Configures cross-account access
    - Deployment status check via Terraform state file parsing
-   - Bidirectional YAML update logic with backup creation
+   - Bidirectional YAML update logic that changes only the ECR keys
 
 3. **Terraform Module Updates**
    - `ecr_trusted_accounts` variable in `modules/workloads/variables.tf`
@@ -969,7 +907,7 @@ Consumer Account → IAM Policy → Source ECR Repository Policy → Allows Pull
 - **Automatic Discovery**: Scans all YAML files for local ECR environments
 - **Deployment Status**: Checks Terraform state to show if policies are deployed
 - **Bidirectional Updates**: Single action updates both source and target environments
-- **Backup Safety**: Creates timestamped backups before modifications
+- **Safe Edits**: Changes only the ECR keys; a backup is made when a file needs a schema migration
 - **User Guidance**: Clear next-step instructions after configuration
 - **Idempotent**: Safe to re-run without breaking existing setup
 

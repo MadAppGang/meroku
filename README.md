@@ -102,6 +102,26 @@ make infra-plan env=dev
 make infra-apply env=dev
 ```
 
+### Option 4: Use meroku from an AI agent
+
+`meroku mcp` is an MCP server. An agent such as Claude Code can read and change settings, plan, deploy and
+destroy with it. Put this in `.mcp.json` in your project directory:
+
+```json
+{
+  "mcpServers": {
+    "meroku": {
+      "command": "meroku",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Log in to AWS yourself first, for example with `aws sso login --profile <profile>`. The agent plans before it
+deploys, and a plan that replaces or deletes something needs an explicit confirmation. Tools, limits and
+errors: [MCP Server](./ai_docs/MCP_SERVER.md).
+
 > 💡 **New to configuration?** Check out the [Environment Configuration Guide](./docs/ENVIRONMENT_CONFIGURATION.md) for detailed documentation on all available fields and options.
 
 ## DNS Management
@@ -143,7 +163,7 @@ meroku dns remove dev.example.com
 - **Cross-Account Access**: IAM role assumption for managing delegation
 - **Auto-Configuration**: Environment files updated automatically
 
-See [DNS Architecture](./docs/DNS_ARCHITECTURE.md) and [DNS Management Guide](./DNS_MANAGEMENT_INSTRUCTIONS.md) for details.
+See [DNS Architecture](./docs/DNS_ARCHITECTURE.md) and [DNS Management Guide](./docs/DNS_SETUP.md) for details.
 
 ## Screenshots
 
@@ -408,7 +428,8 @@ make infra-apply env=dev
 
 - [Environment Configuration Guide](./docs/ENVIRONMENT_CONFIGURATION.md) - Comprehensive reference for all YAML configuration fields
 - [DNS Architecture Design](./docs/DNS_ARCHITECTURE.md) - DNS system design and cross-account delegation
-- [DNS Management Instructions](./DNS_MANAGEMENT_INSTRUCTIONS.md) - Step-by-step DNS setup guide
+- [DNS Management Instructions](./docs/DNS_SETUP.md) - Step-by-step DNS setup guide
+- [MCP Server](./ai_docs/MCP_SERVER.md) - Settings, plans and deploys for AI agents
 - [CLAUDE.md](./CLAUDE.md) - AI assistant guidance and project conventions
 
 ## Getting Started Guide

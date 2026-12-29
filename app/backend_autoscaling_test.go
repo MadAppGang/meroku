@@ -44,7 +44,7 @@ func autoscalingWorkload(t *testing.T, set map[string]interface{}) map[interface
 	return workload
 }
 
-// savedAutoscalingWorkload is a workload section as saveEnvToFile writes it:
+// savedAutoscalingWorkload is a workload section after a trip through the structs:
 // unmarshalled into Workload and marshalled straight back out. Rendering that
 // rather than the original is what makes the assertion about a save and not
 // only about the template.

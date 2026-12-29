@@ -190,10 +190,11 @@ When you load a YAML file (e.g., `dev.yaml`, `prod.yaml`), the system:
 
 1. Reads the file and detects its current schema version
 2. If the version is older than the current version, it:
-   - Creates a timestamped backup (e.g., `dev.yaml.backup_20251015_211246`)
-   - Applies all necessary migrations in sequence
+   - Applies all necessary migrations in sequence, in memory
    - Updates the `schema_version` field
-   - Saves the migrated file
+   - Creates a timestamped backup (e.g., `backup/dev.yaml.backup_20251015_211246`)
+   - Prints the comments that the migration cannot keep
+   - Changes the file, and only the lines that differ
 
 Example output:
 ```
@@ -201,13 +202,13 @@ Example output:
   YAML Schema Migration Required
 ═══════════════════════════════════════════════════════════
 File: project/dev.yaml
-  ✓ Backup created: project/dev.yaml.backup_20251015_211246
 Schema version detected: v2 (current: v5)
 Applying migrations...
   → Migrating to v3: Adding DNS management fields
   → Migrating to v4: Adding backend scaling configuration
   → Migrating to v5: Adding Account ID and AWS Profile fields
 ✓ Successfully migrated to v5
+  ✓ Backup created: project/backup/dev.yaml.backup_20251015_211246
   ✓ Migrated file saved: project/dev.yaml
 ═══════════════════════════════════════════════════════════
 ```
@@ -227,6 +228,10 @@ You can manually migrate files using the CLI:
 ./meroku migrate
 ```
 
+`migrate all` works on the environment files in `project/`, or in the current directory when there is
+no `project/`. It leaves other YAML files, such as `dns.yaml`, alone. If a file cannot be migrated, it
+goes on with the rest and then ends with an error that names the file.
+
 ## Version Detection Logic
 
 The system uses intelligent detection to determine the schema version:
@@ -243,16 +248,35 @@ The system uses intelligent detection to determine the schema version:
 
 ### Backups
 
-Every migration creates a timestamped backup file before making changes:
-- Format: `<original-filename>.backup_YYYYMMDD_HHMMSS`
-- Example: `dev.yaml.backup_20251015_211246`
+Every migration that changes a file creates a timestamped backup first, in `backup/` beside the file:
+- Format: `backup/<original-filename>.backup_YYYYMMDD_HHMMSS`
+- Example: `backup/dev.yaml.backup_20251015_211246`
+
+### Comments and formatting
+
+A migration changes only the lines that differ (`app/env_migrate.go`, `app/yamledit`). Comments, key
+order and all other lines stay as they were.
+
+- **A comment goes with its setting.** When a migration removes or rewrites a setting, the comments on
+  it go too. meroku lists them before it writes, and the backup keeps them:
+
+  ```text
+    ⚠️  1 comment(s) go with the settings this migration removes or rewrites. The backup keeps them:
+       line 10: # not yet
+  ```
+
+- **Some files cannot be edited in place**, for example one with a YAML alias. meroku says so, makes the
+  backup, and writes the whole file again without its comments, key order and formatting.
+- **An ambiguous file is refused** and not changed: one with a key that stands twice in the same block,
+  or with a second YAML document. Correct it and run meroku again.
+
+Over MCP, a migration that would drop comments stops with `comments_would_be_lost` until the call allows
+it, and a file that cannot be edited in place is refused. See [MCP Server](./MCP_SERVER.md).
 
 ### Idempotent Migrations
 
-Migrations are idempotent - they only add missing fields and never remove or modify existing data. This means:
-- Running a migration multiple times is safe
-- Existing values are preserved
-- Only new fields are added with default values
+Running a migration a second time changes nothing. Most migrations only add missing fields with default
+values. Some rename, move or remove a field: the version table above says which.
 
 ## Adding New Migrations
 
@@ -303,7 +327,11 @@ To add a new migration for schema changes:
    and over the deploy warnings screen. See
    [Configuration warnings](./CONFIG_WARNINGS.md#migrations-write-to-the-writer-they-are-given).
 
-5. **Add a row to the Schema Version History table above** and bump the
+5. **Name the blocks that move.** If the migration renames a key or moves a block, add a function to
+   `migrationMoves` in `app/env_migrate.go`. The editor then takes the comments along. Without it, the
+   old block is removed with its comments and a new one is written.
+
+6. **Add a row to the Schema Version History table above** and bump the
    "Current version" line under it. Nothing enforces this, which is exactly why
    the table had been four versions behind — it is the step to do in the same
    commit as step 1 or not at all.
@@ -398,7 +426,7 @@ If no backup is created, the file is already at the current version. No migratio
 
 To restore from a backup:
 ```bash
-cp dev.yaml.backup_20251015_211246 dev.yaml
+cp backup/dev.yaml.backup_20251015_211246 dev.yaml
 ```
 
 ## Best Practices
@@ -436,6 +464,8 @@ For detailed test documentation, see [Migration Tests](./MIGRATION_TESTS.md)
 ## Files
 
 - `app/migrations.go` - Migration system implementation
+- `app/env_migrate.go` - Migrated data to edits of the file, with comments kept
+- `app/yamledit/` - The YAML editor
 - `app/migrations_test.go` - Comprehensive test suite
 - `app/model.go` - YAML structure definitions and loading
 - `app/main.go` - CLI command handling
@@ -451,10 +481,11 @@ loadEnv()
     → Unmarshal to map[string]interface{}
     → detectSchemaVersion()
     → applyMigrations(data, version, os.Stdout) if needed
-      → Create backup
       → Apply each migration in sequence
       → Set schema_version
-      → Save file
+    → Compute the edits of the text, with comments kept
+    → Create backup
+    → Write the file, if it is still the one that was read
     → Unmarshal to Env struct
     → Return Env
 ```

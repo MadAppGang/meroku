@@ -110,7 +110,7 @@ func TestEFSMountReadOnlyRendersAndSurvivesASave(t *testing.T) {
 
 	assertEFSMountReadOnly(t, renderMainHBS(t, map[string]interface{}{"workload": workload}))
 
-	// The same two mounts as saveEnvToFile writes them: unmarshalled into
+	// The same two mounts after a trip through the structs: unmarshalled into
 	// Workload and marshalled straight back out. Rendering that rather than the
 	// YAML above is what covers the struct half of the hop — a Workload with no
 	// field for the key drops it here, and the second render then reports a
