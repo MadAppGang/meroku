@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -337,22 +336,14 @@ var reNeonAccess = regexp.MustCompile(`^module\.neon_access_([A-Za-z0-9_-]+)`)
 // missingNeonProvider finds a Neon connection in state whose provider alias no
 // .tf file of the working directory configures.
 func missingNeonProvider(s *state) string {
-	var config strings.Builder
-	files, _ := filepath.Glob("*.tf")
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err == nil {
-			config.Write(data)
-			config.WriteByte('\n')
-		}
-	}
+	config := configuration()
 	for _, addr := range s.addresses() {
 		m := reNeonAccess.FindStringSubmatch(addr)
 		if m == nil {
 			continue
 		}
 		alias := regexp.MustCompile(`alias\s*=\s*"` + regexp.QuoteMeta(m[1]) + `"`)
-		if !alias.MatchString(config.String()) {
+		if !alias.MatchString(config) {
 			return m[1]
 		}
 	}
@@ -468,12 +459,11 @@ func (a *app) show() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		var resources []map[string]any
-		objects := s.objects()
-		for _, addr := range sortedObjects(objects) {
-			resources = append(resources, map[string]any{"address": addr, "values": objects[addr].values})
+		root, err := stateValues(s)
+		if err != nil {
+			return 0, err
 		}
-		return printJSON(map[string]any{"format_version": "1.0", "terraform_version": a.scenario.Version, "values": map[string]any{"root_module": map[string]any{"resources": resources}}})
+		return printJSON(map[string]any{"format_version": "1.0", "terraform_version": a.scenario.Version, "values": map[string]any{"root_module": root}})
 	}
 	doc, code, err := a.readPlan(a.args.positional[0])
 	if doc == nil {
@@ -492,6 +482,42 @@ func (a *app) show() (int, error) {
 		"resource_changes": changes, "resource_drift": doc.Drift, "output_changes": doc.OutputOps,
 		"applyable": doc.Applyable, "complete": len(a.args.targets) == 0, "errored": false,
 	})
+}
+
+// stateValues is the state as show -json prints it: the root module's
+// resources, and one child module for each module address.
+func stateValues(s *state) (map[string]any, error) {
+	root := map[string]any{}
+	children := map[string]map[string]any{}
+	var order []map[string]any
+	objects := s.objects()
+	for _, addr := range sortedObjects(objects) {
+		parsed, err := parseAddress(addr)
+		if err != nil {
+			return nil, err
+		}
+		r := map[string]any{
+			"address": addr, "mode": parsed.mode, "type": parsed.typ, "name": parsed.name,
+			"provider_name": providerOf(objects[addr]), "values": objects[addr].values, "sensitive_values": map[string]any{},
+		}
+		if parsed.key != nil {
+			r["index"] = parsed.key
+		}
+		into := root
+		if parsed.module != "" {
+			if into = children[parsed.module]; into == nil {
+				into = map[string]any{"address": parsed.module}
+				children[parsed.module] = into
+				order = append(order, into)
+			}
+		}
+		list, _ := into["resources"].([]map[string]any)
+		into["resources"] = append(list, r)
+	}
+	if len(order) > 0 {
+		root["child_modules"] = order
+	}
+	return root, nil
 }
 
 func (a *app) readPlan(name string) (*planDoc, int, error) {

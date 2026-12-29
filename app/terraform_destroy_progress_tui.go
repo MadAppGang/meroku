@@ -912,6 +912,11 @@ func (m *destroyProgressModel) renderFullErrorView() string {
 // when the destroy fails.
 func runTerraformDestroyWithProgress(target handoffTarget) error {
 	envName := neonEnvName(target)
+	endOperation, err := beginEnvOperation(target.ProjectRoot, envName)
+	if err != nil {
+		return err
+	}
+	defer endOperation()
 	// State reads are shared within this destroy only.
 	resetNeonStateCache()
 	defer resetNeonStateCache()

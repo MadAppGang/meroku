@@ -156,6 +156,9 @@ func newTerraformCmd(ctx context.Context, purpose tfPurpose, dir string, args ..
 //     blocks.
 //  5. Otherwise NEON_API_KEY and, once set, TF_VAR_neon_pg_credentials are
 //     added.
+//
+// Every child also holds the environment lock this process holds
+// (holdEnvLock), so the environment stays busy until the last one has ended.
 func newTerraformCmdWithBinary(ctx context.Context, purpose tfPurpose, dir, bin string, e Env, args ...string) (*exec.Cmd, error) {
 	return newTerraformChild(ctx, purpose, dir, bin, e, terraformSelectedWorkspace(), args...)
 }
@@ -174,8 +177,16 @@ func newTerraformChild(ctx context.Context, purpose tfPurpose, dir, bin string, 
 		}
 	}
 
+	settings := terraformChildSettingsOf(ctx)
+	needsNeon := neonDir
+	if settings.neon != nil {
+		needsNeon = *settings.neon
+	}
 	env := terraformChildEnvironment(childEnv(), e, workspace)
-	if purpose == tfConfig && neonDir {
+	if settings.dataDir != "" {
+		env = append(env, "TF_DATA_DIR="+settings.dataDir)
+	}
+	if purpose == tfConfig && needsNeon {
 		s := currentNeonSession()
 		if s == nil {
 			return nil, errNeonSessionRequired
@@ -190,7 +201,43 @@ func newTerraformChild(ctx context.Context, purpose tfPurpose, dir, bin string, 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = env
+	currentEnvLock().attach(cmd)
 	return cmd, nil
+}
+
+// terraformChildSettings are a caller's answers for its Terraform children that
+// the files in their directory cannot give.
+type terraformChildSettings struct {
+	dataDir string
+	neon    *bool
+}
+
+type terraformChildSettingsKey struct{}
+
+func terraformChildSettingsOf(ctx context.Context) terraformChildSettings {
+	if ctx == nil {
+		return terraformChildSettings{}
+	}
+	s, _ := ctx.Value(terraformChildSettingsKey{}).(terraformChildSettings)
+	return s
+}
+
+// withTerraformDataDir makes the Terraform children of ctx use dir in place of
+// .terraform.
+func withTerraformDataDir(ctx context.Context, dir string) context.Context {
+	s := terraformChildSettingsOf(ctx)
+	s.dataDir = dir
+	return context.WithValue(ctx, terraformChildSettingsKey{}, s)
+}
+
+// withNeonCredentials says whether the Terraform children of ctx need the Neon
+// session's credentials, in place of the answer of isNeonDir. The apply of a
+// saved plan needs it: the plan can use Neon providers that no file declares
+// any more.
+func withNeonCredentials(ctx context.Context, needed bool) context.Context {
+	s := terraformChildSettingsOf(ctx)
+	s.neon = &needed
+	return context.WithValue(ctx, terraformChildSettingsKey{}, s)
 }
 
 // terraformIgnoredEnv are variables that could move a Terraform child to

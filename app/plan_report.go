@@ -46,9 +46,9 @@ func classifyActions(actions []string) planAction {
 	return planOther
 }
 
-// planChanges lists every address of a plan by what happens to it. An address
+// planChangeLists lists every address of a plan by what happens to it. An address
 // is in two lists when two things happen to it, such as a move and an update.
-type planChanges struct {
+type planChangeLists struct {
 	Create  []string `json:"create"`
 	Update  []string `json:"update"`
 	Replace []string `json:"replace"`
@@ -91,8 +91,8 @@ type planChangeDetail struct {
 
 // planReport is the complete summary of a plan. It holds no values.
 type planReport struct {
-	Counts  planCounts  `json:"counts"`
-	Changes planChanges `json:"changes"`
+	Counts  planCounts      `json:"counts"`
+	Changes planChangeLists `json:"changes"`
 	// Details has one entry for each change of a resource; the ones that
 	// destroy or release something come first.
 	Details []planChangeDetail `json:"details"`
@@ -108,7 +108,7 @@ type planReport struct {
 // attributes also when their values are sensitive.
 func summarizePlan(p TerraformPlanVisual) planReport {
 	r := planReport{
-		Changes: planChanges{
+		Changes: planChangeLists{
 			Create: []string{}, Update: []string{}, Replace: []string{}, Delete: []string{}, Import: []string{},
 			Forget: []string{}, Outputs: []string{}, Moved: []string{}, Drift: []string{},
 		},

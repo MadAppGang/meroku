@@ -46,6 +46,9 @@ type scenario struct {
 	Drift   []string       `json:"drift"`
 	Outputs map[string]any `json:"outputs"`
 	Rules   []rule         `json:"rules"`
+	// LogFiles are files whose content at the start of each command goes into
+	// the log, relative to the scenario's directory.
+	LogFiles []string `json:"log_files"`
 }
 
 type configResource struct {
@@ -110,6 +113,8 @@ type call struct {
 	PID    int               `json:"pid"`
 	Env    []string          `json:"env"`
 	Values map[string]string `json:"values"`
+	// Files has the content of the scenario's LogFiles, without those missing.
+	Files map[string]string `json:"files,omitempty"`
 }
 
 var loggedValues = []string{"AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "TF_WORKSPACE"}
@@ -156,7 +161,7 @@ func run(argv []string) (int, error) {
 		a.scenario.Version = defaultVersion
 	}
 	a.args = parseArgs(argv)
-	nth, err := logCall(argv, a.args.command)
+	nth, err := a.logCall(argv)
 	if err != nil {
 		return 0, err
 	}
@@ -283,9 +288,9 @@ func parseArgs(argv []string) options {
 	return o
 }
 
-// logCall appends this invocation to the log and returns which run of command
-// it is.
-func logCall(argv []string, command string) (int, error) {
+// logCall appends this invocation to the log and returns which run of its
+// command it is.
+func (a *app) logCall(argv []string) (int, error) {
 	path := os.Getenv("FAKE_TERRAFORM_LOG")
 	if path == "" {
 		return 1, nil
@@ -294,7 +299,7 @@ func logCall(argv []string, command string) (int, error) {
 	if data, err := os.ReadFile(path); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			var c call
-			if json.Unmarshal([]byte(line), &c) == nil && parseArgs(c.Args).command == command {
+			if json.Unmarshal([]byte(line), &c) == nil && parseArgs(c.Args).command == a.args.command {
 				nth++
 			}
 		}
@@ -312,6 +317,14 @@ func logCall(argv []string, command string) (int, error) {
 	for _, name := range loggedValues {
 		if v, ok := os.LookupEnv(name); ok {
 			c.Values[name] = v
+		}
+	}
+	for _, name := range a.scenario.LogFiles {
+		if data, err := os.ReadFile(a.path(name)); err == nil {
+			if c.Files == nil {
+				c.Files = map[string]string{}
+			}
+			c.Files[name] = string(data)
 		}
 	}
 	line, err := json.Marshal(c)
@@ -474,7 +487,7 @@ const savedBackendFile = ".terraform/terraform.tfstate"
 
 var (
 	reBackend = regexp.MustCompile(`(?s)backend\s+"(\w+)"\s*\{(.*?)\n?\s*\}`)
-	reSetting = regexp.MustCompile(`(?m)^\s*(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\w+)\s*$`)
+	reSetting = regexp.MustCompile(`(?m)^\s*(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\w+)\s*(?:#.*)?$`)
 )
 
 // configuredBackend reads the backend block of main.tf, or "" when it has none.
@@ -513,14 +526,82 @@ func (a *app) init() (int, error) {
 		}
 		fmt.Printf("\nSuccessfully configured the backend %q! Terraform will automatically\nuse this backend unless the backend configuration changes.\n", kind)
 	}
+	if err := installModules(); err != nil {
+		return 0, err
+	}
 	fmt.Println("Initializing provider plugins...")
-	if _, err := os.Stat(".terraform.lock.hcl"); errors.Is(err, fs.ErrNotExist) {
-		if err := os.WriteFile(".terraform.lock.hcl", []byte("# This file is maintained automatically by \"terraform init\".\n"), 0o644); err != nil {
-			return 0, err
-		}
+	if err := lockProviders(); err != nil {
+		return 0, err
 	}
 	fmt.Println("\nTerraform has been successfully initialized!")
 	return exitOK, nil
+}
+
+const (
+	lockFile       = ".terraform.lock.hcl"
+	moduleManifest = ".terraform/modules/modules.json"
+)
+
+var (
+	reModule   = regexp.MustCompile(`(?m)^\s*module\s+"([^"]+)"`)
+	reProvider = regexp.MustCompile(`source\s*=\s*"([\w-]+/[\w-]+)"\s*\n\s*version\s*=\s*"[^"\d]*([\d.]+)"`)
+)
+
+// configuration is every .tf file of the working directory.
+func configuration() string {
+	var b strings.Builder
+	files, _ := filepath.Glob("*.tf")
+	for _, f := range files {
+		if data, err := os.ReadFile(f); err == nil {
+			b.Write(data)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// installModules records the configuration's modules as installed.
+func installModules() error {
+	found := reModule.FindAllStringSubmatch(configuration(), -1)
+	if len(found) == 0 {
+		return nil
+	}
+	modules := []map[string]string{{"Key": "", "Source": "", "Dir": "."}}
+	for _, m := range found {
+		modules = append(modules, map[string]string{"Key": m[1], "Source": "fake", "Dir": "fake"})
+	}
+	data, err := json.Marshal(map[string]any{"Modules": modules})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(moduleManifest), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(moduleManifest, data, 0o644)
+}
+
+// lockProviders adds the providers the configuration requires to the lock
+// file. A provider already locked keeps its entry.
+func lockProviders() error {
+	data, err := os.ReadFile(lockFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		data = []byte("# This file is maintained automatically by \"terraform init\".\n")
+	} else if err != nil {
+		return err
+	}
+	lock := string(data)
+	for _, m := range reProvider.FindAllStringSubmatch(configuration(), -1) {
+		head := fmt.Sprintf("provider \"registry.terraform.io/%s\"", strings.ToLower(m[1]))
+		if strings.Contains(lock, head) {
+			continue
+		}
+		version := m[2]
+		for strings.Count(version, ".") < 2 {
+			version += ".0"
+		}
+		lock += fmt.Sprintf("\n%s {\n  version = %q\n}\n", head, version)
+	}
+	return os.WriteFile(lockFile, []byte(lock), 0o644)
 }
 
 // needsInit refuses a directory with a backend that init has not seen.

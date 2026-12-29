@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"madappgang.com/meroku/filelock"
@@ -108,6 +109,42 @@ func acquireEnvLock(root, env string, owner envLockOwner, wait time.Duration) (*
 		return nil, fmt.Errorf("writing %s: %w", path, err)
 	}
 	return &envLock{lock: lock}, nil
+}
+
+// heldEnvLock is the lock of the operation this process runs.
+var heldEnvLock atomic.Pointer[envLock]
+
+// holdEnvLock makes l the lock that every Terraform child started from now on
+// holds too. The returned function ends that; it does not release l.
+func holdEnvLock(l *envLock) (stop func()) {
+	heldEnvLock.Store(l)
+	return func() { heldEnvLock.CompareAndSwap(l, nil) }
+}
+
+// currentEnvLock is the lock given to holdEnvLock, or nil.
+func currentEnvLock() *envLock { return heldEnvLock.Load() }
+
+// envLockWait is how long an operation started by a person waits for the
+// environment. Whoever asks for the holder has the lock for a moment.
+const envLockWait = 2 * time.Second
+
+// beginEnvOperation takes env's lock for an operation of the terminal UI or of
+// the command line and holds it for this process and its Terraform children
+// until end is called.
+func beginEnvOperation(root, env string) (end func(), err error) {
+	surface := "cli"
+	if interactiveTerminal() {
+		surface = "tui"
+	}
+	lock, err := acquireEnvLock(root, env, envLockOwner{Surface: surface}, envLockWait)
+	if err != nil {
+		return nil, err
+	}
+	stop := holdEnvLock(lock)
+	return func() {
+		stop()
+		lock.release()
+	}, nil
 }
 
 // release gives the lock up. A child it was attached to keeps it until that

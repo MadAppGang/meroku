@@ -173,6 +173,9 @@ func runTerraformApply(target handoffTarget) error {
 type applyRunOptions struct {
 	Targets []string
 	Title   string
+	// BeforeApply runs once a person has chosen to apply, before Terraform
+	// starts. Its error is shown and nothing is applied.
+	BeforeApply func() error
 }
 
 // runTerraformApplyWithOptions is runTerraformApply limited to Targets and
@@ -307,6 +310,7 @@ func runTerraformApplyWithOptions(target handoffTarget, opts applyRunOptions) er
 		Targets:      opts.Targets,
 		AllowReplace: !isNeonDir(dir),
 		Title:        opts.Title,
+		BeforeApply:  opts.BeforeApply,
 	})
 	if err != nil {
 		return fmt.Errorf("error showing plan TUI: %w", err)

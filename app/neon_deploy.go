@@ -9,12 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"gopkg.in/yaml.v2"
 )
 
 // The Neon part of a deploy, a destroy, a reconnect plan and an import.
@@ -110,44 +109,209 @@ func terraformOutputRunner(ctx context.Context, purpose tfPurpose, dir string, a
 	return out, nil
 }
 
-// neonStateRm releases addresses from state in one `terraform state rm`.
-func neonStateRm(ctx context.Context, tf terraformRunner, dir string, addresses []string) error {
-	if len(addresses) == 0 {
+// neonReleaseJob is one release of Neon objects from Terraform state: nothing
+// is deleted in Neon.
+type neonReleaseJob struct {
+	Root    string // project root, which holds the Kept file
+	EnvName string
+	Dir     string
+	// Env names the state. Without a state bucket there is no lock to take.
+	Env       Env
+	Kept      []NeonKeptEntry
+	Addresses []string
+	// View is the state that Kept and Addresses were computed from, and Read
+	// its serial and lineage. ReadErr is why those could not be read.
+	View    NeonStateView
+	Read    stateVersionRead
+	ReadErr error
+	// Claim runs after every check and before the first change. Its error
+	// stops the release.
+	Claim func() error
+}
+
+// due reports whether there is anything to release.
+func (j neonReleaseJob) due() bool { return len(j.Addresses) > 0 || len(j.Kept) > 0 }
+
+// errStateChanged is a state that is not the one a decision was made from.
+var errStateChanged = errors.New("the Terraform state changed while meroku was working from it")
+
+// releaseNeonObjects does job while meroku holds the state lock, and only if
+// the state is still the one the job was computed from.
+func releaseNeonObjects(ctx context.Context, out io.Writer, tf terraformRunner, job neonReleaseJob) error {
+	if !job.due() {
 		return nil
 	}
-	args := append([]string{"state", "rm"}, addresses...)
-	if _, err := tf(ctx, tfState, dir, args...); err != nil {
-		return fmt.Errorf("neon: releasing %d addresses from Terraform state failed: %w", len(addresses), err)
+	if job.Env.StateBucket == "" || job.Env.StateFile == "" || len(job.Addresses) == 0 || initialisedElsewhere(job.Dir) {
+		return job.release(ctx, out, tf)
+	}
+	if job.ReadErr != nil {
+		return fmt.Errorf("%w; nothing was released from Terraform state", job.ReadErr)
+	}
+	e := job.Env
+	if e.Env == "" {
+		e.Env = job.EnvName
+	}
+	return withStateLock(ctx, e, neonLockOperation, out, func(ctx context.Context) error {
+		_, now, err := readStateObjectNow(ctx, e)
+		if err != nil {
+			return fmt.Errorf("%w; nothing was released from Terraform state", err)
+		}
+		if now.Exists != job.Read.Exists || now.Serial != job.Read.Serial || now.Lineage != job.Read.Lineage {
+			return fmt.Errorf("%w: it was at serial %d and is now at serial %d. Nothing was released. Run it again",
+				errStateChanged, job.Read.Serial, now.Serial)
+		}
+		// Removing an address with -lock=false needs a backend that cannot
+		// change meanwhile: a private copy of the record of init.
+		if err := terraformUpgradeInitialisedBackend(job.Dir, e); err != nil {
+			return err
+		}
+		dataDir, err := terraformUpgradePushDataDir(job.Dir, e)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dataDir)
+		if err := job.release(withTerraformDataDir(ctx, dataDir), out, tf, "-lock=false"); err != nil {
+			return err
+		}
+
+		data, after, err := readStateObjectNow(ctx, e)
+		if err != nil {
+			return fmt.Errorf("the Neon objects were released, but the state could not be read afterwards: %w", err)
+		}
+		left, err := terraformStateAddresses(data)
+		if err != nil {
+			return fmt.Errorf("the Neon objects were released, but the state could not be read afterwards: %w", err)
+		}
+		if after.Lineage != now.Lineage {
+			return fmt.Errorf("%w: another state replaced it during the release", errStateChanged)
+		}
+		for _, a := range job.Addresses {
+			if left[a] {
+				return errors.Join(
+					fmt.Errorf("terraform state rm reported success, but %s is still in state", a),
+					job.forgetKept(job.Kept, left))
+			}
+		}
+		return nil
+	})
+}
+
+// release records the kept objects first, then removes the addresses from
+// state. A failed Kept write releases nothing, and a failed removal takes the
+// entries out of the Kept file again.
+func (j neonReleaseJob) release(ctx context.Context, out io.Writer, tf terraformRunner, flags ...string) error {
+	if j.Claim != nil {
+		if err := j.Claim(); err != nil {
+			return err
+		}
+	}
+	before, err := loadNeonKept(j.Root, j.EnvName)
+	if err == nil {
+		err = recordNeonKept(j.Root, j.EnvName, j.Kept)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; nothing was released from Terraform state", err)
+	}
+	if len(j.Addresses) > 0 {
+		args := append(append([]string{"state", "rm"}, flags...), j.Addresses...)
+		if _, err := tf(ctx, tfState, j.Dir, args...); err != nil {
+			err = fmt.Errorf("neon: releasing %d addresses from Terraform state failed: %w", len(j.Addresses), err)
+			return errors.Join(err, j.undoKept(ctx, tf, before))
+		}
+		fmt.Fprintln(out, "🔓 Released from Terraform state (nothing is deleted in Neon):")
+		for _, a := range j.Addresses {
+			fmt.Fprintf(out, "   %s\n", a)
+		}
+	}
+	for _, l := range neonKeptReport(j.Kept) {
+		fmt.Fprintln(out, l)
 	}
 	return nil
 }
 
-// neonRelease records kept first, then releases addresses. A failed Kept
-// write releases nothing.
-func neonRelease(ctx context.Context, out io.Writer, tf terraformRunner, projectRoot, env, dir string, kept []NeonKeptEntry, addresses []string) error {
-	if err := recordNeonKept(projectRoot, env, kept); err != nil {
-		return fmt.Errorf("%w; nothing was released from Terraform state", err)
+// undoKept takes the entries this release added to the Kept file out again,
+// for every object that is still in state. When state cannot be read they stay;
+// the next deploy or destroy checks them against state.
+func (j neonReleaseJob) undoKept(ctx context.Context, tf terraformRunner, before []NeonKeptEntry) error {
+	known := map[string]bool{}
+	for _, e := range before {
+		known[neonKeptKey(e)] = true
 	}
-	if err := neonStateRm(ctx, tf, dir, addresses); err != nil {
+	var added []NeonKeptEntry
+	for _, e := range j.Kept {
+		if !known[neonKeptKey(e)] {
+			added = append(added, e)
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	// The failure may be a cancelled context; this read has to run anyway.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terraformStateReadTimeout)
+	defer cancel()
+	list, err := tf(readCtx, tfState, j.Dir, "state", "list")
+	if err != nil {
+		return fmt.Errorf("the state could not be read afterwards, so the Kept list may name objects that Terraform still manages: %w", err)
+	}
+	inState := map[string]bool{}
+	for _, line := range strings.Split(string(list), "\n") {
+		inState[strings.TrimSpace(line)] = true
+	}
+	return j.forgetKept(added, inState)
+}
+
+// forgetKept removes from the Kept file those of entries whose object is among
+// the addresses in state.
+func (j neonReleaseJob) forgetKept(entries []NeonKeptEntry, inState map[string]bool) error {
+	drop := map[string]bool{}
+	for _, e := range entries {
+		if neonKeptInState(j.View, inState, e) {
+			drop[neonKeptKey(e)] = true
+		}
+	}
+	if len(drop) == 0 {
+		return nil
+	}
+	current, err := loadNeonKept(j.Root, j.EnvName)
+	if err != nil {
 		return err
 	}
-	if len(addresses) > 0 {
-		fmt.Fprintln(out, "🔓 Released from Terraform state (nothing is deleted in Neon):")
-		for _, a := range addresses {
-			fmt.Fprintf(out, "   %s\n", a)
+	var keep []NeonKeptEntry
+	for _, e := range current {
+		if !drop[neonKeptKey(e)] {
+			keep = append(keep, e)
 		}
 	}
-	if len(kept) > 0 {
-		for _, l := range neonKeptReport(kept) {
-			fmt.Fprintln(out, l)
-		}
+	return saveNeonKept(j.Root, j.EnvName, keep)
+}
+
+// neonRelease is a release without a state lock.
+func neonRelease(ctx context.Context, out io.Writer, tf terraformRunner, projectRoot, env, dir string, kept []NeonKeptEntry, addresses []string) error {
+	return releaseNeonObjects(ctx, out, tf, neonReleaseJob{Root: projectRoot, EnvName: env, Dir: dir, Kept: kept, Addresses: addresses})
+}
+
+// initialisedElsewhere reports a directory whose init recorded another kind of
+// backend than S3, as an override file makes it. meroku cannot lock that state;
+// Terraform does.
+func initialisedElsewhere(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, ".terraform", "terraform.tfstate"))
+	if err != nil {
+		return false
 	}
-	return nil
+	doc := parseSavedBackend(data)
+	return doc.found && doc.typ != "s3"
+}
+
+// readStateObjectNow reads e's state object with a time limit.
+func readStateObjectNow(ctx context.Context, e Env) ([]byte, stateVersionRead, error) {
+	ctx, cancel := context.WithTimeout(ctx, terraformStateReadTimeout)
+	defer cancel()
+	return readTerraformStateObject(ctx, e)
 }
 
 // neonProblemsError is the deploy-time rule failures as one error.
 func neonProblemsError(problems []string) error {
-	return fmt.Errorf("neon: stopped before anything was changed:\n  %s", strings.Join(problems, "\n  "))
+	return &neonProblemsFound{Problems: problems}
 }
 
 func neonSortedUnique(in []string) []string {
@@ -167,16 +331,9 @@ func neonSortedUnique(in []string) []string {
 // the env's AWS profile and region. Values are never read.
 func newNeonSSMLister(env Env) ssmLister {
 	return func(ctx context.Context, path string) ([]string, error) {
-		opts := []func(*config.LoadOptions) error{}
-		if env.AWSProfile != "" {
-			opts = append(opts, config.WithSharedConfigProfile(env.AWSProfile))
-		}
-		if env.Region != "" {
-			opts = append(opts, config.WithRegion(env.Region))
-		}
-		cfg, err := config.LoadDefaultConfig(ctx, opts...)
+		cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("loading the AWS config: %w", err)
+			return nil, err
 		}
 		client := ssm.NewFromConfig(cfg)
 		var names []string
@@ -238,6 +395,260 @@ func beginNeonRunSession(ctx context.Context, env Env, interactive bool) (*neonS
 // Deploy
 // ---------------------------------------------------------------------------
 
+// Phases of a Neon release: before the projects and databases are planned,
+// after they are applied, and before a destroy.
+const (
+	neonReleaseBeforeProjects = "before_projects"
+	neonReleaseAfterProjects  = "after_projects"
+	neonReleaseForDestroy     = "destroy"
+)
+
+// neonRun is what the parts of a Neon deploy or destroy work with.
+type neonRun struct {
+	Root    string // project root
+	EnvName string
+	Dir     string // env/<env>
+	Env     Env
+	API     neonAPI
+	TF      terraformRunner
+	Sess    *neonSession
+	// ListSSM lists the parameters a database_url could clash with. Nil skips
+	// that check.
+	ListSSM ssmLister
+	// StateEnv names the state in S3. Empty, a release leaves the locking to
+	// Terraform.
+	StateEnv Env
+}
+
+// neonDue is what one phase found in state and in Neon.
+type neonDue struct {
+	Release neonReleaseJob
+	State   NeonStateView
+	// Pre is empty after the projects, and Post is empty before them.
+	Pre, Post NeonResolution
+}
+
+// neonProblemsFound are the rules that stopped a Neon run before it changed
+// anything.
+type neonProblemsFound struct{ Problems []string }
+
+func (e *neonProblemsFound) Error() string {
+	return "neon: stopped before anything was changed:\n  " + strings.Join(e.Problems, "\n  ")
+}
+
+// due works out what phase has to release. It changes nothing in AWS, Neon or
+// state. From the Kept file it drops the entries whose object is in state.
+func (r neonRun) due(ctx context.Context, phase string) (neonDue, error) {
+	due := neonDue{Release: neonReleaseJob{Root: r.Root, EnvName: r.EnvName, Dir: r.Dir, Env: r.StateEnv}}
+	job := &due.Release
+	if r.StateEnv.StateBucket != "" && r.StateEnv.StateFile != "" && !initialisedElsewhere(r.Dir) {
+		// Read first: a change after this shows as another serial under the
+		// lock.
+		_, job.Read, job.ReadErr = readStateObjectNow(ctx, r.StateEnv)
+	}
+	st, err := readNeonState(ctx, r.TF, r.Dir)
+	if err != nil {
+		return due, err
+	}
+	due.State, job.View = st, st
+
+	resolve := func(env Env, listSSM ssmLister, phase neonPhase) (NeonResolution, error) {
+		res, err := resolveNeon(ctx, r.API, listSSM, env, st, phase)
+		if err == nil && len(res.Problems) > 0 {
+			err = &neonProblemsFound{Problems: res.Problems}
+		}
+		return res, err
+	}
+	switch phase {
+	case neonReleaseBeforeProjects:
+		if due.Pre, err = resolve(r.Env, r.ListSSM, neonPhasePre); err != nil {
+			return due, err
+		}
+	case neonReleaseAfterProjects:
+		if due.Post, err = resolve(r.Env, nil, neonPhasePost); err != nil {
+			return due, err
+		}
+	case neonReleaseForDestroy:
+		if neonSessionDegraded(r.Sess) {
+			job.Addresses = neonSortedUnique(neonReleaseSet(st, func(string) bool { return true }))
+			job.Kept = neonKeptAllCreated(st)
+			for _, alias := range neonSortedConnections(st) {
+				job.Kept = append(job.Kept, neonKeptRoles(st, st.Connections[alias], NeonProjectInfo{})...)
+			}
+			return due, nil
+		}
+		// The env as state knows it: no YAML is read.
+		env := Env{Project: r.Env.Project, Env: r.EnvName}
+		if due.Pre, err = resolve(env, nil, neonPhasePre); err != nil {
+			return due, err
+		}
+		if due.Post, err = resolve(env, nil, neonPhasePost); err != nil {
+			return due, err
+		}
+	default:
+		return due, fmt.Errorf("neon: there is no release phase %q", phase)
+	}
+	job.Addresses = neonSortedUnique(append(append([]string{}, due.Pre.Releases...), due.Post.Releases...))
+	job.Kept = append(append([]NeonKeptEntry{}, due.Pre.KeptAdd...), due.Post.KeptAdd...)
+	return due, nil
+}
+
+// pruneKept takes the entries out of the Kept file whose object is in state
+// again or was never released from it, and with an API those that are gone from
+// Neon or in use.
+func (r neonRun) pruneKept(ctx context.Context, st NeonStateView, api neonAPI) {
+	entries, err := loadNeonKept(r.Root, r.EnvName)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	pruned := neonKeptNotInState(st, st.Managed, entries)
+	if api != nil {
+		pruned = pruneNeonKept(ctx, api, &r.Env, pruned)
+	}
+	if len(pruned) == len(entries) {
+		return
+	}
+	if err := saveNeonKept(r.Root, r.EnvName, pruned); err != nil {
+		fmt.Printf("⚠️  %v\n", err)
+	}
+}
+
+// keepLeavingConnections writes the provider configuration of the connections
+// that left the YAML. Their objects stay in state until step 2 drops the
+// roles, and Terraform plans nothing, not even step 1's targeted plan, while
+// state holds objects whose provider configuration is gone.
+func (r neonRun) keepLeavingConnections(ctx context.Context, st NeonStateView, out io.Writer) (remove func(), err error) {
+	remove = func() { _ = removeNeonDeployFiles(r.Dir) }
+	leaving, err := neonLeavingConnections(r.Env, st)
+	if err != nil || len(leaving) == 0 {
+		return remove, err
+	}
+	mainTF, err := os.ReadFile(filepath.Join(r.Dir, "main.tf"))
+	if err != nil {
+		return remove, fmt.Errorf("neon: reading main.tf: %w", err)
+	}
+	if remove, err = writeNeonRetiredFiles(r.Dir, leaving, nil, mainTF); err != nil {
+		return remove, err
+	}
+	return remove, initIfLockIncompleteWith(ctx, r.Dir, out, r.TF)
+}
+
+// provideForDeploy gives the session the credentials of step 2 and writes the
+// files its plan needs.
+func (r neonRun) provideForDeploy(ctx context.Context, post NeonResolution, out io.Writer) (remove func(), err error) {
+	remove = func() { _ = removeNeonDeployFiles(r.Dir) }
+	creds, err := neonCredentialsJSON(post.Credentials)
+	if err != nil {
+		return remove, err
+	}
+	r.Sess.SetCredentials(creds)
+
+	mainTF, err := os.ReadFile(filepath.Join(r.Dir, "main.tf"))
+	if err != nil {
+		return remove, fmt.Errorf("neon: reading main.tf: %w", err)
+	}
+	if remove, err = writeNeonRetiredFiles(r.Dir, post.Retired, post.SSMExclude, mainTF); err != nil {
+		return remove, err
+	}
+	return remove, initIfLockIncompleteWith(ctx, r.Dir, out, r.TF)
+}
+
+// provideForDestroy writes the files for the connections main.tf does not have
+// and gives the session the credentials of every connection.
+func (r neonRun) provideForDestroy(ctx context.Context, post NeonResolution, out io.Writer) (remove func(), err error) {
+	remove = func() { _ = removeNeonDeployFiles(r.Dir) }
+	mainTF, err := os.ReadFile(filepath.Join(r.Dir, "main.tf"))
+	if err != nil {
+		return remove, fmt.Errorf("neon: reading main.tf: %w", err)
+	}
+	inMain := neonMainTFModules(mainTF)
+	var outside []NeonConnectionState
+	for _, c := range post.Retired {
+		if !inMain["neon_access_"+c.Alias] {
+			outside = append(outside, c)
+		}
+	}
+	if remove, err = writeNeonRetiredFiles(r.Dir, outside, nil, mainTF); err != nil {
+		return remove, err
+	}
+	if err := initIfLockIncompleteWith(ctx, r.Dir, out, r.TF); err != nil {
+		return remove, err
+	}
+	if neonSessionDegraded(r.Sess) {
+		return remove, nil
+	}
+	creds, err := neonCredentialsJSON(post.Credentials)
+	if err != nil {
+		return remove, err
+	}
+	r.Sess.SetCredentials(creds)
+	return remove, nil
+}
+
+// connections are the connections whose credentials post resolved, without the
+// credentials.
+func (r neonRun) connections(post NeonResolution) ([]NeonConnectionState, error) {
+	out := append([]NeonConnectionState(nil), post.Retired...)
+	d, err := neonDesiredFromEnv(r.Env)
+	if err != nil || d == nil {
+		return out, err
+	}
+	for _, alias := range neonSortedDesired(d) {
+		out = append(out, NeonConnectionState{Alias: alias, Database: d.connections[alias].Database,
+			ProjectID: post.ProjectID, BranchID: post.DefaultBranchID, AdminRole: d.neon.OwnerRole})
+	}
+	return out, nil
+}
+
+// useConnections gives the session the credentials of conns, asked from Neon
+// now.
+func (r neonRun) useConnections(ctx context.Context, conns []NeonConnectionState) error {
+	lk := newNeonLookups(r.API)
+	var probs neonProblems
+	creds := map[string]PGCredential{}
+	d, err := neonDesiredFromEnv(r.Env)
+	if err != nil {
+		return err
+	}
+	for _, c := range conns {
+		info, found, err := lk.project(ctx, c.ProjectID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			probs.add("V-N21", "neon.project_id", fmt.Sprintf("project %s does not exist in Neon, or this login cannot see it", c.ProjectID),
+				"check the Neon login")
+			continue
+		}
+		admin := c.AdminRole
+		if admin == "" {
+			admin = neonDefaultOwnerRole
+		}
+		version := strconv.Itoa(info.PGVersion)
+		if d != nil {
+			if _, ok := d.connections[c.Alias]; ok {
+				version = strconv.Itoa(neonPGVersion(d.neon))
+			}
+		}
+		cred, ok, err := neonCredential(ctx, lk, &probs, c.ProjectID, c.BranchID, admin, version)
+		if err != nil {
+			return err
+		}
+		if ok {
+			creds[c.Database] = cred
+		}
+	}
+	if probs.any() {
+		return &neonProblemsFound{Problems: probs.strings()}
+	}
+	data, err := neonCredentialsJSON(creds)
+	if err != nil {
+		return err
+	}
+	r.Sess.SetCredentials(data)
+	return nil
+}
+
 // prepareNeonForDeploy runs everything between init and step 2: the Kept
 // file is pruned, YAML, state and Neon are reconciled (pre), released
 // objects are recorded and released, step 1 runs, state is read again and
@@ -259,44 +670,29 @@ func prepareNeonForDeploy(ctx context.Context, target handoffTarget, api neonAPI
 		return result, fmt.Errorf("neon: removing old deploy-time files: %w", err)
 	}
 
-	st0, err := readNeonState(ctx, tf, envDir)
-	if err != nil {
-		return result, err
-	}
-
-	if entries, err := loadNeonKept(root, envName); err == nil && len(entries) > 0 {
-		pruned := pruneNeonKept(ctx, api, &env, entries)
-		if len(pruned) != len(entries) {
-			if err := saveNeonKept(root, envName, pruned); err != nil {
-				fmt.Printf("⚠️  %v\n", err)
-			}
+	run := neonRun{Root: root, EnvName: envName, Dir: envDir, Env: env, API: api, TF: tf, Sess: sess}
+	if !opts.NoAWS {
+		run.StateEnv = env
+		if run.ListSSM = opts.ListSSM; run.ListSSM == nil {
+			run.ListSSM = newNeonSSMLister(env)
 		}
 	}
+	p := &preparedEnv{Root: root, Name: envName, Dir: envDir, Env: env, out: os.Stdout, neon: &run}
 
-	listSSM := opts.ListSSM
-	if listSSM == nil && !opts.NoAWS {
-		listSSM = newNeonSSMLister(env)
-	}
-	if opts.NoAWS {
-		listSSM = nil
-	}
-
-	pre, err := resolveNeon(ctx, api, listSSM, env, st0, neonPhasePre)
+	before, err := run.due(ctx, neonReleaseBeforeProjects)
 	if err != nil {
 		return result, err
 	}
-	if len(pre.Problems) > 0 {
-		return result, neonProblemsError(pre.Problems)
-	}
+	run.pruneKept(ctx, before.State, api)
+	pre := before.Pre
 	for _, n := range pre.Notices {
 		fmt.Printf("ℹ️  %s\n", n)
 	}
 
-	releases := pre.Releases
 	if len(pre.OutOfBand) > 0 {
 		what := strings.Join(pre.OutOfBand, ", ")
 		if !opts.Interactive {
-			return result, fmt.Errorf("neon: %s was created by meroku but deleted outside it [V-N29]; run the deploy interactively to create it again (empty), or remove it from %s.yaml", what, envName)
+			return result, &neonDeletedOutsideError{Objects: pre.OutOfBand, EnvName: envName}
 		}
 		choice := neonAuthPrompt(
 			fmt.Sprintf("⚠️  %s was created by meroku but has been deleted outside it.", what),
@@ -304,33 +700,17 @@ func prepareNeonForDeploy(ctx context.Context, target handoffTarget, api neonAPI
 		if choice != 0 {
 			return result, errNeonStopped
 		}
-		releases = append(releases, pre.OutOfBandReleases...)
+		before.Release.Addresses = neonSortedUnique(append(before.Release.Addresses, pre.OutOfBandReleases...))
 	}
-	releases = neonSortedUnique(releases)
-	if err := neonRelease(ctx, os.Stdout, tf, root, envName, envDir, pre.KeptAdd, releases); err != nil {
+	releases := before.Release.Addresses
+	if err := applyStage(ctx, p, neonReleaseStage(neonReleaseBeforeProjects, before.Release), stageRunner{}); err != nil {
 		return result, err
 	}
 
-	// Connections that left the YAML keep objects in state until step 2 drops
-	// their roles, and Terraform plans nothing, not even step 1's targeted
-	// plan, while state holds objects whose provider configuration is gone.
-	leaving, err := neonLeavingConnections(env, st0)
+	remove, err := run.keepLeavingConnections(ctx, before.State, os.Stdout)
+	result.Cleanup = remove
 	if err != nil {
 		return result, err
-	}
-	if len(leaving) > 0 {
-		mainTF, err := os.ReadFile(filepath.Join(envDir, "main.tf"))
-		if err != nil {
-			return result, fmt.Errorf("neon: reading main.tf: %w", err)
-		}
-		remove, err := writeNeonRetiredFiles(envDir, leaving, nil, mainTF)
-		result.Cleanup = remove
-		if err != nil {
-			return result, err
-		}
-		if err := initIfLockIncompleteWith(ctx, envDir, os.Stdout, tf); err != nil {
-			return result, err
-		}
 	}
 
 	if targets := expectedNeonAddresses(env.Neon); len(targets) > 0 {
@@ -338,12 +718,16 @@ func prepareNeonForDeploy(ctx context.Context, target handoffTarget, api neonAPI
 		if step1 == nil {
 			step1 = runNeonStep1
 		}
-		outcome, err := step1(ctx, target, planStepOptions{
-			Targets:  targets,
-			PlanFile: neonStep1PlanFile,
-			Title:    neonStep1Title,
-			Dir:      envDir,
-		})
+		var outcome neonStep1Outcome
+		err := applyStage(ctx, p, stage{Name: stageNeonProjects, Targets: targets}, stageRunner{Terraform: func(ctx context.Context, o planOptions) (err error) {
+			outcome, err = step1(ctx, target, planStepOptions{
+				Targets:  o.Targets,
+				PlanFile: neonStep1PlanFile,
+				Title:    neonStep1Title,
+				Dir:      o.Dir,
+			})
+			return err
+		}})
 		if err != nil {
 			neonPrintStep1Stop(releases, pre.KeptAdd)
 			return result, err
@@ -358,43 +742,24 @@ func prepareNeonForDeploy(ctx context.Context, target handoffTarget, api neonAPI
 		}
 	}
 
-	st2, err := readNeonState(ctx, tf, envDir)
+	after, err := run.due(ctx, neonReleaseAfterProjects)
 	if err != nil {
 		return result, err
 	}
-	post, err := resolveNeon(ctx, api, nil, env, st2, neonPhasePost)
-	if err != nil {
-		return result, err
-	}
-	if len(post.Problems) > 0 {
-		return result, neonProblemsError(post.Problems)
-	}
+	post := after.Post
 	if len(post.Dropped) > 0 {
 		fmt.Println("ℹ️  The database of these Neon connections is gone; their roles are recorded as kept:")
 		for _, c := range post.Dropped {
 			fmt.Printf("   %s (%s)\n", neonAccessModuleAddress(c.Alias), c.Database)
 		}
 	}
-	if err := neonRelease(ctx, os.Stdout, tf, root, envName, envDir, post.KeptAdd, neonSortedUnique(post.Releases)); err != nil {
+	if err := applyStage(ctx, p, neonReleaseStage(neonReleaseAfterProjects, after.Release), stageRunner{}); err != nil {
 		return result, err
 	}
 
-	creds, err := neonCredentialsJSON(post.Credentials)
-	if err != nil {
-		return result, err
-	}
-	sess.SetCredentials(creds)
-
-	mainTF, err := os.ReadFile(filepath.Join(envDir, "main.tf"))
-	if err != nil {
-		return result, fmt.Errorf("neon: reading main.tf: %w", err)
-	}
-	remove, err := writeNeonRetiredFiles(envDir, post.Retired, post.SSMExclude, mainTF)
+	remove, err = run.provideForDeploy(ctx, post, os.Stdout)
 	result.Cleanup = remove
 	if err != nil {
-		return result, err
-	}
-	if err := initIfLockIncompleteWith(ctx, envDir, os.Stdout, tf); err != nil {
 		return result, err
 	}
 
@@ -419,6 +784,18 @@ func prepareNeonForDeploy(ctx context.Context, target handoffTarget, api neonAPI
 		result.Kept = neonKeptReport(entries)
 	}
 	return result, nil
+}
+
+// neonDeletedOutsideError is a deploy that would have to create an object again
+// that somebody deleted, with nobody there to agree to it.
+type neonDeletedOutsideError struct {
+	Objects []string
+	EnvName string
+}
+
+func (e *neonDeletedOutsideError) Error() string {
+	return fmt.Sprintf("neon: %s was created by meroku but deleted outside it [V-N29]; run the deploy interactively to create it again (empty), or remove it from %s.yaml",
+		strings.Join(e.Objects, ", "), e.EnvName)
 }
 
 // neonPrintStep1Stop says what had already been released when step 1 did not
@@ -515,82 +892,25 @@ func neonDestroyPrep(ctx context.Context, out io.Writer, target handoffTarget, t
 	if sess == nil {
 		return nil, cleanup, errNeonSessionRequired
 	}
-	degraded := neonSessionDegraded(sess)
-	if !degraded && api == nil {
+	if !neonSessionDegraded(sess) && api == nil {
 		return nil, cleanup, errors.New("neon: the destroy needs a Neon login")
 	}
 
 	if err := removeNeonDeployFiles(envDir); err != nil {
 		return nil, cleanup, fmt.Errorf("neon: removing old deploy-time files: %w", err)
 	}
-	st, err := readNeonState(ctx, tf, envDir)
+	run := neonRun{Root: root, EnvName: envName, Dir: envDir, Env: target.Env, API: api, TF: tf, Sess: sess, StateEnv: target.Env}
+	p := &preparedEnv{Root: root, Name: envName, Dir: envDir, Env: target.Env, out: out, neon: &run}
+	due, err := run.due(ctx, neonReleaseForDestroy)
 	if err != nil {
 		return nil, cleanup, err
 	}
-	// The env as state knows it: no YAML is read.
-	env := Env{Project: target.Env.Project, Env: envName}
-
-	var keptAdd []NeonKeptEntry
-	var releases []string
-	var retired []NeonConnectionState
-	creds := map[string]PGCredential{}
-
-	if degraded {
-		releases = neonReleaseSet(st, func(string) bool { return true })
-		keptAdd = neonKeptAllCreated(st)
-		for _, alias := range neonSortedConnections(st) {
-			keptAdd = append(keptAdd, neonKeptRoles(st, st.Connections[alias], NeonProjectInfo{})...)
-		}
-	} else {
-		pre, err := resolveNeon(ctx, api, nil, env, st, neonPhasePre)
-		if err != nil {
-			return nil, cleanup, err
-		}
-		if len(pre.Problems) > 0 {
-			return nil, cleanup, neonProblemsError(pre.Problems)
-		}
-		post, err := resolveNeon(ctx, api, nil, env, st, neonPhasePost)
-		if err != nil {
-			return nil, cleanup, err
-		}
-		if len(post.Problems) > 0 {
-			return nil, cleanup, neonProblemsError(post.Problems)
-		}
-		releases = append(append(releases, pre.Releases...), post.Releases...)
-		keptAdd = append(append(keptAdd, pre.KeptAdd...), post.KeptAdd...)
-		retired = post.Retired
-		creds = post.Credentials
-	}
-
-	if err := neonRelease(ctx, out, tf, root, envName, envDir, keptAdd, neonSortedUnique(releases)); err != nil {
+	run.pruneKept(ctx, due.State, nil)
+	if err := applyStage(ctx, p, neonReleaseStage(neonReleaseForDestroy, due.Release), stageRunner{}); err != nil {
 		return nil, cleanup, err
 	}
-
-	mainTF, err := os.ReadFile(filepath.Join(envDir, "main.tf"))
-	if err != nil {
-		return nil, cleanup, fmt.Errorf("neon: reading main.tf: %w", err)
-	}
-	inMain := neonMainTFModules(mainTF)
-	var outside []NeonConnectionState
-	for _, c := range retired {
-		if !inMain["neon_access_"+c.Alias] {
-			outside = append(outside, c)
-		}
-	}
-	remove, err := writeNeonRetiredFiles(envDir, outside, nil, mainTF)
-	cleanup = remove
-	if err != nil {
+	if cleanup, err = run.provideForDestroy(ctx, due.Post, out); err != nil {
 		return nil, cleanup, err
-	}
-	if err := initIfLockIncompleteWith(ctx, envDir, out, tf); err != nil {
-		return nil, cleanup, err
-	}
-	if !degraded {
-		json, err := neonCredentialsJSON(creds)
-		if err != nil {
-			return nil, cleanup, err
-		}
-		sess.SetCredentials(json)
 	}
 
 	entries, err := loadNeonKept(root, envName)
@@ -754,22 +1074,8 @@ func neonTargetForDir(dir string) handoffTarget {
 	envName := filepath.Base(abs)
 	root := filepath.Dir(filepath.Dir(abs))
 	t := handoffTarget{ProjectRoot: root, EnvName: envName}
-	for _, rel := range envFileSearchPaths(envName) {
-		path := filepath.Join(root, rel)
-		if !strings.HasPrefix(filepath.Clean(path), filepath.Clean(root)) {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var e Env
-		if err := yaml.Unmarshal(data, &e); err != nil {
-			t.EnvLoadError = fmt.Sprintf("parsing %s: %v", path, err)
-		}
-		t.Env = e
-		return t
+	if t.Env, err = loadEnvOfRoot(root, envName); err != nil {
+		t.EnvLoadError = err.Error()
 	}
-	t.EnvLoadError = fmt.Sprintf("no %s.yaml found under %s", envName, root)
 	return t
 }

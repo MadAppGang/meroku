@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 )
 
@@ -167,10 +166,20 @@ func expectedZoneName(e Env) string {
 	return envZoneName(e.Env, e.Domain.DomainName, e.Domain.RootZoneID, e.Domain.AddEnvDomainPrefix)
 }
 
+// route53Config is the configuration for Route53 with a profile's identity.
+// Route53 is one service for all regions, so a profile without a region works.
+func route53Config(ctx context.Context, profile string) (aws.Config, error) {
+	cfg, err := terraformAWSIdentityFor(Env{AWSProfile: profile}).loadConfig(ctx)
+	if err == nil && cfg.Region == "" {
+		cfg.Region = "us-east-1"
+	}
+	return cfg, err
+}
+
 // findHostedZoneByName looks up a public hosted zone by exact name in the
 // account reachable through profile. Returns an empty zoneID when absent.
 func findHostedZoneByName(ctx context.Context, profile, zoneName string) (zoneID string, nameservers []string, err error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithSharedConfigProfile(profile))
+	cfg, err := route53Config(ctx, profile)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to load AWS config for profile %q: %w", profile, err)
 	}

@@ -97,6 +97,9 @@ type fakeTerraformCall struct {
 	PID    int
 	Env    []string
 	Values map[string]string
+	// Files has the content each of the scenario's log_files had when the run
+	// started.
+	Files map[string]string
 }
 
 // newFakeTerraform puts the fake terraform first on PATH for the length of the

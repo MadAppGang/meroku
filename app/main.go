@@ -122,6 +122,12 @@ func main() {
 		os.Exit(0)
 	}
 
+	// The worker process of a run. It has no terminal, so nothing that draws,
+	// asks or opens a window may come before it.
+	if flag.Arg(0) == runCommand {
+		os.Exit(handleRunCommand(flag.Args()[1:]))
+	}
+
 	// Resolve light/dark theme before anything renders and before any Bubble
 	// Tea program owns stdin — the probe does a raw-mode read on stdin.
 	applyTheme()

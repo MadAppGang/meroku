@@ -264,6 +264,8 @@ type modernPlanModel struct {
 	// noReplace hides [r]: no resource can be marked and no -replace apply
 	// runs. Set in every Neon dir.
 	noReplace bool
+	// beforeApply is planTUIOptions.BeforeApply.
+	beforeApply func() error
 	// title, when set, is shown above the plan summary.
 	title string
 	// applied is set when an apply finished without errors.
@@ -276,6 +278,9 @@ type planTUIOptions struct {
 	Targets      []string
 	AllowReplace bool
 	Title        string
+	// BeforeApply runs before Terraform starts to apply. Its error is shown
+	// on the screen and nothing is applied.
+	BeforeApply func() error
 }
 
 // planTUIResult is what the plan screen did.
@@ -1388,7 +1393,7 @@ func (m *modernPlanModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			// Smart clear: Only clear screen when operation count changes
 			// This prevents flickering while still clearing on layout changes
-			currentOpsCount := len(m.applyState.currentOps)
+			currentOpsCount := m.applyState.runningOpsCount()
 			if currentOpsCount != m.applyState.prevOpsCount {
 				// Operation count changed - clear screen to prevent ghosting
 				m.applyState.prevOpsCount = currentOpsCount
@@ -4393,7 +4398,7 @@ func (m *modernPlanModel) renderApplyView() string {
 		fmt.Fprintf(debugFile, "  currentOpHeight: %d\n", m.applyState.currentOpHeight)
 		fmt.Fprintf(debugFile, "  columnsHeight: %d\n", m.applyState.columnsHeight)
 		fmt.Fprintf(debugFile, "  logsHeight: %d\n", m.applyState.logsHeight)
-		fmt.Fprintf(debugFile, "  Current ops count: %d\n", len(m.applyState.currentOps))
+		fmt.Fprintf(debugFile, "  Current ops count: %d\n", m.applyState.runningOpsCount())
 		debugFile.Close()
 	}
 
@@ -4559,24 +4564,13 @@ func (m *modernPlanModel) renderApplyOverallProgress() string {
 }
 
 func (m *modernPlanModel) renderApplyCurrentOperation() string {
-	// Thread-safe read of all currentOps
-	m.applyState.mu.Lock()
-	currentOps := make([]*currentOperation, 0, len(m.applyState.currentOps))
-	for _, op := range m.applyState.currentOps {
-		currentOps = append(currentOps, op)
-	}
-	m.applyState.mu.Unlock()
+	currentOps := m.applyState.runningOps()
 
 	// DEBUG
 	if debugFile, err := tuiDebugLog("render_debug.log"); err == nil {
 		fmt.Fprintf(debugFile, "  [renderApplyCurrentOperation] currentOps count: %d\n", len(currentOps))
 		debugFile.Close()
 	}
-
-	// Sort by resource address to maintain stable display order
-	sort.Slice(currentOps, func(i, j int) bool {
-		return currentOps[i].Address < currentOps[j].Address
-	})
 
 	// Use FIXED height from configuration to prevent rendering artifacts
 	// when operation count changes
@@ -5263,17 +5257,7 @@ func (m *modernPlanModel) renderApplyDetailsView(header, elapsed string) string 
 	content.WriteString(titleStyle.Render("📋 Apply Details") + "\n\n")
 
 	// Show current operations if any
-	m.applyState.mu.Lock()
-	currentOps := make([]*currentOperation, 0, len(m.applyState.currentOps))
-	for _, op := range m.applyState.currentOps {
-		currentOps = append(currentOps, op)
-	}
-	m.applyState.mu.Unlock()
-
-	// Sort by resource address to maintain stable display order
-	sort.Slice(currentOps, func(i, j int) bool {
-		return currentOps[i].Address < currentOps[j].Address
-	})
+	currentOps := m.applyState.runningOps()
 
 	if len(currentOps) > 0 {
 		content.WriteString(titleStyle.Render(fmt.Sprintf("Current Operations (%d)", len(currentOps))) + "\n")
@@ -5463,6 +5447,7 @@ func showModernTerraformPlanTUIWithOptions(planJSON string, target handoffTarget
 	m.planFile = opts.PlanFile
 	m.noReplace = !opts.AllowReplace
 	m.title = opts.Title
+	m.beforeApply = opts.BeforeApply
 	result, err := runModernPlanProgram(m)
 	return result, err
 }

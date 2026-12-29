@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -989,6 +988,42 @@ type terraformStateFile struct {
 	} `json:"resources"`
 }
 
+// terraformStateAddresses are the addresses of every instance in a state, as
+// terraform state list prints them. No state has none.
+func terraformStateAddresses(data []byte) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(data) == 0 {
+		return out, nil
+	}
+	var f terraformStateFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+	}
+	for _, r := range f.Resources {
+		address := r.Type + "." + r.Name
+		if r.Mode == "data" {
+			address = "data." + address
+		}
+		if r.Module != "" {
+			address = r.Module + "." + address
+		}
+		for _, raw := range r.Instances {
+			var inst struct {
+				IndexKey json.RawMessage `json:"index_key"`
+			}
+			if err := json.Unmarshal(raw, &inst); err != nil {
+				return nil, fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+			}
+			if key := string(inst.IndexKey); key != "" && key != "null" {
+				out[address+"["+key+"]"] = true
+				continue
+			}
+			out[address] = true
+		}
+	}
+	return out, nil
+}
+
 // summarizeTerraformState counts what a state tracks.
 //
 // It counts instances, not resource blocks, so the number matches what
@@ -1039,7 +1074,7 @@ func summarizeTerraformState(data []byte) (remoteStateSummary, error) {
 //
 // Read-only by construction: a single GetObject, no writes, no locks.
 func lookupRemoteStateFromS3(ctx context.Context, env Env) (remoteStateSummary, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(env.Region))
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
 		return remoteStateSummary{}, fmt.Errorf("failed to load AWS configuration: %w", err)
 	}

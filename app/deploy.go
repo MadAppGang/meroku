@@ -75,6 +75,11 @@ func runCommandToDeploy(env string) error {
 		return stepErr("setup", fmt.Errorf("getting the current working directory: %w", err))
 	}
 	defer os.Chdir(wd)
+	endOperation, err := beginEnvOperation(wd, env)
+	if err != nil {
+		return stepErr("lock", err)
+	}
+	defer endOperation()
 	// State reads are shared within this deploy only: the apply below can
 	// change what state holds without changing the lock file.
 	resetNeonStateCache()
@@ -96,11 +101,16 @@ func runCommandToDeploy(env string) error {
 	// below.
 	ctx := context.Background()
 
+	// What the account needs in place of the YAML's values, from the moment it
+	// is known. The YAML gets it when the apply starts.
+	var overrides renderOverrides
+	generate := func() error { return applyTemplateWith(env, overrides) }
+
 	// The render reads the events state with the YAML's profile. A session
 	// that expired is refreshed by the pre-flight, so a render refused only
 	// for an unreadable state is retried once after it.
 	preflightDone := false
-	if err := applyTemplate(env); err != nil {
+	if err := generate(); err != nil {
 		if !errors.Is(err, errEventsStateUnreadable) {
 			return stepErr("generate", err)
 		}
@@ -120,7 +130,7 @@ func runCommandToDeploy(env string) error {
 		} else {
 			preflightDone = true
 		}
-		if err := applyTemplate(env); err != nil {
+		if err := generate(); err != nil {
 			return stepErr("generate", err)
 		}
 	}
@@ -170,12 +180,8 @@ func runCommandToDeploy(env string) error {
 		if neonSess != nil || !neonStateMayExist(envDir) {
 			return nil
 		}
-		res, err := ensureTerraformForEnv(ctx, terraformRefForEnv(e), os.Stdout)
-		if err != nil {
-			return stepErr("neon", &terraformStepError{Err: err})
-		}
-		if err := checkTerraformFloor(res.Need.Version, terraformFloorNeon, res.EnvName); err != nil {
-			return stepErr("neon", fmt.Errorf("this env has Neon resources in its Terraform state: %w", &terraformStepError{Err: err}))
+		if err := checkNeonTerraform(ctx, e, os.Stdout); err != nil {
+			return stepErr("neon", err)
 		}
 		sess, clear, err := beginNeonRunSession(ctx, e, interactiveTerminal())
 		if err != nil {
@@ -201,8 +207,9 @@ func runCommandToDeploy(env string) error {
 			"narrow workload.github_oidc_subjects so the two projects do not overlap, then run the deploy again"))
 	}
 	if oidc.Regenerate {
-		// The config changed, so the generated terraform is now stale.
-		if err := applyTemplate(env); err != nil {
+		// The generated terraform still has the YAML's value.
+		overrides = oidc.overrides()
+		if err := generate(); err != nil {
 			return stepErr("generate", err)
 		}
 	}
@@ -254,7 +261,7 @@ func runCommandToDeploy(env string) error {
 			}
 			if changed {
 				// The config changed, so the generated terraform is now stale.
-				if err := applyTemplate(env); err != nil {
+				if err := generate(); err != nil {
 					return stepErr("generate", err)
 				}
 			}
@@ -302,7 +309,7 @@ func runCommandToDeploy(env string) error {
 			if _, err := applyDNSOutcome(env, &e, outcome); err != nil {
 				return stepErr("dns", err)
 			}
-			if err := applyTemplate(env); err != nil {
+			if err := generate(); err != nil {
 				return stepErr("generate", err)
 			}
 			if err := os.Chdir(filepath.Join("env", env)); err != nil {
@@ -326,8 +333,35 @@ func runCommandToDeploy(env string) error {
 	// handoff on a failed plan or apply reads both from here, never from the
 	// working directory or $AWS_PROFILE.
 	target := handoffTarget{ProjectRoot: wd, EnvName: env, Env: e}
+
+	// deployMain plans, shows and applies everything that is left. The provider
+	// setting is written first, once a person has chosen to apply, and is
+	// reported when the screen has closed.
+	deployMain := func(opts applyRunOptions) error {
+		recorded := ""
+		if oidc.Regenerate {
+			opts.BeforeApply = func() error {
+				backup, err := recordGithubOIDCCreateProvider(wd, env, oidc.CreateProvider)
+				if err != nil {
+					return fmt.Errorf("could not write github_oidc_create_provider to %s.yaml, so nothing was applied: %w", env, err)
+				}
+				if backup != "" {
+					recorded = fmt.Sprintf("✏️  Set github_oidc_create_provider: %t in %s.yaml (backup: %s)", oidc.CreateProvider, env, backup)
+				}
+				return nil
+			}
+		}
+		p := &preparedEnv{Root: wd, Name: env, Dir: envDir, Env: e, out: os.Stdout}
+		err := applyStage(ctx, p, stage{Name: stageMain, Targets: opts.Targets}, stageRunner{Terraform: func(context.Context, planOptions) error {
+			return runTerraformApplyWithOptions(target, opts)
+		}})
+		if recorded != "" {
+			fmt.Println(recorded)
+		}
+		return err
+	}
 	if neonSess == nil {
-		return runTerraformApply(target)
+		return deployMain(applyRunOptions{})
 	}
 
 	// Neon: releases, step 1, credentials and deploy-time files, then step 2.
@@ -343,7 +377,7 @@ func runCommandToDeploy(env string) error {
 	}
 	// A failed step 2 skips the Kept report: the next deploy prints it before
 	// anything else runs.
-	if err := runTerraformApplyWithOptions(target, applyRunOptions{Targets: res.Step2Targets, Title: res.Step2Title}); err != nil {
+	if err := deployMain(applyRunOptions{Targets: res.Step2Targets, Title: res.Step2Title}); err != nil {
 		return err
 	}
 	printNeonKeptReport(wd, env)
@@ -534,7 +568,10 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 // failure instead of exiting, so the interactive deploy can offer the Claude
 // Code handoff and `meroku generate` can exit 1. A YAML that does not load or
 // migrate is tagged as the "migration" step.
-func applyTemplate(env string) error {
+func applyTemplate(env string) error { return applyTemplateWith(env, renderOverrides{}) }
+
+// applyTemplateWith is applyTemplate with values that replace the YAML's.
+func applyTemplateWith(env string, overrides renderOverrides) error {
 	// Before anything is migrated or rendered: an infrastructure/ older than
 	// this binary drops new settings silently. See checkInfrastructureVersion.
 	if err := checkInfrastructureVersion(); err != nil {
@@ -603,7 +640,7 @@ func applyTemplate(env string) error {
 	for _, w := range customPreWarnings() {
 		fmt.Printf("⚠️  %s\n", w)
 	}
-	result, err := renderEnv(".", env, envMap, renderOverrides{})
+	result, err := renderEnv(".", env, envMap, overrides)
 	if err != nil {
 		return err
 	}

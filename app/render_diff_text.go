@@ -33,19 +33,15 @@ func renderDiffToText(planFile string) error {
 	replaceCount := 0
 
 	for _, change := range plan.ResourceChanges {
-		if len(change.Change.Actions) == 2 &&
-			change.Change.Actions[0] == "delete" &&
-			change.Change.Actions[1] == "create" {
+		switch classifyActions(change.Change.Actions) {
+		case planReplace:
 			replaceCount++
-		} else if len(change.Change.Actions) > 0 {
-			switch change.Change.Actions[0] {
-			case "create":
-				createCount++
-			case "update":
-				updateCount++
-			case "delete":
-				deleteCount++
-			}
+		case planCreate:
+			createCount++
+		case planUpdate:
+			updateCount++
+		case planDelete:
+			deleteCount++
 		}
 	}
 
@@ -56,8 +52,7 @@ func renderDiffToText(planFile string) error {
 	// Group by provider
 	providerMap := make(map[string][]ResourceChange)
 	for _, change := range plan.ResourceChanges {
-		if len(change.Change.Actions) == 0 ||
-			(len(change.Change.Actions) == 1 && (change.Change.Actions[0] == "no-op" || change.Change.Actions[0] == "read")) {
+		if classifyActions(change.Change.Actions) == planNone {
 			continue
 		}
 
@@ -67,15 +62,7 @@ func renderDiffToText(planFile string) error {
 			provider = strings.Split(provider, "/")[1]
 		}
 
-		// Handle replacements - show both delete and create
-		if len(change.Change.Actions) == 2 &&
-			change.Change.Actions[0] == "delete" &&
-			change.Change.Actions[1] == "create" {
-			// Add as replacement
-			providerMap[provider] = append(providerMap[provider], change)
-		} else {
-			providerMap[provider] = append(providerMap[provider], change)
-		}
+		providerMap[provider] = append(providerMap[provider], change)
 	}
 
 	// Display changes by provider
@@ -85,26 +72,22 @@ func renderDiffToText(planFile string) error {
 		for _, change := range changes {
 			// Determine action and icon
 			var action, icon string
-			if len(change.Change.Actions) == 2 &&
-				change.Change.Actions[0] == "delete" &&
-				change.Change.Actions[1] == "create" {
+			switch classifyActions(change.Change.Actions) {
+			case planReplace:
 				action = "REPLACE"
 				icon = "🔄"
-			} else {
-				switch change.Change.Actions[0] {
-				case "create":
-					action = "CREATE"
-					icon = "✅"
-				case "update":
-					action = "UPDATE"
-					icon = "📝"
-				case "delete":
-					action = "DELETE"
-					icon = "❌"
-				default:
-					action = strings.ToUpper(change.Change.Actions[0])
-					icon = "•"
-				}
+			case planCreate:
+				action = "CREATE"
+				icon = "✅"
+			case planUpdate:
+				action = "UPDATE"
+				icon = "📝"
+			case planDelete:
+				action = "DELETE"
+				icon = "❌"
+			default:
+				action = strings.ToUpper(change.Change.Actions[0])
+				icon = "•"
 			}
 
 			fmt.Printf("%s %s: %s (%s)\n", icon, action, change.Address, change.Type)

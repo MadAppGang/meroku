@@ -173,8 +173,8 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 	lock, h := report.Lock, report.Holder
 	switch {
 	case h.Meroku && h.Liveness == lockAlive:
-		return fmt.Errorf("%s's state is locked by a meroku terraform upgrade still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
-			e.Env, h.PID, lock.Created)
+		return fmt.Errorf("%s's state is locked by a %s still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
+			e.Env, merokuLockName(lock), h.PID, lock.Created)
 	case h.Meroku && h.Liveness != lockDead:
 		return errors.New(merokuLockUnknownText(e.Env, lock))
 	case h.Liveness == lockAlive && h.PID != 0:
@@ -214,7 +214,7 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 // "a terraform <operation>".
 func lockRunName(l stateLock) string {
 	if isMerokuLock(l) {
-		return "a " + merokuLockOperation
+		return "a " + merokuLockName(l)
 	}
 	return "a terraform " + lockOperation(l)
 }

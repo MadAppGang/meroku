@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,25 @@ type applyState struct {
 	columnsHeight      int
 	logsHeight         int
 	footerHeight       int
+}
+
+// runningOps are copies of the operations in progress, sorted by address. The
+// apply changes the originals while the screen is drawn.
+func (s *applyState) runningOps() []currentOperation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ops := make([]currentOperation, 0, len(s.currentOps))
+	for _, op := range s.currentOps {
+		ops = append(ops, *op)
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].Address < ops[j].Address })
+	return ops
+}
+
+func (s *applyState) runningOpsCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.currentOps)
 }
 
 type completedResource struct {
@@ -536,6 +556,12 @@ func (m *modernPlanModel) startTerraformApply() tea.Cmd {
 		// A Neon token must outlive the apply.
 		if err := ensureActiveNeonSessionFresh(runCtx, io.Discard); err != nil {
 			return applyErrorMsg{err: err}
+		}
+
+		if m.beforeApply != nil {
+			if err := m.beforeApply(); err != nil {
+				return applyErrorMsg{err: err}
+			}
 		}
 
 		// Log the command being executed if there are replacements

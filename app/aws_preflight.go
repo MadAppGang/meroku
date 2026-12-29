@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -71,7 +70,7 @@ Recovery steps:
 	}
 
 	// Step 4: Validate AWS credentials work
-	if err := validateAWSCredentials(env.Region); err != nil {
+	if err := validateAWSCredentials(env); err != nil {
 		return fmt.Errorf(`❌ AWS credentials validation failed: %v
 
 Recovery steps:
@@ -197,15 +196,15 @@ Recovery steps:
 }
 
 // validateAWSCredentials checks if AWS credentials are valid and working
-func validateAWSCredentials(region string) error {
-	return validateAWSCredentialsWithRetry(region, false)
+func validateAWSCredentials(env Env) error {
+	return validateAWSCredentialsWithRetry(env, false)
 }
 
-func validateAWSCredentialsWithRetry(region string, isRetry bool) error {
+func validateAWSCredentialsWithRetry(env Env, isRetry bool) error {
 	ctx := context.Background()
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to load AWS configuration: %v", err)
+		return err
 	}
 
 	// Use STS GetCallerIdentity to validate credentials
@@ -220,7 +219,7 @@ func validateAWSCredentialsWithRetry(region string, isRetry bool) error {
 				return fmt.Errorf("SSO token refresh failed: %v", err)
 			}
 			// Retry once after SSO refresh
-			return validateAWSCredentialsWithRetry(region, true)
+			return validateAWSCredentialsWithRetry(env, true)
 		}
 		return fmt.Errorf("failed to validate credentials: %v", err)
 	}
@@ -637,7 +636,7 @@ func runComputePoolPreflight(ctx context.Context, env Env) {
 	ctx, cancel := context.WithTimeout(ctx, computePreflightTimeout)
 	defer cancel()
 
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(env.Region))
+	cfg, err := terraformAWSIdentityFor(env).loadConfig(ctx)
 	if err != nil {
 		// Not reachable in the normal flow — step 4 already validated
 		// credentials — but a diagnostic that cannot load a config must say so

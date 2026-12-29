@@ -9,34 +9,22 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/smithy-go"
 	"github.com/charmbracelet/huh"
 	"gopkg.in/yaml.v2"
 
 	"madappgang.com/meroku/tfinstall"
 )
-
-// terraformUpgradeLockReleaseTimeout bounds the release of the upgrade's own
-// lock, which runs after errors, signals and a cancelled context too.
-const terraformUpgradeLockReleaseTimeout = 15 * time.Second
 
 // terraformUpgradeExitUnconfirmed is the exit code of an upgrade whose push
 // was started and whose result is not a verified success.
@@ -45,10 +33,6 @@ const terraformUpgradeExitUnconfirmed = 3
 // errTerraformUpgradeNotConfirmed is an upgrade answered No, or run without
 // a terminal and without --yes.
 var errTerraformUpgradeNotConfirmed = errors.New("meroku terraform upgrade was not confirmed")
-
-// errStateLockExists is a conditional create of the lock object that found
-// one already there.
-var errStateLockExists = errors.New("a state lock exists")
 
 // terraformUpgradeRefusedReason says where an upgrade stopped before its push.
 type terraformUpgradeRefusedReason string
@@ -248,91 +232,6 @@ var gitBackupIgnored = func(root, p string) (checked, ignored bool) {
 	return true, exec.Command("git", "-C", root, "check-ignore", "-q", p).Run() == nil
 }
 
-// stateLockWriter creates the lock object at stateLockKey(e) only when none
-// exists (PutObject with If-None-Match: *) and returns its ETag. An object
-// already there is errStateLockExists. A variable so tests can replace it.
-var stateLockWriter = func(ctx context.Context, e Env, body []byte) (string, error) {
-	client, err := stateBucketClient(ctx, e)
-	if err != nil {
-		return "", err
-	}
-	out, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(e.StateBucket),
-		Key:         aws.String(stateLockKey(e)),
-		Body:        bytes.NewReader(body),
-		ContentType: aws.String("application/json"),
-		IfNoneMatch: aws.String("*"),
-	})
-	if err != nil {
-		return "", classifyLockCreateError(err)
-	}
-	return aws.ToString(out.ETag), nil
-}
-
-// classifyLockCreateError maps a conditional create's refusal (412, or 409
-// for a concurrent attempt) to errStateLockExists.
-func classifyLockCreateError(err error) error {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
-		switch apiErr.ErrorCode() {
-		case "PreconditionFailed", "ConditionalRequestConflict":
-			return errStateLockExists
-		}
-	}
-	var respErr *awshttp.ResponseError
-	if errors.As(err, &respErr) {
-		switch respErr.HTTPStatusCode() {
-		case 409, 412:
-			return errStateLockExists
-		}
-	}
-	return err
-}
-
-// terraformUpgradeLockDocument is the lock document meroku writes: the seven
-// fields Terraform writes, in its order.
-type terraformUpgradeLockDocument struct {
-	ID        string
-	Operation string
-	Info      string
-	Who       string
-	Version   string
-	Created   string
-	Path      string
-}
-
-// newLockID is a random (version 4) UUID, as Terraform's lock IDs are.
-func newLockID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("meroku-%d-%d", os.Getpid(), time.Now().UnixNano())
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-func newTerraformUpgradeLock(target, path string) terraformUpgradeLockDocument {
-	host, _ := os.Hostname()
-	exe := "meroku"
-	if p, err := os.Executable(); err == nil {
-		exe = filepath.Base(p)
-	}
-	name := os.Getenv("USER")
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		name = u.Username
-	}
-	return terraformUpgradeLockDocument{
-		ID:        newLockID(),
-		Operation: merokuLockOperation,
-		Info:      merokuLockInfo(os.Getpid(), host, exe),
-		Who:       name + "@" + host,
-		Version:   target,
-		Created:   time.Now().UTC().Format(time.RFC3339Nano),
-		Path:      path,
-	}
-}
-
 // readTerraformStateObject reads e's state object and decodes it as
 // readTerraformStateVersion does, returning the bytes too.
 func readTerraformStateObject(ctx context.Context, e Env) ([]byte, stateVersionRead, error) {
@@ -419,44 +318,6 @@ func terraformAgreementBothDocuments(envDir string, e Env, allowReconfigure bool
 		return err
 	}
 	return nil
-}
-
-// terraformUpgradeLockReadTimeout bounds a read of the lock object outside
-// the locked sequence.
-const terraformUpgradeLockReadTimeout = 30 * time.Second
-
-// terraformUpgradeReadLock reads the lock object with a bounded context.
-func terraformUpgradeReadLock(ctx context.Context, e Env) (stateLock, bool, error) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terraformUpgradeLockReadTimeout)
-	defer cancel()
-	return stateLockReader(readCtx, e)
-}
-
-// terraformUpgradeRemoveAmbiguousLock handles a lock create whose answer
-// leaves open whether this attempt's object was stored: an error other than
-// "a lock exists", or "a lock exists" after an SDK retry of a request S3 had
-// already stored. If the object at the key carries this attempt's ID, it is
-// removed conditionally on the object just read. It returns the lock found
-// (when it is another's), whether it was this attempt's, and a line to
-// print when the lock may be left. hint is the manual removal command.
-func terraformUpgradeRemoveAmbiguousLock(e Env, id string, hint func(id string) string) (found stateLock, own bool, note string) {
-	found, held, err := terraformUpgradeReadLock(context.Background(), e)
-	switch {
-	case err != nil:
-		return stateLock{}, false, fmt.Sprintf("⚠️  meroku could not check whether its lock (ID %s) was stored at s3://%s/%s: %s. If it is there, remove it with: %s",
-			id, e.StateBucket, stateLockKey(e), redactSecrets(err.Error()), hint(id))
-	case !held:
-		return stateLock{}, false, ""
-	case found.ID != id:
-		return found, false, ""
-	}
-	releaseCtx, cancel := context.WithTimeout(context.Background(), terraformUpgradeLockReleaseTimeout)
-	defer cancel()
-	if err := stateLockRemover(releaseCtx, e, found.ETag); err != nil && !errors.Is(err, errStateLockChanged) {
-		return stateLock{}, true, fmt.Sprintf("⚠️  meroku's lock (ID %s) was stored at s3://%s/%s and could not be removed: %s. Remove it with: %s",
-			id, e.StateBucket, stateLockKey(e), redactSecrets(err.Error()), hint(id))
-	}
-	return stateLock{}, true, ""
 }
 
 // terraformUpgradeInitialisedBackend checks the backend init recorded in
@@ -727,7 +588,7 @@ func runTerraformUpgrade(ctx context.Context, o terraformUpgradeOptions) (retErr
 
 	// A lock already there is a refusal before init touches the directory:
 	// a deploy holding it may be running in env/<env>.
-	if found, held, err := terraformUpgradeReadLock(ctx, e); err == nil && held {
+	if found, held, err := readStateLockBounded(ctx, e); err == nil && held {
 		return &terraformUpgradeRefusedError{EnvName: name, Reason: locked, Lock: found, LockURL: "s3://" + e.StateBucket + "/" + stateLockKey(e), Err: errStateLockExists}
 	}
 
@@ -772,133 +633,108 @@ func runTerraformUpgrade(ctx context.Context, o terraformUpgradeOptions) (retErr
 	}
 
 	// 6. The lock. From here on every exit releases it.
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
-	lockURL := "s3://" + e.StateBucket + "/" + stateLockKey(e)
-	doc := newTerraformUpgradeLock(target, e.StateBucket+"/"+backend.Key)
-	body, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	etag, err := stateLockWriter(sigCtx, e, body)
-	if err != nil {
-		// The create may have reached S3 even though its answer was lost, and
-		// an SDK retry of it then finds that object as "a lock exists": a
-		// lock with this attempt's ID is this attempt's, and is removed.
-		found, own, note := terraformUpgradeRemoveAmbiguousLock(e, doc.ID, unlockHint)
-		if note != "" {
-			fmt.Fprintln(out, note)
+	_, err = holdStateLock(ctx, e, stateLockRequest{EnvName: name, Operation: merokuLockOperation, Version: target, UnlockCommand: unlockHint}, out, func(sigCtx context.Context) error {
+		// The directory must still name the state that is locked before anything
+		// is read for the push.
+		if err := terraformUpgradeInitialisedBackend(envDir, e); err != nil {
+			return err
 		}
-		if errors.Is(err, errStateLockExists) && !own {
-			return &terraformUpgradeRefusedError{EnvName: name, Reason: locked, Lock: found, LockURL: lockURL, InitWith: target, Err: err}
+
+		// The push gets a data directory of its own holding the backend record
+		// just checked, so a later init of env/<env> for another backend cannot
+		// redirect the unlocked write.
+		pushDataDir, err := terraformUpgradePushDataDir(envDir, e)
+		if err != nil {
+			return err
 		}
-		return &terraformUpgradeRefusedError{EnvName: name, Reason: lockNotTaken, LockURL: lockURL, InitWith: target, Err: err}
-	}
-	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), terraformUpgradeLockReleaseTimeout)
-		defer cancel()
-		if err := stateLockRemover(releaseCtx, e, etag); err != nil {
-			if errors.Is(err, errStateLockChanged) {
-				fmt.Fprintf(out, "⚠️  meroku could not remove its lock on %s's state (%s, ID %s): the lock there is no longer the one meroku wrote; it was left in place\n",
-					name, lockURL, doc.ID)
-				return
+		defer os.RemoveAll(pushDataDir)
+
+		// 7. The read under the lock must show what the question showed.
+		readCtx, cancel = context.WithTimeout(sigCtx, terraformStateReadTimeout)
+		data, now, err := readTerraformStateObject(readCtx, e)
+		cancel()
+		if err != nil || !now.Exists || now.Empty || now.Version != shown.Version || now.Serial != shown.Serial || now.Lineage != shown.Lineage {
+			return &terraformUpgradeRefusedError{EnvName: name, Reason: stateChanged, Shown: shown, Found: now, InitWith: target, Err: err}
+		}
+
+		// 8. The same document with serial + 1.
+		pushed, oldSerial, err := raiseTerraformStateSerial(data)
+		if err != nil {
+			return &terraformUpgradeRefusedError{EnvName: name, Reason: stateChanged, Shown: shown, Found: now, InitWith: target, Err: err}
+		}
+
+		// 9. The backup of the bytes read under the lock.
+		backupPath, refused := writeTerraformUpgradeBackup(o.Root, backupDir, name, startedAt, firstBackup, data)
+		if refused != nil {
+			refused.InitWith = target
+			return refused
+		}
+		fmt.Fprintf(out, "💾 Saved %s's state as it is now to %s. The file holds the full state, secrets included.\n", name, backupPath)
+
+		// 10. The push, with the target binary checked again, inside meroku's
+		// lock.
+		verifyBinCtx, cancel := context.WithTimeout(sigCtx, terraformStateReadTimeout)
+		err = terraformUpgradeVerifyTarget(verifyBinCtx, inst, result.Binary, req)
+		cancel()
+		if err != nil {
+			return &terraformUpgradeRefusedError{EnvName: name, Reason: targetChanged, InitWith: target, Err: err}
+		}
+		pushCmd, err := newTerraformCmdWithBinary(sigCtx, tfState, envDir, bin, e, "state", "push", "-lock=false", "-")
+		if err != nil {
+			return err
+		}
+		pushCmd.Env = append(pushCmd.Env, "TF_DATA_DIR="+pushDataDir)
+		pushCmd.Stdin = bytes.NewReader(pushed)
+		pushOut, pushErr := runTerraformUpgradeCommand(pushCmd)
+		var notStarted *terraformChildNotStartedError
+		if errors.As(pushErr, &notStarted) {
+			return &terraformUpgradeRefusedError{EnvName: name, Reason: pushNotStarted, InitWith: target, Err: notStarted.Err}
+		}
+
+		unconfirmed := func(cause string, found stateVersionRead, err error) error {
+			return &terraformUpgradeUnconfirmedError{
+				EnvName: name, URL: shown.URL, Target: target,
+				Found: found.Version, OldSerial: oldSerial, FoundSerial: found.Serial,
+				Backup: backupPath, Output: lastLines(string(pushOut), 20), Cause: cause, Err: err,
 			}
-			fmt.Fprintf(out, "⚠️  meroku could not remove its lock on %s's state (%s, ID %s): %s\n", name, lockURL, doc.ID, redactSecrets(err.Error()))
-			fmt.Fprintf(out, "   Remove it with: %s\n", unlockHint(doc.ID))
 		}
-	}()
-
-	// The directory must still name the state that is locked before anything
-	// is read for the push.
-	if err := terraformUpgradeInitialisedBackend(envDir, e); err != nil {
-		return err
-	}
-
-	// The push gets a data directory of its own holding the backend record
-	// just checked, so a later init of env/<env> for another backend cannot
-	// redirect the unlocked write.
-	pushDataDir, err := terraformUpgradePushDataDir(envDir, e)
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(pushDataDir)
-
-	// 7. The read under the lock must show what the question showed.
-	readCtx, cancel = context.WithTimeout(sigCtx, terraformStateReadTimeout)
-	data, now, err := readTerraformStateObject(readCtx, e)
-	cancel()
-	if err != nil || !now.Exists || now.Empty || now.Version != shown.Version || now.Serial != shown.Serial || now.Lineage != shown.Lineage {
-		return &terraformUpgradeRefusedError{EnvName: name, Reason: stateChanged, Shown: shown, Found: now, InitWith: target, Err: err}
-	}
-
-	// 8. The same document with serial + 1.
-	pushed, oldSerial, err := raiseTerraformStateSerial(data)
-	if err != nil {
-		return &terraformUpgradeRefusedError{EnvName: name, Reason: stateChanged, Shown: shown, Found: now, InitWith: target, Err: err}
-	}
-
-	// 9. The backup of the bytes read under the lock.
-	backupPath, refused := writeTerraformUpgradeBackup(o.Root, backupDir, name, startedAt, firstBackup, data)
-	if refused != nil {
-		refused.InitWith = target
-		return refused
-	}
-	fmt.Fprintf(out, "💾 Saved %s's state as it is now to %s. The file holds the full state, secrets included.\n", name, backupPath)
-
-	// 10. The push, with the target binary checked again, inside meroku's
-	// lock.
-	verifyBinCtx, cancel := context.WithTimeout(sigCtx, terraformStateReadTimeout)
-	err = terraformUpgradeVerifyTarget(verifyBinCtx, inst, result.Binary, req)
-	cancel()
-	if err != nil {
-		return &terraformUpgradeRefusedError{EnvName: name, Reason: targetChanged, InitWith: target, Err: err}
-	}
-	pushCmd, err := newTerraformCmdWithBinary(sigCtx, tfState, envDir, bin, e, "state", "push", "-lock=false", "-")
-	if err != nil {
-		return err
-	}
-	pushCmd.Env = append(pushCmd.Env, "TF_DATA_DIR="+pushDataDir)
-	pushCmd.Stdin = bytes.NewReader(pushed)
-	pushOut, pushErr := runTerraformUpgradeCommand(pushCmd)
-	var notStarted *terraformChildNotStartedError
-	if errors.As(pushErr, &notStarted) {
-		return &terraformUpgradeRefusedError{EnvName: name, Reason: pushNotStarted, InitWith: target, Err: notStarted.Err}
-	}
-
-	unconfirmed := func(cause string, found stateVersionRead, err error) error {
-		return &terraformUpgradeUnconfirmedError{
-			EnvName: name, URL: shown.URL, Target: target,
-			Found: found.Version, OldSerial: oldSerial, FoundSerial: found.Serial,
-			Backup: backupPath, Output: lastLines(string(pushOut), 20), Cause: cause, Err: err,
+		if sigCtx.Err() != nil {
+			return unconfirmed("interrupted", stateVersionRead{}, sigCtx.Err())
 		}
-	}
-	if sigCtx.Err() != nil {
-		return unconfirmed("interrupted", stateVersionRead{}, sigCtx.Err())
-	}
-	if pushErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(pushErr, &exitErr) {
-			return unconfirmed(fmt.Sprintf("terraform exited %d", exitErr.ExitCode()), stateVersionRead{}, pushErr)
+		if pushErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(pushErr, &exitErr) {
+				return unconfirmed(fmt.Sprintf("terraform exited %d", exitErr.ExitCode()), stateVersionRead{}, pushErr)
+			}
+			return unconfirmed("terraform could not be run: "+pushErr.Error(), stateVersionRead{}, pushErr)
 		}
-		return unconfirmed("terraform could not be run: "+pushErr.Error(), stateVersionRead{}, pushErr)
-	}
 
-	// 11. The read after the push, still under the lock.
-	verifyCtx, cancel := context.WithTimeout(context.Background(), terraformStateReadTimeout)
-	_, after, err := readTerraformStateObject(verifyCtx, e)
-	cancel()
-	switch {
-	case err != nil:
-		return unconfirmed("the state could not be read afterwards: "+redactSecrets(err.Error()), stateVersionRead{}, err)
-	case !after.Exists:
-		return unconfirmed("the state object is gone", after, nil)
-	case after.Empty:
-		return unconfirmed("the state object is empty", after, nil)
-	case after.Version != target || after.Lineage != now.Lineage || after.Serial <= oldSerial:
-		return unconfirmed(fmt.Sprintf("the state now shows Terraform %s, lineage %s, serial %d", after.Version, after.Lineage, after.Serial), after, nil)
-	}
+		// 11. The read after the push, still under the lock.
+		verifyCtx, cancel := context.WithTimeout(context.Background(), terraformStateReadTimeout)
+		_, after, err := readTerraformStateObject(verifyCtx, e)
+		cancel()
+		switch {
+		case err != nil:
+			return unconfirmed("the state could not be read afterwards: "+redactSecrets(err.Error()), stateVersionRead{}, err)
+		case !after.Exists:
+			return unconfirmed("the state object is gone", after, nil)
+		case after.Empty:
+			return unconfirmed("the state object is empty", after, nil)
+		case after.Version != target || after.Lineage != now.Lineage || after.Serial <= oldSerial:
+			return unconfirmed(fmt.Sprintf("the state now shows Terraform %s, lineage %s, serial %d", after.Version, after.Lineage, after.Serial), after, nil)
+		}
 
-	fmt.Fprintf(out, "✅ %s's state is now at Terraform %s (was %s; serial %d -> %d).\n", name, target, shown.Version, oldSerial, after.Serial)
-	fmt.Fprintf(out, "   The state as it was before is saved at %s. It holds secrets; delete it when you no longer need it.\n", backupPath)
-	return nil
+		fmt.Fprintf(out, "✅ %s's state is now at Terraform %s (was %s; serial %d -> %d).\n", name, target, shown.Version, oldSerial, after.Serial)
+		fmt.Fprintf(out, "   The state as it was before is saved at %s. It holds secrets; delete it when you no longer need it.\n", backupPath)
+		return nil
+	})
+	var refused *stateLockRefusedError
+	if errors.As(err, &refused) {
+		reason := lockNotTaken
+		if refused.Lock.ID != "" {
+			reason = locked
+		}
+		return &terraformUpgradeRefusedError{EnvName: name, Reason: reason, Lock: refused.Lock, LockURL: refused.URL, InitWith: target, Err: refused.Err}
+	}
+	return err
 }

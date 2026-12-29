@@ -24,7 +24,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 )
 
@@ -134,7 +133,7 @@ var hostedZonesLookup = findHostedZonesByName
 
 // findHostedZonesByName lists every public zone named zoneName in the account.
 func findHostedZonesByName(ctx context.Context, profile, zoneName string) ([]hostedZone, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithSharedConfigProfile(profile))
+	cfg, err := route53Config(ctx, profile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config for profile %q: %w", profile, err)
 	}
@@ -238,29 +237,19 @@ func zoneImportBlock(zoneID string) string {
 	return fmt.Sprintf("import {\n  to = %s\n  id = %q\n}\n", zoneTargetAddress, zoneID)
 }
 
-// zoneImporter makes terraform state own zoneID, dropping replaces first.
+// writeZoneImportFile writes the import block for zoneID into dir. remove
+// deletes it.
 //
 // `terraform import` evaluates the whole configuration, and with the zone
 // missing from state the for_each keys that derive from it are unknown, so
-// it fails. An import block applied with -target evaluates only the zone.
-var zoneImporter = func(e Env, zoneID, replaces string) error {
-	dir := envTerraformDir(e.Env)
-	if replaces != "" {
-		if out, err := terraformInEnv(tfState, dir, e.AWSProfile, "state", "rm", zoneTargetAddress); err != nil {
-			return fmt.Errorf("terraform state rm %s: %w\n%s", zoneTargetAddress, err, lastLines(out, 12))
-		}
-	}
+// it fails. An import block planned with -target evaluates only the zone.
+func writeZoneImportFile(dir, zoneID string) (remove func(), err error) {
 	path := filepath.Join(dir, zoneImportFile)
+	remove = func() { _ = os.Remove(path) }
 	if err := os.WriteFile(path, []byte(zoneImportBlock(zoneID)), 0o644); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
+		return remove, fmt.Errorf("writing %s: %w", path, err)
 	}
-	defer os.Remove(path)
-	out, err := terraformInEnv(tfConfig, dir, e.AWSProfile, "apply", "-input=false", "-no-color", "-auto-approve",
-		"-target="+zoneTargetAddress)
-	if err != nil {
-		return fmt.Errorf("importing %s as %s: %w\n%s", zoneID, zoneTargetAddress, err, lastLines(out, 12))
-	}
-	return nil
+	return remove, nil
 }
 
 func lastLines(s string, n int) string {
@@ -298,5 +287,23 @@ func adoptDomainZone(e Env, res dnsPreflightResult) error {
 		fmt.Printf("   terraform state rm %s   (was %s)\n", zoneTargetAddress, res.AdoptReplaces)
 	}
 	fmt.Printf("   terraform apply -target=%s   (import block, id %s)\n", zoneTargetAddress, res.ZoneID)
-	return zoneImporter(e, res.ZoneID, res.AdoptReplaces)
+
+	s, due := zoneStage(res)
+	if !due || s.Name != stageDNSZoneImport {
+		return fmt.Errorf("zone %s is not one to import", res.ZoneID)
+	}
+	p := &preparedEnv{Name: e.Env, Dir: dir, Env: e, out: os.Stdout}
+	return applyStage(context.Background(), p, s, stageRunner{Terraform: func(_ context.Context, o planOptions) error {
+		remove, err := writeZoneImportFile(o.Dir, res.ZoneID)
+		defer remove()
+		if err != nil {
+			return err
+		}
+		out, err := terraformInEnv(tfConfig, o.Dir, e.AWSProfile, "apply", "-input=false", "-no-color", "-auto-approve",
+			"-target="+zoneTargetAddress)
+		if err != nil {
+			return fmt.Errorf("importing %s as %s: %w\n%s", res.ZoneID, zoneTargetAddress, err, lastLines(out, 12))
+		}
+		return nil
+	}})
 }

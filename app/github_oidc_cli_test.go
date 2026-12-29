@@ -818,6 +818,10 @@ func TestResolveGithubOIDCForEnvRegenerateIsUnchanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := writeOIDCEnvYAML(t, dir, "dev", tc.createProvider)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
 			chdir(t, dir)
 			stubGithubOIDCProvider(t, tc.iamClient, tc.lookup)
 			stubGithubOIDCConflictCheck(t, false)
@@ -835,6 +839,20 @@ func TestResolveGithubOIDCForEnvRegenerateIsUnchanged(t *testing.T) {
 				t.Error("Block = true with no conflict reported")
 			}
 
+			decided, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			if string(decided) != string(before) {
+				t.Errorf("deciding changed dev.yaml:\n%s", decided)
+			}
+
+			// What a deploy does once a person has chosen to apply.
+			if outcome.Regenerate {
+				if _, err := recordGithubOIDCCreateProvider(dir, "dev", outcome.CreateProvider); err != nil {
+					t.Fatalf("recordGithubOIDCCreateProvider: %v", err)
+				}
+			}
 			body, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("read %s: %v", path, err)
