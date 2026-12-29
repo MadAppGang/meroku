@@ -567,6 +567,16 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      # bun is only the test runner for src/utils/*.test.ts, which import
+      # "bun:test". Packages come from pnpm, in the step above.
+      - name: Set up bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: Unit tests
+        run: bun test src/utils
+
       # Build only. `biome ci src` reports 40 errors on the tree as it stands —
       # 21 useButtonType, 12 noLabelWithoutControl, the rest a11y and unused
       # imports — none of them from this change. Gating on it would make every
