@@ -134,6 +134,34 @@ func reservedRootNameUsesFor(filename string, data []byte, awscc bool) []string 
 	return out
 }
 
+// rootBlockAddresses are the addresses of the managed resources and modules a
+// Terraform file declares, such as aws_sns_topic.orders or module.network. A
+// file that cannot be read has none.
+func rootBlockAddresses(filename string) []string {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil
+	}
+	file, _ := hclsyntax.ParseConfig(data, filename, hcl.InitialPos)
+	if file == nil {
+		return nil
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return nil
+	}
+	var addresses []string
+	for _, block := range body.Blocks {
+		switch {
+		case block.Type == "resource" && len(block.Labels) == 2:
+			addresses = append(addresses, strings.Join(block.Labels, "."))
+		case block.Type == "module" && len(block.Labels) == 1:
+			addresses = append(addresses, "module."+block.Labels[0])
+		}
+	}
+	return addresses
+}
+
 func toSet(items []string) map[string]bool {
 	out := make(map[string]bool, len(items))
 	for _, s := range items {

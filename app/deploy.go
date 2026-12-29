@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aymerick/raymond"
 	"github.com/charmbracelet/huh"
@@ -560,7 +561,7 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 
 	// A feature without a setting it needs, or a reference to something that
 	// does not exist, renders Terraform that no plan or apply accepts.
-	if err := validateDependentSettingsConfigMap(envMap); err != nil {
+	if err := validateDependentSettingsConfigMap(env, envMap); err != nil {
 		return err
 	}
 
@@ -748,8 +749,7 @@ func renderEnv(root, env string, envMap map[string]interface{}, o renderOverride
 	}
 	data["has_custom_post"] = hasCustomModule("post")
 
-	// Create a new template and parse the content
-	tmpl, err := raymond.Parse(string(templateContent))
+	tmpl, err := parseEnvTemplate(string(templateContent))
 	if err != nil {
 		return "", fmt.Errorf("parsing template %s: %w", templateFile, err)
 	}
@@ -772,6 +772,29 @@ func renderEnv(root, env string, envMap map[string]interface{}, o renderOverride
 		return "", err
 	}
 	return result, nil
+}
+
+// parsedEnvTemplate is the last template that was parsed, with its text. To
+// parse main.hbs takes much longer than to render it, and a server renders it
+// for every change of a setting.
+var parsedEnvTemplate atomic.Pointer[struct {
+	source string
+	tmpl   *raymond.Template
+}]
+
+func parseEnvTemplate(source string) (*raymond.Template, error) {
+	if last := parsedEnvTemplate.Load(); last != nil && last.source == source {
+		return last.tmpl, nil
+	}
+	tmpl, err := raymond.Parse(source)
+	if err != nil {
+		return nil, err
+	}
+	parsedEnvTemplate.Store(&struct {
+		source string
+		tmpl   *raymond.Template
+	}{source, tmpl})
+	return tmpl, nil
 }
 
 func requireWorkingDirectory(root string) error {

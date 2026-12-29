@@ -61,8 +61,10 @@ The server talks to the client on stdin and stdout, works until stdin closes and
 stderr. AWS credentials come from the profile that each environment's YAML names.
 
 A profile with `credential_source = Environment` takes them from the shell. Terraform then uses the keys of the shell
-as they are, without the role of the profile, so meroku starts it only if those keys belong to the environment's
-account. This check also protects the terminal UI.
+as they are, without the role of the profile. For an agent, meroku starts it only if those keys belong to the same role
+or user as the profile. The name of the session does not matter. Otherwise the answer is `aws_account_mismatch`: use a
+profile with SSO, or with a `source_profile` that has keys of its own. The terminal UI goes on when the account is the
+same, and prints that Terraform uses the keys of the shell.
 
 To check the installation, ask the agent to call `env_list`:
 
@@ -372,7 +374,14 @@ as the YAML did here:
 | `terraform_version`, `meroku_version` | One of the programs |
 | `plan_file` | The saved plan itself |
 
-The YAML is checked for the last time right before the first change. A setting saved after that belongs to the next plan.
+The YAML is checked for the last time right before the first change, and nothing of meroku can save it until Terraform
+has started. A setting saved after that belongs to the next plan. If Terraform does not start, the plan can be used
+again.
+
+A file to upload must be there when the plan is made, unless the plan itself builds it. A missing one makes `plan`
+fail with `validation_failed`, and `details` names the resource and the attribute. When the plan has a hash of the
+content, such as `source_code_hash` or `etag`, a file that was replaced while the plan ran makes it `plan_stale`.
+Where Terraform marks the path as sensitive, answers name the attribute instead of the path.
 
 Call `plan` again and show the person the new plan, because it can differ from the one they agreed to.
 
@@ -442,6 +451,7 @@ environment stays busy until it ends. Then call `plan` to see what is left to do
 .meroku/
 ├── yaml.lock                            held for a moment while an environment file is written
 ├── locks/dev.lock                       held while something plans or deploys dev
+├── unmasked/dev-20261229-053609-dcef37.log   what Terraform said, only when it could not be masked
 └── runs/dev-20261229-053609-dcef37/
     ├── run.json                         what run_status reads
     ├── events.jsonl                     progress
@@ -453,6 +463,12 @@ environment stays busy until it ends. Then call `plan` to see what is left to do
 `plan.tfplan` contains secrets in plain text, so only your user can read the directory, and a `.gitignore` keeps it
 out of Git. The server refuses to start a run with `runs_dir_tracked` if Git already tracks files there. Of each
 environment the last 20 runs are kept.
+
+`worker.log` gets the output of `terraform init` and `plan` when they have ended, because a secret can go over several
+lines. An apply that fails before it stores the state can quote a secret that meroku does not know. Then the answers and
+`worker.log` leave out what the provider wrote and keep the resources and the counts, and the message names the file in
+`unmasked/` with the whole output. It is for a person: it can hold secrets, only your user can read it, and meroku
+deletes it after a day.
 
 ### Locks
 
@@ -523,7 +539,7 @@ These need a person, for example to log in to AWS or to edit a file by hand:
 | Code | What the person does |
 |---|---|
 | `aws_login_required` | `aws sso login --profile <profile>` |
-| `aws_account_mismatch` | Corrects the profile, or `account_id` in the YAML. If the message names the keys of the shell: exports the credentials of the role itself, or uses a profile with `source_profile` or SSO |
+| `aws_account_mismatch` | Corrects the profile, or `account_id` in the YAML. If the message names the keys of the shell: uses a profile with SSO, or with a `source_profile` that has keys of its own |
 | `aws_error` | Reads the message from AWS, often a missing permission, or corrects the profile's `credential_process` |
 | `field_refused` | Edits the YAML, if the change is really wanted |
 | `yaml_ambiguous` | Corrects the YAML, for example a key that stands in it twice |
@@ -579,8 +595,8 @@ Keep real secrets in SSM Parameter Store, where the YAML does not hold them:
 
 - **The visual web editor can undo an agent's change.** It saves the whole file and does not tell the server which
   version it read. A page that was open before the change overwrites it on the next save, so reload the page first. A
-  save there that removes settings with comments makes a backup and names both in its response. The page does not show
-  them.
+  save there that removes settings with comments makes a backup. The page then shows a notice with the comments and the
+  path of the backup until it is closed.
 - **Windows:** `deploy` and `destroy` answer `unsupported_platform`. The other tools work, `plan` included.
 - **Without `infrastructure/`:** settings can be changed, with the warning `render_not_checked`. `unset` and `plan`
   are refused.

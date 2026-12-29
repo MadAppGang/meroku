@@ -1,0 +1,361 @@
+package main
+
+// plan_uploads.go finds the local files that the apply of a plan uploads.
+//
+// Terraform reads such a file twice: the plan can take a hash of it, and the
+// apply sends what is there then. So the file must be there when the plan is
+// made, unless the apply builds it, and must be the one the plan has seen.
+
+import (
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// uploadKind says how a resource type names a file that its apply uploads.
+type uploadKind struct {
+	// path is the attribute with the path.
+	path string
+	// hashes are the attributes that can have a hash of the content, and the
+	// lengths in bytes of the hashes that they have.
+	hashes map[string][]int
+}
+
+var (
+	anyHash     = []int{md5.Size, sha1.Size, sha256.Size, sha512.Size}
+	lambdaHash  = map[string][]int{"source_code_hash": {sha256.Size}}
+	s3Hashes    = map[string][]int{"etag": {md5.Size}, "source_hash": anyHash}
+	uploadKinds = map[string]uploadKind{
+		"aws_lambda_function":      {path: "filename", hashes: lambdaHash},
+		"aws_lambda_layer_version": {path: "filename", hashes: lambdaHash},
+		"aws_s3_bucket_object":     {path: "source", hashes: s3Hashes},
+		"aws_s3_object":            {path: "source", hashes: s3Hashes},
+		"aws_synthetics_canary":    {path: "zip_file"},
+	}
+)
+
+// planUpload is a file that the apply of a plan uploads.
+type planUpload struct {
+	Address   string
+	Attribute string
+	// Path is absolute, or seen from the working directory of this process.
+	Path string
+	// Sensitive: the plan marks the path so, and nothing may show it.
+	Sensitive bool
+	// Sent: the apply sends the content for certain. An update of other
+	// settings does not always read the file.
+	Sent bool
+	// Built: something in the plan can build the file before it is sent.
+	Built bool
+	// Hash is the hash of the content that the plan has, or nil.
+	Hash []byte
+}
+
+// name says which file it is, without a path that is sensitive.
+func (u planUpload) name() string {
+	return fmt.Sprintf("the file of %s %s, whose path is sensitive", u.Address, u.Attribute)
+}
+
+// plannedUploadChange is one resource of terraform show -json.
+type plannedUploadChange struct {
+	Address string `json:"address"`
+	Module  string `json:"module_address"`
+	Mode    string `json:"mode"`
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Change  struct {
+		Actions         []string               `json:"actions"`
+		Before          map[string]interface{} `json:"before"`
+		After           map[string]interface{} `json:"after"`
+		AfterUnknown    map[string]interface{} `json:"after_unknown"`
+		BeforeSensitive interface{}            `json:"before_sensitive"`
+		AfterSensitive  interface{}            `json:"after_sensitive"`
+	} `json:"change"`
+}
+
+type configuredModule struct {
+	Resources []struct {
+		Mode         string            `json:"mode"`
+		Type         string            `json:"type"`
+		Name         string            `json:"name"`
+		Provisioners []json.RawMessage `json:"provisioners"`
+	} `json:"resources"`
+	ModuleCalls map[string]struct {
+		Module configuredModule `json:"module"`
+	} `json:"module_calls"`
+}
+
+// provisioned adds the addresses of the resources with provisioners, without
+// the keys of instances.
+func (m configuredModule) provisioned(module string, out map[string]bool) {
+	for _, r := range m.Resources {
+		if len(r.Provisioners) > 0 {
+			out[module+r.Type+"."+r.Name] = true
+		}
+	}
+	for name, call := range m.ModuleCalls {
+		call.Module.provisioned(module+"module."+name+".", out)
+	}
+}
+
+var reInstanceKey = regexp.MustCompile(`\[(?:"(?:[^"\\]|\\.)*"|\d+)\]`)
+
+// uploadsOfPlan are the files that the apply of a plan uploads. data is the
+// output of terraform show -json, and dir the directory Terraform runs in.
+func uploadsOfPlan(dir string, data []byte) ([]planUpload, error) {
+	var doc struct {
+		ResourceChanges []plannedUploadChange `json:"resource_changes"`
+		Configuration   struct {
+			RootModule configuredModule `json:"root_module"`
+		} `json:"configuration"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, errors.New("Terraform's description of the plan is not valid JSON")
+	}
+	provisioned := map[string]bool{}
+	doc.Configuration.RootModule.provisioned("", provisioned)
+
+	var out []planUpload
+	for _, rc := range doc.ResourceChanges {
+		u, ok := uploadOf(rc)
+		if !ok {
+			continue
+		}
+		if !filepath.IsAbs(u.Path) {
+			u.Path = filepath.Join(dir, u.Path)
+		}
+		for _, other := range doc.ResourceChanges {
+			if _, uploads := uploadKinds[other.Type]; !uploads && other.canBuild(dir, u.Path, provisioned) {
+				u.Built = true
+				break
+			}
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func uploadOf(rc plannedUploadChange) (planUpload, bool) {
+	kind, uploads := uploadKinds[rc.Type]
+	path, _ := rc.Change.After[kind.path].(string)
+	if !uploads || path == "" {
+		return planUpload{}, false
+	}
+	u := planUpload{Address: rc.Address, Attribute: kind.path, Path: path}
+	switch classifyActions(rc.Change.Actions) {
+	case planCreate, planReplace:
+		u.Sent = true
+	case planUpdate:
+		u.Sent = rc.changes(kind.path)
+	default:
+		return planUpload{}, false
+	}
+	for _, mask := range []interface{}{rc.Change.BeforeSensitive, rc.Change.AfterSensitive} {
+		if fields, ok := mask.(map[string]interface{}); mask == true || ok && fields[kind.path] == true {
+			u.Sensitive = true
+		}
+	}
+	for name, sizes := range kind.hashes {
+		// An update that leaves the hash alone keeps the one of an earlier file.
+		if classifyActions(rc.Change.Actions) == planUpdate && !rc.changes(name) {
+			continue
+		}
+		u.Sent = true
+		if text, _ := rc.Change.After[name].(string); u.Hash == nil {
+			u.Hash = contentHash(text, sizes)
+		}
+	}
+	return u, true
+}
+
+func (rc plannedUploadChange) changes(attribute string) bool {
+	return rc.Change.AfterUnknown[attribute] == true || !reflect.DeepEqual(rc.Change.Before[attribute], rc.Change.After[attribute])
+}
+
+// builtPathAttributes are the attributes in which resources and data sources
+// name the file that they write.
+var builtPathAttributes = []string{"filename", "output_path", "output_file", "path", "destination"}
+
+// canBuild reports a pending change that can write the file at path: it names
+// the path, does not know yet which file it writes, or runs commands.
+func (rc plannedUploadChange) canBuild(dir, path string, provisioned map[string]bool) bool {
+	switch classifyActions(rc.Change.Actions) {
+	case planCreate, planReplace:
+		if provisioned[reInstanceKey.ReplaceAllString(rc.Address, "")] {
+			return true
+		}
+	case planUpdate:
+	default:
+		if !(rc.Mode == "data" && len(rc.Change.Actions) == 1 && rc.Change.Actions[0] == "read") {
+			return false
+		}
+		if rc.Type == "external" {
+			return true
+		}
+	}
+	for _, name := range builtPathAttributes {
+		if rc.Change.AfterUnknown[name] == true {
+			return true
+		}
+	}
+	for _, v := range rc.Change.After {
+		if text, ok := v.(string); ok && text != "" {
+			if !filepath.IsAbs(text) {
+				text = filepath.Join(dir, text)
+			}
+			if filepath.Clean(text) == filepath.Clean(path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contentHash is the hash that text writes in hex or base64, or nil when it is
+// no hash of one of the sizes. A module can put something else there, such as
+// a checksum of its sources.
+func contentHash(text string, sizes []int) []byte {
+	text = strings.Trim(text, `"`)
+	for _, decode := range []func(string) ([]byte, error){hex.DecodeString, base64.StdEncoding.DecodeString} {
+		sum, err := decode(text)
+		if err != nil {
+			continue
+		}
+		for _, size := range sizes {
+			if len(sum) == size {
+				return sum
+			}
+		}
+	}
+	return nil
+}
+
+// fileDigests are the hashes of one reading of a file, by their length.
+type fileDigests map[int][]byte
+
+func digestsOfFile(path string) (fileDigests, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h5, h1, h256, h512 := md5.New(), sha1.New(), sha256.New(), sha512.New()
+	if _, err := io.Copy(io.MultiWriter(h5, h1, h256, h512), f); err != nil {
+		return nil, err
+	}
+	return fileDigests{md5.Size: h5.Sum(nil), sha1.Size: h1.Sum(nil), sha256.Size: h256.Sum(nil), sha512.Size: h512.Sum(nil)}, nil
+}
+
+// sumAt is the checksum of the file key, in whichever group it is.
+func (in planInputs) sumAt(key string) string {
+	for _, s := range []fileSums{in.Archives, in.Infrastructure, in.Custom, in.Generated, in.LockFile, in.YAML} {
+		if s[key] != "" {
+			return s[key]
+		}
+	}
+	return ""
+}
+
+// addUpload reads the file at path, unless a group has it already, and records
+// it as key. The digests are nil when there is no regular file.
+func (in *planInputs) addUpload(key, path string) (fileDigests, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	digests, err := digestsOfFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if in.sumAt(key) == "" {
+		in.Archives[key] = hex.EncodeToString(digests[sha256.Size])
+	}
+	return digests, nil
+}
+
+// addUploads adds the files that the plan uploads. before is what was there when
+// Terraform started to plan, at since. replaced are the files that somebody
+// changed after the plan had read them: the plan has the hash of another
+// content.
+//
+// A hash that never was the one of the content looks the same, because a module
+// may use the attribute for a checksum of its own. So a file that did not
+// change while the plan was made is not refused.
+func (in *planInputs) addUploads(root string, uploads []planUpload, before planInputs, since time.Time) (replaced []string, err error) {
+	for _, u := range uploads {
+		key := projectPath(root, u.Path)
+		shown := key
+		if u.Sensitive {
+			shown = u.name()
+			if in.Hidden == nil {
+				in.Hidden = map[string]string{}
+			}
+			in.Hidden[key] = shown
+		}
+		digests, err := in.addUpload(key, u.Path)
+		if err != nil {
+			return nil, fmt.Errorf("reading what the plan uploads: %w", withoutPath(err, in.Hidden[key]))
+		}
+		if digests == nil {
+			if _, err := os.Stat(u.Path); errors.Is(err, fs.ErrNotExist) && u.Sent && !u.Built {
+				return nil, missingUploadError(u, shown)
+			}
+			continue
+		}
+		if u.Hash == nil || string(digests[len(u.Hash)]) == string(u.Hash) {
+			continue
+		}
+		if was := before.sumAt(key); was != "" {
+			if was == hex.EncodeToString(digests[sha256.Size]) {
+				continue
+			}
+		} else if info, err := os.Stat(u.Path); err == nil && info.ModTime().Before(since.Add(-mtimeSlack)) {
+			continue
+		}
+		replaced = append(replaced, shown)
+	}
+	return replaced, nil
+}
+
+// mtimeSlack covers file systems that keep times in seconds.
+const mtimeSlack = 2 * time.Second
+
+func missingUploadError(u planUpload, shown string) *toolError {
+	e := &toolError{Code: codeValidationFailed,
+		Message:  fmt.Sprintf("%s of %s names a file that does not exist, and nothing in the plan builds it: %s", u.Attribute, u.Address, shown),
+		Details:  map[string]interface{}{"address": u.Address, "field": u.Attribute},
+		NextStep: "Build the file or correct the path, then call plan again."}
+	if u.Sensitive {
+		e.Message = fmt.Sprintf("%s of %s names a file that does not exist, and nothing in the plan builds it. Its path is sensitive.", u.Attribute, u.Address)
+	} else {
+		e.Details["file"] = shown
+	}
+	return e
+}
+
+// withoutPath is err without the path of a file whose path may not be shown.
+// hidden is the name for it, or empty.
+func withoutPath(err error, hidden string) error {
+	var path *fs.PathError
+	if hidden != "" && errors.As(err, &path) {
+		return fmt.Errorf("%s: %w", hidden, path.Err)
+	}
+	return err
+}

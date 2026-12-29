@@ -347,6 +347,10 @@ func recordGithubOIDCCreateProvider(root, envName string, value bool) (backup st
 	if err != nil {
 		return "", err
 	}
+	return f.recordGithubOIDCCreateProvider(value)
+}
+
+func (f envFile) recordGithubOIDCCreateProvider(value bool) (backup string, err error) {
 	return editEnvFileFields(f, map[string]interface{}{"workload.github_oidc_create_provider": value},
 		envWriteOptions{Backup: true})
 }
@@ -399,7 +403,13 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	env, err := loadWebEnv(req.Env)
+	// The answer is recorded in the file it was computed from, so the file is
+	// found once.
+	f, err := readProjectEnvFile("", req.Env)
+	var env Env
+	if err == nil {
+		env, err = f.loadEnv()
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("environment not found: %v", err)})
@@ -434,7 +444,7 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 	// Only write when OIDC is on. Recording a provider decision for a config
 	// that creates no role would be describing a resource it never builds.
 	if env.Workload.EnableGithubOIDC && resp.CreateProvider != githubOIDCCreatesProvider(env) {
-		backup, err := recordGithubOIDCCreateProvider("", req.Env, resp.CreateProvider)
+		backup, err := f.recordGithubOIDCCreateProvider(resp.CreateProvider)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("could not record the change: %v", err)})

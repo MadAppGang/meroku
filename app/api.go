@@ -181,11 +181,33 @@ func webEnvParameter(w http.ResponseWriter, r *http.Request) (Env, bool) {
 // loadWebEnv loads an environment of the served project, the working
 // directory, without writing its file.
 func loadWebEnv(name string) (Env, error) {
-	if _, err := readProjectEnvFile("", name); err != nil {
+	f, err := readProjectEnvFile("", name)
+	if err != nil {
 		return Env{}, err
 	}
-	// It looks in the same two places first.
-	return loadEnvReadOnly(name)
+	return f.loadEnv()
+}
+
+// loadWebEnvMap loads an environment of the served project as the map
+// applyTemplate renders from, without writing its file, and returns the path of
+// the file.
+func loadWebEnvMap(name string) (path string, envMap map[string]interface{}, err error) {
+	f, err := readProjectEnvFile("", name)
+	if err != nil {
+		return "", nil, err
+	}
+	envMap, err = f.loadEnvMap()
+	return f.Path, envMap, err
+}
+
+// webEnvExists reports whether name is an environment of the served project.
+// One whose file cannot be read or parsed is.
+func webEnvExists(name string) bool {
+	if validEnvName(name) != nil {
+		return false
+	}
+	_, err := readProjectEnvFile("", name)
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // configUpdateRequest is the body of a save.

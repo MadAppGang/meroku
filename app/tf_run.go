@@ -141,7 +141,7 @@ func showPlanJSON(ctx context.Context, dir, planFile string) ([]byte, error) {
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stripAnsiEscapeCodes(string(exit.Stderr))))
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(withoutCredentials(stripAnsiEscapeCodes(string(exit.Stderr)))))
 		}
 		return nil, fmt.Errorf("reading the plan %s: %w", planFileOrDefault(planFile), err)
 	}

@@ -232,7 +232,7 @@ Backup: backup/dev.yaml.backup_20261102_183627
 `GET /api/vpc-cidr?env=<name>[&aws=1][&count=<1..10>][&candidate=<value>]`, implemented in
 `app/api_vpc_cidr.go`.
 
-- `env` must be one of `listEnvironmentNames()`. Anything else returns 400 `{"error": "..."}`.
+- `env` must be an environment of the project: `<env>.yaml` or `project/<env>.yaml`. Anything else returns 400 `{"error": "..."}`.
 - `count` is the number of suggestions: default 5, clamped to 1–10. A non-number returns 400.
 - `aws=1` also lists VPCs and reads remote state, and lists the VPCs in every sibling
   environment's account. A failure still returns 200, with `awsChecked: false` (own account) and

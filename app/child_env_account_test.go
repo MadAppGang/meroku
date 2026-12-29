@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -137,5 +138,80 @@ func TestTerraformAccountThatAWSDoesNotTell(t *testing.T) {
 	var refused *toolError
 	if !errors.As(err, &refused) || refused.Code != codeAWSError {
 		t.Fatalf("error %v, want %s", err, codeAWSError)
+	}
+}
+
+// The keys of the shell can belong to another role or user of the same account.
+func TestTerraformAsSomebodyElseInTheSameAccount(t *testing.T) {
+	cloud := newFakeAWS(t)
+	cloud.useAWSConfig(t, environmentProfileConfig)
+	t.Setenv("AWS_ACCESS_KEY_ID", "SHELLKEY")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	cloud.accounts["SHELLKEY"] = "000000000000"
+	const role = "arn:aws:sts::000000000000:assumed-role/example/"
+	shell := ""
+	ask, printed := awsCallerOf, terraformLazyOutput
+	defer func() { awsCallerOf, terraformLazyOutput = ask, printed }()
+	awsCallerOf = func(_ context.Context, cfg aws.Config) (string, error) {
+		if _, static := cfg.Credentials.(credentials.StaticCredentialsProvider); static {
+			return shell, nil
+		}
+		return role + "1700000000", nil
+	}
+	plan := func(ctx context.Context) error {
+		e := Env{Env: "dev", AWSProfile: "example-dev", AccountID: "000000000000", Region: "eu-central-1"}
+		_, err := newTerraformCmdWithBinary(ctx, tfConfig, t.TempDir(), "terraform", e, "plan")
+		return err
+	}
+
+	for _, shell = range []string{"arn:aws:iam::000000000000:user/example", "arn:aws:sts::000000000000:assumed-role/another/1700000000", ""} {
+		err := plan(withProfileIdentity(t.Context()))
+		var refused *toolError
+		if !errors.As(err, &refused) || refused.Code != codeAWSAccountMismatch {
+			t.Fatalf("keys of %q: error %v, want %s", shell, err, codeAWSAccountMismatch)
+		}
+		if !strings.Contains(refused.Message, "profile with SSO, or with a source_profile that has keys of its own") ||
+			refused.Details["expected"] != "arn:aws:sts::000000000000:assumed-role/example" {
+			t.Errorf("keys of %q: %s %v", shell, refused.Message, refused.Details)
+		}
+	}
+	shell = role + "another-session"
+	if err := plan(withProfileIdentity(t.Context())); err != nil {
+		t.Errorf("another session of the same role: %v", err)
+	}
+
+	// A person at the terminal sees one line, and goes on.
+	var out strings.Builder
+	terraformLazyOutput, terraformUsesShellKeys = &out, sync.Once{}
+	shell = "arn:aws:iam::000000000000:user/example"
+	for range 2 {
+		if err := plan(t.Context()); err != nil {
+			t.Errorf("in the terminal UI: %v", err)
+		}
+	}
+	if strings.Count(out.String(), "Terraform uses the AWS keys of the shell") != 1 || strings.Count(out.String(), "\n") != 1 {
+		t.Errorf("printed: %q", out.String())
+	}
+}
+
+// Both entrances of an agent ask for the identity of the profile.
+func TestAgentsWorkAsTheProfile(t *testing.T) {
+	strict := false
+	see := func(ctx context.Context) error {
+		strict = ctx.Value(profileIdentityKey{}) != nil
+		return nil
+	}
+	tool := mcpTool{Name: "example", Run: func(ctx context.Context, _ *mcpCall) (interface{}, error) { return nil, see(ctx) }}
+	if _, err := runMCPTool(t.Context(), tool, &mcpCall{}, nil); err != nil || !strict {
+		t.Errorf("a tool: strict %t, %v", strict, err)
+	}
+
+	p := newJobsProject(t, bucketScenario())
+	was := runJobs[runPlan]
+	defer func() { runJobs[runPlan] = was }()
+	runJobs[runPlan] = func(ctx context.Context, _ *runHandle) error { return see(ctx) }
+	strict = false
+	if st := p.run(runRequest{Kind: runPlan}); st.Status != runSucceeded || !strict {
+		t.Errorf("a run: strict %t, %s %+v", strict, st.Status, st.Error)
 	}
 }

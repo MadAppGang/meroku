@@ -1650,42 +1650,6 @@ func readEnvYAML(name string) (string, []byte, error) {
 	return "", nil, fmt.Errorf("error reading YAML file from any location: %v", lastErr)
 }
 
-// loadEnvReadOnly loads an environment as loadEnvWithMigration does, but
-// migrates it in memory only: no backup and no write. It is for callers that
-// only read the config, such as a GET handler, which must not rewrite the
-// user's YAML as a side effect.
-func loadEnvReadOnly(name string) (Env, error) {
-	var e Env
-
-	path, data, err := readEnvYAML(name)
-	if err != nil {
-		return e, err
-	}
-
-	dataMap := map[string]interface{}{}
-	if err := yaml.Unmarshal(data, &dataMap); err != nil {
-		return e, fmt.Errorf("error unmarshaling YAML: %v", err)
-	}
-	currentVersion := detectSchemaVersion(dataMap)
-	if err := checkSchemaNotNewer(path, currentVersion); err != nil {
-		return e, err
-	}
-	if currentVersion < CurrentSchemaVersion {
-		if err := applyMigrations(dataMap, currentVersion, io.Discard); err != nil {
-			return e, fmt.Errorf("migration failed: %w", err)
-		}
-		if data, err = yaml.Marshal(dataMap); err != nil {
-			return e, fmt.Errorf("error marshaling migrated data: %v", err)
-		}
-	}
-
-	if err := yaml.Unmarshal(data, &e); err != nil {
-		return e, fmt.Errorf("error unmarshaling YAML to Env struct: %v", err)
-	}
-	applySessionIdentity(filepath.Base(name), &e)
-	return e, nil
-}
-
 // loadEnvMapReadOnly loads <env>.yaml as the map applyTemplate renders from,
 // migrating it in memory only: no backup, no write and no output. It reads the
 // same file generate reads (resolveEnvFilePath) and returns its path.

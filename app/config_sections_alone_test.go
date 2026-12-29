@@ -513,7 +513,7 @@ func TestMissingSettingIsNamed(t *testing.T) {
 		{"cloudfront_distributions: [{name: web, enabled: true, domain_aliases: [www.example.com], origins: [{name: a, type: custom, domain_name: example.org}]}]", "domain_aliases needs domain.enabled"},
 		{"cloudfront_distributions: [{name: web, enabled: true, logging: {enabled: true}, origins: [{name: a, type: custom, domain_name: example.org}]}]", "logging.bucket_name is missing"},
 		{"cloudfront_distributions: [{name: web, enabled: true, cache_behaviors: [{path_pattern: /b, origin_name: b}], origins: [{name: a, type: custom, domain_name: example.org}]}]", `cache_behaviors[0].origin_name is "b"`},
-		{"cloudfront_distributions: [{name: web, enabled: true, additional_zones: [{domain: example.net}], origins: [{name: a, type: custom, domain_name: example.org}]}]", "additional_zones[0].zone_id is missing"},
+		{"domain: {enabled: true, domain_name: example.com}\ncloudfront_distributions: [{name: web, enabled: true, domain_aliases: [www.example.net], additional_zones: [{domain: example.net}], origins: [{name: a, type: custom, domain_name: example.org}]}]", "additional_zones[0].zone_id is missing"},
 		// What is switched off is not refused.
 		{"domain: {enabled: false}\nses: {enabled: false}\ncognito: {enable_dashboard_client: true}", ""},
 		{"scheduled_tasks: [{name: report, enabled: false}]\ncloudfront_distributions: [{name: web, enabled: false}]", ""},

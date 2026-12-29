@@ -98,15 +98,15 @@ func sesZoneForDomain(envMap map[string]interface{}, sesDomain map[string]interf
 
 // sesMainZoneOrigin is the origin of module.domain's zone.
 func sesMainZoneOrigin(envMap map[string]interface{}, domain map[string]interface{}) string {
-	if computeStringField(domain, "root_zone_id") != "" {
-		// module.dns_delegation creates <env>.<domain> and module.domain
-		// looks it up.
-		return sesZoneCreated
+	create := domain["create_domain_zone"]
+	d := Domain{
+		RootZoneID:       computeStringField(domain, "root_zone_id"),
+		CreateDomainZone: create == nil || create == "" || isTruthy(create),
 	}
-	if create := domain["create_domain_zone"]; create == nil || create == "" || isTruthy(create) {
-		return sesZoneCreated
+	if d.zoneOwner() == zoneLookedUp {
+		return sesZoneExisting
 	}
-	return sesZoneExisting
+	return sesZoneCreated
 }
 
 // sesIsSubdomainOf is the isSubdomainOf template helper.

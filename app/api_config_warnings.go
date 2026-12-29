@@ -11,11 +11,7 @@ package main
 // (no env, unknown env); a YAML generate would refuse is a 200 carrying
 // configError.
 
-import (
-	"errors"
-	"net/http"
-	"os"
-)
+import "net/http"
 
 // configWarningsAPIInputs builds the inputs for the env-level sources. A seam
 // for tests. The web report has no region_drift: the server's AWS_REGION is
@@ -33,21 +29,11 @@ func getConfigWarnings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
 		return
 	}
-	if !configWarningsEnvExists(envName) {
+	// One whose file cannot be read or parsed is what configError is for.
+	if !webEnvExists(envName) {
 		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, collectEnvConfigWarnings(envName, configWarningsAPIInputs(envName)))
-}
-
-// configWarningsEnvExists reports whether envName is an environment of the
-// served project. One whose file cannot be read or parsed is: that is what the
-// report's configError is for.
-func configWarningsEnvExists(envName string) bool {
-	if validEnvName(envName) != nil {
-		return false
-	}
-	_, err := readProjectEnvFile("", envName)
-	return !errors.Is(err, os.ErrNotExist)
 }

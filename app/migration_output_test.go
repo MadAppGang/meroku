@@ -337,8 +337,8 @@ func TestReadOnlyLoadersPrintNothingForOldSchema(t *testing.T) {
 			}
 			return err
 		}},
-		{"loadEnvReadOnly", func() error {
-			_, err := loadEnvReadOnly("dev")
+		{"loadWebEnv", func() error {
+			_, err := loadWebEnv("dev")
 			return err
 		}},
 		{"collectEnvConfigWarnings", func() error {

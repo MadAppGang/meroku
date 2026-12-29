@@ -76,3 +76,46 @@ func TestSecretsOfAPlan(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+// A message can quote the token of a header without the word before it, and a
+// proxy the user and password of Basic.
+func TestCredentialsOfHeaders(t *testing.T) {
+	basic := base64.StdEncoding.EncodeToString([]byte("shop:planted-basic-password"))
+	script := "#!/bin/bash\ncurl -H \"Authorization: Bearer planted-script-token\" -H 'X-Api-Key: planted-api-key' https://example.com\n" +
+		"curl -H \"Authorization: $TOKEN\" https://example.com\necho the bearer authentication works\n"
+	state := maskOfState(t,
+		map[string]any{"environment": []any{map[string]any{"variables": map[string]any{
+			"UPSTREAM": "Bearer planted-variable-token", "PROXY": "Basic " + basic, "GIT": "token planted-git-token"}}}},
+		map[string]any{"origin": []any{map[string]any{"custom_header": []any{map[string]any{"name": "Authorization", "value": "Bearer planted-origin-token"}}}}},
+		map[string]any{"custom_headers": "customHeaders:\n  - headers:\n    - key: Authorization\n      value: Bearer planted-app-token\n"},
+		map[string]any{"user_data": base64.StdEncoding.EncodeToString([]byte(script))},
+		map[string]any{"environment_variables": map[string]any{"HEADERS": `{"Authorization":"Bearer planted-json-token","Accept":"text/html"}`}},
+	)
+	r := &runHandle{mask: newTextMask(nil)}
+	if _, err := r.maskPlan([]byte(`{"resource_changes":[{"change":{"actions":["create"],"after":{"header":"Bearer planted-plan-token"},"after_sensitive":{"header":true}}}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	secrets, _ := configSecrets(map[string]interface{}{"workload": map[string]interface{}{"backend_env_variables": map[string]interface{}{
+		"UPSTREAM": "Bearer planted-yaml-token"}}}, configSecretRules)
+
+	for _, test := range []struct {
+		mask    *textMask
+		secrets []string
+	}{
+		{state, []string{"planted-variable-token", basic, "planted-basic-password", "planted-git-token", "planted-origin-token", "planted-app-token",
+			"planted-script-token", "planted-api-key", "planted-json-token"}},
+		{r.mask, []string{"planted-plan-token"}},
+		{newTextMask(secrets), []string{"planted-yaml-token"}},
+	} {
+		for _, secret := range test.secrets {
+			if got := test.mask.text("401 for " + secret + "."); strings.Contains(got, secret) {
+				t.Errorf("not masked: %s", got)
+			}
+		}
+	}
+	for _, plain := range []string{"authentication failed for text/html", "arn:aws:secretsmanager:eu-central-1:000000000000:secret:shop-dev"} {
+		if got := state.text(plain); got != plain {
+			t.Errorf("unreadable: %s", got)
+		}
+	}
+}

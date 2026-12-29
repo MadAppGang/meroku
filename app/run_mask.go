@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -202,7 +203,65 @@ func (c *secretCollector) collect(name string, value interface{}, field bool) {
 	}
 	if text := scalarText(value); text != "" {
 		c.found = append(c.found, secretValue{Name: name, Value: text, Field: field})
+		for _, s := range headerCredentials(name, text) {
+			s.Field = field
+			c.found = append(c.found, s)
+		}
 	}
+}
+
+// Credentials inside a value. A message can quote the token of a header without
+// the word before it.
+var (
+	reCredential   = regexp.MustCompile(`(?i)^(bearer|basic|token|apikey|digest)[ \t]+(\S.*)$`)
+	reBearer       = regexp.MustCompile(`(?i)\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
+	reSecretHeader = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:auth|authorization|cookie|credentials?|key|password|secret|signature|token|value))(?::[ \t]+["']?|["'][ \t]*:[ \t]*["'])([^\r\n"']+)`)
+)
+
+// reCredentialScheme is the word before a credential, which is none itself.
+var reCredentialScheme = regexp.MustCompile(`(?i)^(bearer|basic|token|apikey|digest)$`)
+
+// proseLen is the first length at which a word after "bearer" is a token also
+// without a digit in it.
+const proseLen = 20
+
+// headerCredentials are the credentials that the value called name has as an
+// HTTP header, or as text with such headers, each by itself.
+func headerCredentials(name, value string) []secretValue {
+	var out []secretValue
+	add := func(name, text string) {
+		// A reference to a variable is no value.
+		if text = strings.TrimSpace(text); text != "" && !strings.HasPrefix(text, "$") {
+			out = append(out, secretValue{Name: name, Value: text})
+		}
+	}
+	credential := func(name, text string) bool {
+		m := reCredential.FindStringSubmatch(strings.TrimSpace(text))
+		if m == nil {
+			return false
+		}
+		add(name, m[2])
+		if strings.EqualFold(m[1], "basic") {
+			if login, err := base64.StdEncoding.DecodeString(m[2]); err == nil && utf8.Valid(login) {
+				_, password, _ := strings.Cut(string(login), ":")
+				add(name, password)
+			}
+		}
+		return true
+	}
+	if !strings.Contains(value, "\n") && credential(name, value) {
+		return out
+	}
+	for _, m := range reSecretHeader.FindAllStringSubmatch(value, -1) {
+		add(m[1], m[2])
+		credential(m[1], m[2])
+	}
+	for _, m := range reBearer.FindAllStringSubmatch(value, -1) {
+		if len(m[1]) >= proseLen || strings.ContainsAny(m[1], "0123456789") {
+			credential(name, m[0])
+		}
+	}
+	return out
 }
 
 // scalarText is the text of a YAML scalar as the generated Terraform has it.

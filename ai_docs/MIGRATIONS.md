@@ -321,7 +321,7 @@ To add a new migration for schema changes:
    ```
 
    The writer is `os.Stdout` when the file is rewritten (`loadEnvWithMigration`,
-   `meroku migrate`) and `io.Discard` for the read-only loads (`loadEnvReadOnly`,
+   `meroku migrate`) and `io.Discard` for the read-only loads (`loadWebEnv`, `loadWebEnvMap`,
    `loadEnvMapReadOnly`). The read-only loads run on every `GET /api/config-warnings` and before
    a TUI deploy, so a migration that prints to stdout puts its text on the web server's console
    and over the deploy warnings screen. See
@@ -492,8 +492,9 @@ loadEnv()
 
 ### Read-only loads
 
-`loadEnvReadOnly` (used by the web API's GET handlers) and `loadEnvMapReadOnly` (used by the
-configuration warnings collector) migrate in memory and never write the file:
+`loadWebEnv` and `loadWebEnvMap` (used by the web API, for the served project only) and
+`loadEnvMapReadOnly` (used by the configuration warnings of the TUI) migrate in memory and never
+write the file:
 
 ```
 loadEnvMapReadOnly(env)

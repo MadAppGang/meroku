@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v2"
 	"madappgang.com/meroku/filelock"
 	"madappgang.com/meroku/yamledit"
 )
@@ -23,6 +26,10 @@ type envFile struct {
 	Data   []byte
 	Digest yamledit.Digest // of the content on disk that Data was made from
 	Mode   os.FileMode
+
+	// within is the directory the file was proven to be in, for a file that
+	// must not be read from anywhere else. "" is no such limit.
+	within string
 }
 
 // readEnvFile reads the YAML of environment name from where the loaders find
@@ -66,9 +73,29 @@ func readProjectEnvFile(root, name string) (envFile, error) {
 		if !inside {
 			return envFile{}, fmt.Errorf("%s leads out of the project: %w", path, os.ErrNotExist)
 		}
-		return readEnvFileAt(path)
+		f, err := readEnvFileAt(path)
+		f.within = cmp.Or(root, ".")
+		return f, err
 	}
 	return envFile{}, fmt.Errorf("environment file '%s.yaml' not found in the project: %w", name, os.ErrNotExist)
+}
+
+// reread reads the file again from the path it was read from. It looks nowhere
+// else when the file is gone, and a file of readProjectEnvFile must still be in
+// its project.
+func (f envFile) reread() (envFile, error) {
+	if f.within != "" {
+		inside, err := insideProject(f.within, f.Path)
+		if err != nil {
+			return envFile{}, err
+		}
+		if !inside {
+			return envFile{}, fmt.Errorf("%s leads out of the project: %w", f.Path, os.ErrNotExist)
+		}
+	}
+	fresh, err := readEnvFileAt(f.Path)
+	fresh.within = f.within
+	return fresh, err
 }
 
 // insideProject reports whether the file at path is in the project directory
@@ -188,6 +215,53 @@ func (f envFile) decode() (map[string]interface{}, error) {
 	return data, nil
 }
 
+// name returns the name of the environment.
+func (f envFile) name() string { return strings.TrimSuffix(filepath.Base(f.Path), ".yaml") }
+
+// loadEnv returns the environment as loadEnvWithMigration does, but migrates it
+// in memory only: no backup, no write and no output. It is for callers that
+// only read the config, such as a GET handler, which must not rewrite the
+// user's YAML as a side effect.
+func (f envFile) loadEnv() (Env, error) {
+	var e Env
+
+	data := f.Data
+	dataMap := map[string]interface{}{}
+	if err := yaml.Unmarshal(data, &dataMap); err != nil {
+		return e, fmt.Errorf("error unmarshaling YAML: %v", err)
+	}
+	currentVersion := detectSchemaVersion(dataMap)
+	if err := checkSchemaNotNewer(f.Path, currentVersion); err != nil {
+		return e, err
+	}
+	if currentVersion < CurrentSchemaVersion {
+		if err := applyMigrations(dataMap, currentVersion, io.Discard); err != nil {
+			return e, fmt.Errorf("migration failed: %w", err)
+		}
+		var err error
+		if data, err = yaml.Marshal(dataMap); err != nil {
+			return e, fmt.Errorf("error marshaling migrated data: %v", err)
+		}
+	}
+
+	if err := yaml.Unmarshal(data, &e); err != nil {
+		return e, fmt.Errorf("error unmarshaling YAML to Env struct: %v", err)
+	}
+	applySessionIdentity(f.name(), &e)
+	return e, nil
+}
+
+// loadEnvMap returns the map applyTemplate renders from, migrated in memory
+// only.
+func (f envFile) loadEnvMap() (map[string]interface{}, error) {
+	envMap, err := loadEnvMapFromBytes(f.Data, f.Path)
+	if err != nil {
+		return nil, err
+	}
+	applySessionIdentityMap(f.name(), envMap)
+	return envMap, nil
+}
+
 // yamlChange is a proven new text for an env YAML that has not been written.
 type yamlChange struct {
 	From envFile
@@ -232,7 +306,7 @@ func (f envFile) commentNotes(comments []yamledit.LostComment) []commentNote {
 	if len(comments) == 0 {
 		return nil
 	}
-	texts, err := maskedComments(f, strings.TrimSuffix(filepath.Base(f.Path), ".yaml"), comments)
+	texts, err := maskedComments(f, f.name(), comments)
 	data, _ := yamledit.Decode(f.Data)
 	notes := make([]commentNote, len(comments))
 	for i, c := range comments {
@@ -346,7 +420,7 @@ func editEnvFields(root, name string, set map[string]interface{}) error {
 func editEnvFileFields(f envFile, set map[string]interface{}, opts envWriteOptions) (backup string, err error) {
 	opts.Locked = true
 	err = withEnvYAMLLock(f.Root, func() error {
-		fresh, err := readEnvFileAt(f.Path)
+		fresh, err := f.reread()
 		if err != nil {
 			return err
 		}

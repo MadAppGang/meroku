@@ -52,7 +52,7 @@ const (
 	// of starting an apply that is guaranteed to stall.
 	dnsPlanBlocked
 
-	// dnsPlanMissingZone - create_domain_zone is false but no such zone exists in
+	// dnsPlanMissingZone - the zone is to be looked up but no such zone exists in
 	// this account. Today this surfaces as an opaque data.aws_route53_zone error.
 	dnsPlanMissingZone
 
@@ -61,7 +61,14 @@ const (
 	// before anything else, so the apply writes into the zone the pre-flight
 	// checks instead of creating another one.
 	dnsPlanAdopt
+
+	// dnsPlanApplyCreates - module.dns_delegation creates the zone and its
+	// delegation. Normal apply, with nothing to do before it.
+	dnsPlanApplyCreates
 )
+
+// publicNSLookup asks the public resolvers for the nameservers of a zone.
+var publicNSLookup = queryNameservers
 
 func (p dnsPlan) String() string {
 	switch p {
@@ -77,6 +84,8 @@ func (p dnsPlan) String() string {
 		return "missing-zone"
 	case dnsPlanAdopt:
 		return "adopt"
+	case dnsPlanApplyCreates:
+		return "apply-creates"
 	}
 	return "unknown"
 }
@@ -236,19 +245,25 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	}
 	res.ParentDomain = strings.TrimSuffix(getParentDomain(res.ZoneName), ".")
 
+	owner := e.Domain.zoneOwner()
+	zones, err := hostedZonesLookup(ctx, e.AWSProfile, res.ZoneName)
+	if err != nil {
+		return res, err
+	}
 	var zoneID string
 	var zoneNS []string
-	if e.Domain.CreateDomainZone {
+	switch {
+	case len(zones) == 0:
+	case owner == zoneLookedUp:
+		zoneID, zoneNS = zones[0].ID, zones[0].Nameservers
+	default:
 		// The zone the apply writes to is the one in terraform state.
-		zones, err := hostedZonesLookup(ctx, e.AWSProfile, res.ZoneName)
-		if err != nil {
-			return res, err
+		delegatedNS, _ := delegationLookup(res.ZoneName)
+		choose := chooseZone
+		if owner == zoneOfDelegation {
+			choose = chooseDelegatedZone
 		}
-		var delegatedNS []string
-		if len(zones) > 0 {
-			delegatedNS, _ = delegationLookup(res.ZoneName)
-		}
-		choice := chooseZone(stateZoneLookup(e), zones, delegatedNS)
+		choice := choose(stateZoneLookup(e), zones, delegatedNS)
 		if choice.Blocked != "" {
 			res.Plan = dnsPlanMissingZone
 			res.Reason = choice.Blocked
@@ -271,23 +286,24 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 			}
 			return res, nil
 		}
-	} else {
-		var err error
-		zoneID, zoneNS, err = findHostedZoneByName(ctx, e.AWSProfile, res.ZoneName)
-		if err != nil {
-			return res, err
-		}
 	}
 	res.ZoneID = zoneID
 	res.ZoneNameservers = zoneNS
 
 	// Zone absent.
 	if zoneID == "" {
-		if e.Domain.CreateDomainZone {
+		switch owner {
+		case zoneOfDomain:
 			res.Plan = dnsPlanBootstrap
 			res.Reason = fmt.Sprintf(
 				"zone %s does not exist yet — create it first, delegate it, then deploy the rest",
 				res.ZoneName)
+			return res, nil
+		case zoneOfDelegation:
+			res.Plan = dnsPlanApplyCreates
+			res.Reason = fmt.Sprintf(
+				"the apply creates zone %s and delegates to it from the root zone %s",
+				res.ZoneName, e.Domain.RootZoneID)
 			return res, nil
 		}
 		res.Plan = dnsPlanMissingZone
@@ -300,7 +316,7 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	// Zone present — is the internet actually pointed at it?
 	// A resolution error here means "cannot prove delegation", which we treat the
 	// same as absent: better to stop and show the records than to stall an apply.
-	publicNS, nsErr := queryNameservers(res.ZoneName)
+	publicNS, nsErr := publicNSLookup(res.ZoneName)
 	if nsErr == nil {
 		res.PublicNameservers = publicNS
 	}
@@ -386,6 +402,10 @@ func describeDNSPlan(res dnsPreflightResult) string {
 		return "🌐 DNS: skipped (no custom domain)\n"
 	case dnsPlanAdopt:
 		b.WriteString("🌐 DNS: importing the existing zone into terraform state\n")
+		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
+		return b.String()
+	case dnsPlanApplyCreates:
+		b.WriteString("🌐 DNS: the apply creates the zone and its delegation\n")
 		b.WriteString(fmt.Sprintf("   %s\n", res.Reason))
 		return b.String()
 	case dnsPlanNormal:

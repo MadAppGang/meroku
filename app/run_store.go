@@ -35,9 +35,12 @@ import (
 const (
 	runFormat = 1
 
-	runsKept        = 20
-	planLifetime    = 24 * time.Hour
-	runPollInterval = 100 * time.Millisecond
+	runsKept     = 20
+	planLifetime = 24 * time.Hour
+	// unmaskedOutputKept is how long a person can read output that could not be
+	// masked. It goes at the next run after that.
+	unmaskedOutputKept = 24 * time.Hour
+	runPollInterval    = 100 * time.Millisecond
 	// runStartGrace is how long a run may take from its creation until its
 	// worker holds worker.lock. A worker that is later ends without doing
 	// anything, so readers can call an older run without a worker dead.
@@ -1002,7 +1005,7 @@ func (s *runStore) clean(env, current string) error {
 		}
 		kept++
 	}
-	return errors.Join(problems...)
+	return errors.Join(append(problems, s.dropUnmaskedOutput(env))...)
 }
 
 // cleanRun cleans up one run whose worker is not alive. usable reports a plan
@@ -1041,6 +1044,66 @@ func (s *runStore) cleanRun(id, dir string) (usable, remove bool, err error) {
 func runFileExists(dir, name string) bool {
 	_, err := os.Stat(filepath.Join(dir, name))
 	return err == nil
+}
+
+// unmaskedOutputPath is where the output of Terraform goes that run id could not
+// mask. It is not with the runs, whose files are for tools to read.
+func (s *runStore) unmaskedOutputPath(id string) string {
+	return filepath.Join(s.root, ".meroku", "unmasked", id+".log")
+}
+
+// keepUnmaskedOutput keeps Terraform's raw output of run id for a person to
+// read, and returns its path from the project directory.
+func (s *runStore) keepUnmaskedOutput(id string) (string, error) {
+	dir, err := s.dir(id)
+	if err != nil {
+		return "", err
+	}
+	var output []byte
+	for _, name := range []string{tfStdoutRawFile, tfStderrRawFile} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		output = append(output, data...)
+	}
+	if _, err := ensureMerokuDir(s.root); err != nil {
+		return "", err
+	}
+	path := s.unmaskedOutputPath(id)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	if err := writePrivateFile(path, output); err != nil {
+		return "", err
+	}
+	return projectPath(s.root, path), nil
+}
+
+// dropUnmaskedOutput deletes the raw output that runs of env have kept for a
+// person, once it is a day old or its run is gone.
+func (s *runStore) dropUnmaskedOutput(env string) error {
+	entries, err := os.ReadDir(filepath.Dir(s.unmaskedOutputPath("")))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var problems []error
+	for _, e := range entries {
+		id := strings.TrimSuffix(e.Name(), ".log")
+		of, _, ok := parseRunID(id)
+		if !ok || of != env {
+			continue
+		}
+		info, err := e.Info()
+		if err == nil && s.now().Sub(info.ModTime()) < unmaskedOutputKept && runFileExists(filepath.Join(s.runsDir(), id), runRecordFile) {
+			continue
+		}
+		problems = append(problems, removeFile(s.unmaskedOutputPath(id)))
+	}
+	return errors.Join(problems...)
 }
 
 func removeRawFiles(dir string) error {

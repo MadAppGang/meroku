@@ -743,16 +743,56 @@ type Domain struct {
 	AdditionalDomains []AdditionalDomain `yaml:"additional_domains,omitempty"`
 }
 
-// UnmarshalYAML reads a domain block. A block without create_domain_zone creates
-// the zone, as in env/main.hbs.
+// UnmarshalYAML reads a domain block. A block without create_domain_zone, or
+// with an empty one, creates the zone, as in env/main.hbs.
 func (d *Domain) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	type plain Domain
-	read := plain{CreateDomainZone: true}
+	var read plain
 	if err := unmarshal(&read); err != nil {
 		return err
 	}
+	var given struct {
+		CreateDomainZone *bool `yaml:"create_domain_zone"`
+	}
+	if err := unmarshal(&given); err != nil {
+		return err
+	}
 	*d = Domain(read)
+	d.CreateDomainZone = given.CreateDomainZone == nil || *given.CreateDomainZone
 	return nil
+}
+
+// zoneOwner says what makes the hosted zone of an environment.
+type zoneOwner int
+
+const (
+	// zoneLookedUp - the zone exists already and the apply only reads it.
+	zoneLookedUp zoneOwner = iota
+	// zoneOfDomain - module.domain creates it.
+	zoneOfDomain
+	// zoneOfDelegation - module.dns_delegation creates it and writes the NS
+	// record in the root zone.
+	zoneOfDelegation
+)
+
+// zoneOwner is the choice env/main.hbs makes: with root_zone_id set it never
+// reads create_domain_zone.
+func (d Domain) zoneOwner() zoneOwner {
+	switch {
+	case d.RootZoneID != "":
+		return zoneOfDelegation
+	case d.CreateDomainZone:
+		return zoneOfDomain
+	}
+	return zoneLookedUp
+}
+
+// zoneAddress is where terraform state holds the zone that the apply creates.
+func (d Domain) zoneAddress() string {
+	if d.zoneOwner() == zoneOfDelegation {
+		return delegatedZoneAddress
+	}
+	return zoneTargetAddress
 }
 
 type PostgresEngineVersion string

@@ -236,7 +236,7 @@ func runMCPTool(ctx context.Context, t mcpTool, c *mcpCall, args json.RawMessage
 	if c.args, err = t.checkArguments(args); err != nil {
 		return nil, err
 	}
-	return t.Run(ctx, c)
+	return t.Run(withProfileIdentity(ctx), c)
 }
 
 // mcpCall is one call of a tool.

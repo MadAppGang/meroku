@@ -159,7 +159,7 @@ func runLocked(store *runStore, id, dir string) int {
 	}
 
 	h := &runHandle{store: store, dir: dir, record: rec, mask: newTextMask(nil)}
-	h.ctx, h.cancel = context.WithCancelCause(context.Background())
+	h.ctx, h.cancel = context.WithCancelCause(withProfileIdentity(context.Background()))
 	// Before the record says running: from then on a signal is a cancel request.
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -224,7 +224,7 @@ func (h *runHandle) useEnvironment() error {
 		registerSecret(os.Getenv(name))
 	}
 	env := h.record.Env
-	f, err := readEnvFile(h.store.root, env)
+	f, err := readProjectEnvFile(h.store.root, env)
 	if errors.Is(err, fs.ErrNotExist) {
 		return &toolError{Code: codeEnvNotFound, Message: fmt.Sprintf("there is no environment %q in this project", env), NextStep: "Call env_list."}
 	}
@@ -448,8 +448,19 @@ func (h *runHandle) terraform() tfChildOptions {
 				return err
 			}
 		}
-		return cmd.Start()
+		return startRunChild(cmd)
 	}}
+}
+
+// startRunChild starts a Terraform child of a run.
+var startRunChild = (*exec.Cmd).Start
+
+// say prints what Terraform wrote. It takes the whole output at once: a quoted
+// credential, or a secret with line breaks, can go over several lines.
+func (h *runHandle) say(lines []string) {
+	if len(lines) > 0 {
+		fmt.Println(h.mask.text(withoutCredentials(stripAnsiEscapeCodes(strings.Join(lines, "\n")))))
+	}
 }
 
 // consume uses up the plan the run applies. It is called right before the
@@ -480,7 +491,7 @@ func (h *runHandle) consume() error {
 	}
 	_, err = f.WriteString(rec.ID + "\n")
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return fmt.Errorf("claiming the plan: %w", err)
+		return fmt.Errorf("claiming the plan: %w", errors.Join(err, removeFile(f.Name())))
 	}
 	return h.update(func(r *runRecord) { r.Claimed = true })
 }

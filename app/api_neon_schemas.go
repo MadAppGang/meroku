@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -56,12 +55,7 @@ func getNeonSchemas(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env and database parameters are required")
 		return
 	}
-	names, err := listEnvironmentNames()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, redactSecrets(err.Error()))
-		return
-	}
-	if !slices.Contains(names, envName) {
+	if !webEnvExists(envName) {
 		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
 		return
 	}

@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -261,12 +260,7 @@ func getNeonLookup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
 		return
 	}
-	names, err := listEnvironmentNames()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, redactSecrets(err.Error()))
-		return
-	}
-	if !slices.Contains(names, envName) {
+	if !webEnvExists(envName) {
 		writeAPIError(w, http.StatusBadRequest, "unknown environment: "+envName)
 		return
 	}

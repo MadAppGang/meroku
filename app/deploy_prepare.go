@@ -50,6 +50,9 @@ type deployPolicy struct {
 	AllowCommentLoss bool
 	// Child is how the Terraform children that can run for long are started.
 	Child tfChildOptions
+	// Say prints what such a child wrote, once it has ended. Nil prints each
+	// line as it comes.
+	Say func(lines []string)
 }
 
 // preparedEnv is an environment whose local files are ready for a stage.
@@ -139,16 +142,19 @@ func (s stage) planOptions(dir string) planOptions {
 type stageRunner struct {
 	// Terraform applies the stage's Terraform plan.
 	Terraform func(ctx context.Context, o planOptions) error
-	// Claim is called once, after every check of applyStage and right before
-	// the first change. Its error stops the stage. Nil is no claim.
-	Claim func() error
+	// Claim is called once in a stage without a Terraform plan, after every
+	// check of applyStage. It makes the first change itself, by calling change,
+	// so nothing comes between the claim and the change. Its error stops the
+	// stage. Nil is no claim. In the other stages the first change is the start
+	// of Terraform, which is the part of the function above.
+	Claim func(change func() error) error
 }
 
 // loadEnvOfRoot loads environment name of the project at root, migrated in
 // memory only, with the identity of this session. Only a YAML inside root is
 // read.
 func loadEnvOfRoot(root, name string) (Env, error) {
-	f, err := readEnvFileInside(root, name)
+	f, err := readProjectEnvFile(root, name)
 	if err != nil {
 		return Env{}, err
 	}
@@ -166,29 +172,6 @@ func loadEnvOfRoot(root, name string) (Env, error) {
 	}
 	applySessionIdentity(name, &e)
 	return e, nil
-}
-
-func readEnvFileInside(root, name string) (envFile, error) {
-	f, err := readEnvFile(root, name)
-	if err != nil {
-		return envFile{}, err
-	}
-	dir := root
-	if dir == "" {
-		dir = "."
-	}
-	absRoot, err := filepath.Abs(dir)
-	if err != nil {
-		return envFile{}, err
-	}
-	absPath, err := filepath.Abs(f.Path)
-	if err != nil {
-		return envFile{}, err
-	}
-	if !pathWithin(absRoot, absPath) {
-		return envFile{}, fmt.Errorf("environment file '%s.yaml' not found in %s: %w", name, absRoot, os.ErrNotExist)
-	}
-	return f, nil
 }
 
 // prepareEnv brings env's YAML to the current schema, checks that this machine
@@ -329,7 +312,7 @@ func (p *preparedEnv) migrate() error {
 	if err != nil {
 		return err
 	}
-	if p.YAML, err = readEnvFileInside(p.Root, p.Name); err != nil {
+	if p.YAML, err = readProjectEnvFile(p.Root, p.Name); err != nil {
 		return err
 	}
 	if p.Env, err = loadEnvOfRoot(p.Root, p.Name); err != nil {
@@ -342,7 +325,7 @@ func (p *preparedEnv) migrate() error {
 // checked: a file with other content than the one read here is a
 // *yamledit.ChangedError.
 func (p *preparedEnv) writeMigration() error {
-	f, err := readEnvFileInside(p.Root, p.Name)
+	f, err := readProjectEnvFile(p.Root, p.Name)
 	if errors.Is(err, os.ErrNotExist) {
 		return &toolError{Code: codeEnvNotFound, Message: fmt.Sprintf("there is no environment %q in this project", p.Name), NextStep: "Call env_list."}
 	}
@@ -585,14 +568,22 @@ func (p *preparedEnv) init(ctx context.Context) error {
 	default:
 		return nil
 	}
-	run, err := runInitProcess(ctx, p.Dir, initOptions{Flags: flags, tfChildOptions: p.policy.Child}, p.logLine)
+	var said []string
+	run, err := runInitProcess(ctx, p.Dir, initOptions{Flags: flags, tfChildOptions: p.policy.Child}, func(l tfLine) {
+		if p.policy.Say == nil {
+			fmt.Fprintln(p.out, l.Text)
+		} else {
+			said = append(said, l.Text)
+		}
+	})
+	if len(said) > 0 {
+		p.policy.Say(said)
+	}
 	if err != nil {
 		return p.toolError(newTerraformRunError("init", run, err))
 	}
 	return nil
 }
-
-func (p *preparedEnv) logLine(l tfLine) { fmt.Fprintln(p.out, l.Text) }
 
 // checkNeonTerraform checks that the resolved Terraform can run the Neon
 // modules, for an environment that turned out to have Neon objects in state.
@@ -883,13 +874,9 @@ var errStageChanged = errors.New("what this stage would do has changed since it 
 // applyStage does s, and nothing that s does not name. It is the only function
 // here that changes AWS, Neon or Terraform state.
 func applyStage(ctx context.Context, p *preparedEnv, s stage, run stageRunner) error {
-	claim := run.Claim
-	if claim == nil {
-		claim = func() error { return nil }
-	}
 	switch s.Name {
 	case stageStateBackend:
-		return createStateBackend(ctx, p, s, claim)
+		return createStateBackend(ctx, p, s, run.Claim)
 
 	case stageNeonRelease:
 		job := s.release
@@ -914,9 +901,6 @@ func applyStage(ctx context.Context, p *preparedEnv, s stage, run stageRunner) e
 		if len(p.NeonConnections) > 0 {
 			ctx = withNeonCredentials(ctx, true)
 		}
-		if err := claim(); err != nil {
-			return err
-		}
 		if s.replacesZone != "" {
 			if out, err := terraformInEnv(tfState, p.Dir, p.Env.AWSProfile, "state", "rm", zoneTargetAddress); err != nil {
 				return fmt.Errorf("terraform state rm %s: %w\n%s", zoneTargetAddress, err, lastLines(out, 12))
@@ -929,7 +913,7 @@ func applyStage(ctx context.Context, p *preparedEnv, s stage, run stageRunner) e
 
 // createStateBackend creates the missing parts of the state backend, if they
 // are still the ones s names.
-func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func() error) error {
+func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func(change func() error) error) error {
 	missing, err := missingStateBackend(ctx, p.Env)
 	if err != nil {
 		return err
@@ -941,10 +925,8 @@ func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func
 	if err != nil {
 		return err
 	}
-	if err := claim(); err != nil {
-		return err
-	}
-	for _, item := range missing {
+	create := func(item stageItem) error {
+		var err error
 		switch item.Kind {
 		case itemS3Bucket:
 			err = createStateBucket(ctx, cfg, item.Name, item.Region)
@@ -955,6 +937,19 @@ func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func
 			return fmt.Errorf("creating %s: %w", item.Name, err)
 		}
 		fmt.Fprintf(p.out, "Created %s\n", item.Name)
+		return nil
+	}
+	if claim != nil {
+		first := missing[0]
+		if err := claim(func() error { return create(first) }); err != nil {
+			return err
+		}
+		missing = missing[1:]
+	}
+	for _, item := range missing {
+		if err := create(item); err != nil {
+			return err
+		}
 	}
 	return nil
 }

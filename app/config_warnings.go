@@ -227,6 +227,9 @@ func printGenerateNotices(w io.Writer, notices []string) {
 // warningInputs is what the env-level warning sources read from outside the
 // env map.
 type warningInputs struct {
+	// Load reads the environment and returns the path of its YAML. nil is
+	// loadEnvMapReadOnly.
+	Load func(env string) (path string, envMap map[string]interface{}, err error)
 	// EnvName is the env file stem.
 	EnvName string
 	// EnvFile is the path the YAML was read from; its directory is where the
@@ -259,11 +262,13 @@ func defaultWarningInputs(env string) warningInputs {
 	}
 }
 
-// webWarningInputs is defaultWarningInputs without region_drift. The web
-// server's AWS_REGION is whatever environment was last selected, so it says
-// nothing about the shell a deploy will run in.
+// webWarningInputs is defaultWarningInputs for an environment of the served
+// project, without region_drift. The web server's AWS_REGION is whatever
+// environment was last selected, so it says nothing about the shell a deploy
+// will run in.
 func webWarningInputs(env string) warningInputs {
 	in := defaultWarningInputs(env)
+	in.Load = loadWebEnvMap
 	in.AmbientRegion = nil
 	return in
 }
@@ -375,7 +380,11 @@ func collectEnvConfigWarnings(env string, in warningInputs) (report ConfigWarnin
 		}
 	}()
 
-	envFile, envMap, err := loadEnvMapReadOnly(env)
+	load := in.Load
+	if load == nil {
+		load = loadEnvMapReadOnly
+	}
+	envFile, envMap, err := load(env)
 	if err != nil {
 		report.ConfigError = err.Error()
 		return report

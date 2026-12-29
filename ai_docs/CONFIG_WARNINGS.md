@@ -318,7 +318,7 @@ the TUI deploy screen.
 | Caller | `out` |
 |---|---|
 | `loadEnvWithMigration`, `meroku migrate` (`migrateFileIfNeeded`) | `os.Stdout` |
-| `loadEnvReadOnly`, `loadEnvMapReadOnly` | `io.Discard` |
+| `loadWebEnv`, `loadWebEnvMap`, `loadEnvMapReadOnly` | `io.Discard` |
 
 ## Extending the checks
 

@@ -15,6 +15,11 @@ import (
 // very thing that cannot succeed before delegation exists.
 const zoneTargetAddress = "module.domain.aws_route53_zone.domain[0]"
 
+// delegatedZoneAddress is the address of the hosted zone of an environment with
+// domain.root_zone_id. It is no target: the main apply creates the zone together
+// with its delegation, before the certificate.
+const delegatedZoneAddress = "module.dns_delegation.aws_route53_zone.subdomain"
+
 // apexNSTargetAddress is the record that republishes the new zone's own NS set
 // at a 300s TTL instead of the 172800s Route53 creates it with.
 //

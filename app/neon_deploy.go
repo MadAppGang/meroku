@@ -124,9 +124,9 @@ type neonReleaseJob struct {
 	View    NeonStateView
 	Read    stateVersionRead
 	ReadErr error
-	// Claim runs after every check and before the first change. Its error
-	// stops the release.
-	Claim func() error
+	// Claim is stageRunner.Claim. The first change is the record of what is
+	// kept.
+	Claim func(change func() error) error
 }
 
 // due reports whether there is anything to release.
@@ -200,17 +200,22 @@ func releaseNeonObjects(ctx context.Context, out io.Writer, tf terraformRunner, 
 // state. A failed Kept write releases nothing, and a failed removal takes the
 // entries out of the Kept file again.
 func (j neonReleaseJob) release(ctx context.Context, out io.Writer, tf terraformRunner, flags ...string) error {
-	if j.Claim != nil {
-		if err := j.Claim(); err != nil {
-			return err
+	var before []NeonKeptEntry
+	record := func() (err error) {
+		if before, err = loadNeonKept(j.Root, j.EnvName); err == nil {
+			err = recordNeonKept(j.Root, j.EnvName, j.Kept)
 		}
+		if err != nil {
+			return fmt.Errorf("%w; nothing was released from Terraform state", err)
+		}
+		return nil
 	}
-	before, err := loadNeonKept(j.Root, j.EnvName)
-	if err == nil {
-		err = recordNeonKept(j.Root, j.EnvName, j.Kept)
+	claim := j.Claim
+	if claim == nil {
+		claim = func(change func() error) error { return change() }
 	}
-	if err != nil {
-		return fmt.Errorf("%w; nothing was released from Terraform state", err)
+	if err := claim(record); err != nil {
+		return err
 	}
 	if len(j.Addresses) > 0 {
 		args := append(append([]string{"state", "rm"}, flags...), j.Addresses...)

@@ -88,7 +88,9 @@ var replacementRules = []replacementRule{
 	{Path: "domain.enabled", When: Removed, Effect: Deletes, Loses: "the DNS records of a zone meroku created",
 		Text: "The certificate, the API address and a zone that meroku created are deleted."},
 	{Path: "domain.create_domain_zone", When: Changed, Effect: Deletes, Default: "true", Loses: "the DNS records of the zone",
-		If:   func(_, _ yamlMapping, was, _ string) bool { return was == "true" },
+		If: func(before, _ yamlMapping, was, _ string) bool {
+			return Domain{RootZoneID: settingText(before, "domain.root_zone_id"), CreateDomainZone: was == "true"}.zoneOwner() == zoneOfDomain
+		},
 		Text: "The zone that meroku created is deleted with its records."},
 	{Path: "domain.additional_domains[].domain", When: Removed | Renamed, Effect: Deletes, Loses: "the DNS records of a zone meroku created",
 		Text: "The certificate of the old domain is deleted, and its zone when meroku created it. The domains below a removed one in the list are created again."},

@@ -265,7 +265,7 @@ func (e *configEdit) read() error {
 		return &toolError{Code: codeEnvNotFound, Message: err.Error(), NextStep: "Call env_list."}
 	}
 	var err error
-	e.file, err = readEnvFileInside(e.root, e.change.Env)
+	e.file, err = readProjectEnvFile(e.root, e.change.Env)
 	if errors.Is(err, os.ErrNotExist) {
 		missing := &toolError{Code: codeEnvNotFound, Message: fmt.Sprintf("There is no environment %q in this project.", e.change.Env), NextStep: "Call env_list."}
 		if names, err := listEnvironmentNames(); err == nil {

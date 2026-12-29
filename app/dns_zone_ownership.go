@@ -2,7 +2,7 @@ package main
 
 // dns_zone_ownership.go decides which hosted zone the DNS pre-flight checks.
 //
-// A zone created by meroku belongs to terraform state at zoneTargetAddress,
+// A zone created by meroku belongs to terraform state at Domain.zoneAddress,
 // and every record the apply writes goes into that zone. Route53 lets several
 // public zones share one name, so a lookup by name can return a zone the
 // apply never writes to: one left behind when state was cleared, for example.
@@ -139,6 +139,24 @@ func chooseZone(state stateZone, zones []hostedZone, delegatedNS []string) zoneC
 		len(zones), strings.Join(ids, ", "))}
 }
 
+// chooseDelegatedZone decides which zone an environment with domain.root_zone_id
+// uses. module.dns_delegation owns that zone and writes its delegation, so
+// nothing is imported. No zone in the choice means that the apply creates one.
+func chooseDelegatedZone(state stateZone, zones []hostedZone, delegatedNS []string) zoneChoice {
+	if !state.Known {
+		return chooseZone(stateZone{}, zones, delegatedNS)
+	}
+	var c zoneChoice
+	for _, z := range zones {
+		if z.ID == state.ZoneID {
+			c.Zone = z
+		} else {
+			c.Strays = append(c.Strays, z.ID)
+		}
+	}
+	return c
+}
+
 var hostedZonesLookup = findHostedZonesByName
 
 // findHostedZonesByName lists every public zone named zoneName in the account.
@@ -223,16 +241,16 @@ var stateZoneLookup = func(e Env) stateZone {
 	if err != nil {
 		return stateZone{Err: err}
 	}
-	id, err := zoneIDOfState(data)
+	id, err := zoneIDOfState(data, e.Domain.zoneAddress())
 	if err != nil {
 		return stateZone{Err: err}
 	}
 	return stateZone{Known: true, ZoneID: id}
 }
 
-// zoneIDOfState is the ID of the domain zone in a state document, or "" when it
-// holds none.
-func zoneIDOfState(data []byte) (string, error) {
+// zoneIDOfState is the ID of the zone at address in a state document, or "" when
+// it holds none.
+func zoneIDOfState(data []byte, address string) (string, error) {
 	if len(data) == 0 {
 		return "", nil
 	}
@@ -241,7 +259,7 @@ func zoneIDOfState(data []byte) (string, error) {
 		return "", fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
 	}
 	for _, r := range f.Resources {
-		if r.Mode != "managed" || r.Module+"."+r.Type+"."+r.Name+"[0]" != zoneTargetAddress {
+		if r.Mode != "managed" || r.Module+"."+r.Type+"."+r.Name != strings.TrimSuffix(address, "[0]") {
 			continue
 		}
 		for _, raw := range r.Instances {
@@ -254,7 +272,7 @@ func zoneIDOfState(data []byte) (string, error) {
 				return "", fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
 			}
 			if zone.Attributes.ZoneID == "" {
-				return "", fmt.Errorf("%s has no zone_id in the state", zoneTargetAddress)
+				return "", fmt.Errorf("%s has no zone_id in the state", address)
 			}
 			return zone.Attributes.ZoneID, nil
 		}
@@ -272,10 +290,11 @@ func terraformStateZone(e Env) stateZone {
 	if err != nil {
 		return stateZone{}
 	}
-	if !stateHasAddress(list, zoneTargetAddress) {
+	address := e.Domain.zoneAddress()
+	if !stateHasAddress(list, address) {
 		return stateZone{Known: true}
 	}
-	show, err := terraformInEnv(tfState, dir, e.AWSProfile, "state", "show", "-no-color", zoneTargetAddress)
+	show, err := terraformInEnv(tfState, dir, e.AWSProfile, "state", "show", "-no-color", address)
 	if err != nil {
 		return stateZone{}
 	}

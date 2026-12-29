@@ -170,7 +170,7 @@ func validMCPEnvName(name string) bool {
 // findEnv reads the YAML of environment name.
 func (s *mcpServer) findEnv(name string) (envFile, error) {
 	if validMCPEnvName(name) {
-		f, err := readEnvFileInside(s.root, name)
+		f, err := readProjectEnvFile(s.root, name)
 		if err == nil && s.isEnvPath(f.Path) {
 			return f, nil
 		}

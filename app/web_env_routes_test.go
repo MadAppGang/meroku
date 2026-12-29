@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -18,62 +19,65 @@ type webEnvRoute struct {
 	method, target, body string
 	status               int
 	text                 string
+	// found is part of the answer for an environment in project/, for the
+	// routes that need nothing but its YAML.
+	found string
 }
 
 var webEnvRoutes = map[string]webEnvRoute{
-	"/api/environment":        {"GET", "?name=ENV", "", 404, "environment not found"},
-	"/api/environment/update": {"POST", "?name=ENV", `{"content":"project: acme"}`, 404, "environment not found"},
+	"/api/environment":        {"GET", "?name=ENV", "", 404, "environment not found", "above.example.com"},
+	"/api/environment/update": {"POST", "?name=ENV", `{"content":"project: acme"}`, 404, "environment not found", ""},
 
-	"/api/dns/status":            {"GET", "?env=ENV", "", 400, "not found in the project"},
-	"/api/dns/parent-candidates": {"GET", "?env=ENV", "", 400, "not found in the project"},
-	"/api/dns/delegate":          {"POST", "", `{"env":"ENV","profile":"example","confirm":true}`, 400, "not found in the project"},
+	"/api/dns/status":            {"GET", "?env=ENV", "", 400, "not found in the project", ""},
+	"/api/dns/parent-candidates": {"GET", "?env=ENV", "", 400, "not found in the project", ""},
+	"/api/dns/delegate":          {"POST", "", `{"env":"ENV","profile":"example","confirm":true}`, 400, "not found in the project", ""},
 
-	"/api/vpc-cidr":        {"GET", "?env=ENV", "", 400, "unknown environment"},
-	"/api/config-warnings": {"GET", "?env=ENV", "", 400, "unknown environment"},
-	"/api/events/deployed": {"GET", "?env=ENV", "", 404, "unknown environment"},
-	"/api/neon/lookup":     {"GET", "?env=ENV", "", 400, "unknown environment"},
-	"/api/neon/schemas":    {"GET", "?env=ENV&database=app", "", 400, "unknown environment"},
-	"/api/ses-dns":         {"GET", "?env=ENV&domain=above.example.com&live=0", "", 400, "unknown environment"},
+	"/api/vpc-cidr":        {"GET", "?env=ENV", "", 400, "unknown environment", "\"env\":\"prod\""},
+	"/api/config-warnings": {"GET", "?env=ENV", "", 400, "unknown environment", "\"env\":\"prod\""},
+	"/api/events/deployed": {"GET", "?env=ENV", "", 404, "unknown environment", "\"known\":"},
+	"/api/neon/lookup":     {"GET", "?env=ENV", "", 400, "unknown environment", "\"auth\":"},
+	"/api/neon/schemas":    {"GET", "?env=ENV&database=app", "", 400, "unknown environment", "does not use Neon yet"},
+	"/api/ses-dns":         {"GET", "?env=ENV&domain=above.example.com&live=0", "", 400, "unknown environment", "\"zone_id\":"},
 
-	"/api/ecs/cluster":         {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/ecs/network":         {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/ecs/services":        {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/ecs/tasks":           {"GET", "?env=ENV&service=backend", "", 404, "environment not found"},
-	"/api/ecs/autoscaling":     {"GET", "?env=ENV&service=backend", "", 404, "environment not found"},
-	"/api/ecs/scaling-history": {"GET", "?env=ENV&service=backend", "", 404, "environment not found"},
-	"/api/ecs/metrics":         {"GET", "?env=ENV&service=backend", "", 404, "environment not found"},
+	"/api/ecs/cluster":         {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/ecs/network":         {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/ecs/services":        {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/ecs/tasks":           {"GET", "?env=ENV&service=backend", "", 404, "environment not found", ""},
+	"/api/ecs/autoscaling":     {"GET", "?env=ENV&service=backend", "", 404, "environment not found", ""},
+	"/api/ecs/scaling-history": {"GET", "?env=ENV&service=backend", "", 404, "environment not found", ""},
+	"/api/ecs/metrics":         {"GET", "?env=ENV&service=backend", "", 404, "environment not found", ""},
 
-	"/api/compute/instance-types": {"GET", "?env=ENV", "", 500, "failed to parse environment config"},
-	"/api/compute/spot-prices":    {"GET", "?env=ENV&types=t4g.small", "", 500, "failed to parse environment config"},
-	"/api/compute/recommendation": {"GET", "?env=ENV", "", 500, "failed to parse environment config"},
+	"/api/compute/instance-types": {"GET", "?env=ENV", "", 500, "failed to parse environment config", ""},
+	"/api/compute/spot-prices":    {"GET", "?env=ENV&types=t4g.small", "", 500, "failed to parse environment config", ""},
+	"/api/compute/recommendation": {"GET", "?env=ENV", "", 500, "failed to parse environment config", ""},
 
-	"/api/apigateway/info": {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/vaults/secrets":  {"GET", "?env=ENV&vault=app", "", 404, "not found in the project"},
-	"/api/s3/buckets":      {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/buckets":         {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/logs":            {"GET", "?env=ENV&service=backend", "", 404, "environment not found"},
-	"/api/pricing":         {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/ssh/capability":  {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found"},
+	"/api/apigateway/info": {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/vaults/secrets":  {"GET", "?env=ENV&vault=app", "", 404, "not found in the project", ""},
+	"/api/s3/buckets":      {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/buckets":         {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/logs":            {"GET", "?env=ENV&service=backend", "", 404, "environment not found", ""},
+	"/api/pricing":         {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/ssh/capability":  {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found", ""},
 
-	"/api/ses/send-test-email": {"POST", "?env=ENV", `{"to":"a@example.com","subject":"a","body":"a"}`, 500, "Failed to load environment config"},
+	"/api/ses/send-test-email": {"POST", "?env=ENV", `{"to":"a@example.com","subject":"a","body":"a"}`, 500, "Failed to load environment config", ""},
 	// The text for any project.
-	"/api/ses/production-access-prefill": {"GET", "?env=ENV", "", 200, `"domainName":"example.com"`},
+	"/api/ses/production-access-prefill": {"GET", "?env=ENV", "", 200, `"domainName":"example.com"`, ""},
 
-	"/api/eventbridge/send-test-event": {"POST", "", `{"env":"ENV","source":"acme","detailType":"a"}`, 404, "not found in the project"},
-	"/api/eventbridge/event-tasks":     {"GET", "?env=ENV", "", 404, "environment not found"},
-	"/api/event-bus/share-targets":     {"GET", "?env=ENV", "", 404, "not found in the project"},
+	"/api/eventbridge/send-test-event": {"POST", "", `{"env":"ENV","source":"acme","detailType":"a"}`, 404, "not found in the project", ""},
+	"/api/eventbridge/event-tasks":     {"GET", "?env=ENV", "", 404, "environment not found", ""},
+	"/api/event-bus/share-targets":     {"GET", "?env=ENV", "", 404, "not found in the project", ""},
 
-	"/api/environments/configure-cross-account-ecr":   {"POST", "", `{"source_env":"ENV","target_env":"dev"}`, 404, "environment not found"},
-	"/api/environments/check-ecr-trust-policy":        {"POST", "", `{"source_env":"ENV","target_account":"000000000000"}`, 404, "environment not found"},
-	"/api/environments/github-oidc-status":            {"POST", "", `{"env":"ENV"}`, 404, "not found in the project"},
-	"/api/environments/github-oidc-subject-conflicts": {"POST", "", `{"env":"ENV"}`, 404, "not found in the project"},
+	"/api/environments/configure-cross-account-ecr":   {"POST", "", `{"source_env":"ENV","target_env":"dev"}`, 404, "environment not found", ""},
+	"/api/environments/check-ecr-trust-policy":        {"POST", "", `{"source_env":"ENV","target_account":"000000000000"}`, 404, "environment not found", ""},
+	"/api/environments/github-oidc-status":            {"POST", "", `{"env":"ENV"}`, 404, "not found in the project", ""},
+	"/api/environments/github-oidc-subject-conflicts": {"POST", "", `{"env":"ENV"}`, 404, "not found in the project", ""},
 
 	// The variables that every environment has.
-	"/api/custom-terraform/bridge-vars": {"GET", "?env=ENV", "", 200, "local.bridge.project"},
+	"/api/custom-terraform/bridge-vars": {"GET", "?env=ENV", "", 200, "local.bridge.project", ""},
 
-	"/ws/logs":    {"GET", "?env=ENV&service=backend", "", http.StatusSwitchingProtocols, "environment not found"},
-	"/ws/ssh":     {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found"},
-	"/ws/ssh-pty": {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found"},
+	"/ws/logs":    {"GET", "?env=ENV&service=backend", "", http.StatusSwitchingProtocols, "environment not found", ""},
+	"/ws/ssh":     {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found", ""},
+	"/ws/ssh-pty": {"GET", "?env=ENV&service=backend&taskArn=example", "", 404, "environment not found", ""},
 }
 
 // webRoutesWithoutEnvFile read no environment YAML by a name from the request.
@@ -195,5 +199,39 @@ func TestNoWebRouteReadsAnEnvironmentAboveTheProject(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(above); string(got) != text {
 		t.Errorf("the file above the project was written:\n%s", got)
+	}
+}
+
+func TestWebRoutesTakeAnEnvironmentInTheProjectDirectory(t *testing.T) {
+	root := servedProject(t)
+	// The ranges of prod and stage overlap, and dev, one directory up, is no
+	// sibling of theirs.
+	const extra = "vpc_cidr: 10.20.0.0/16\ndomain:\n  enabled: true\n  domain_name: above.example.com\nses:\n  enabled: true\n  domain_name: above.example.com\n"
+	writeEnvYAML(t, filepath.Join(root, "project", "prod.yaml"), extra)
+	writeEnvYAML(t, filepath.Join(root, "project", "stage.yaml"), extra)
+
+	old := neonLookupDeps
+	t.Cleanup(func() { neonLookupDeps = old })
+	neonLookupDeps = func() neonLookupDependencies {
+		return neonLookupDependencies{
+			Auth:    qaNeonAuthDeps(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), "", ""),
+			Tokens:  newNeonWebTokenCache(),
+			LoadEnv: old().LoadEnv,
+		}
+	}
+	get := func(target string) *httptest.ResponseRecorder {
+		return webAccessServe(webAccessRequest("GET", target, webAccessLoopbackRemote, webAccessLoopbackHost))
+	}
+	for path, route := range webEnvRoutes {
+		if route.found == "" {
+			continue
+		}
+		rec := get(path + strings.ReplaceAll(route.target, "ENV", "prod"))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), route.found) {
+			t.Errorf("%s: status %d, want 200 with %q: %s", path, rec.Code, route.found, rec.Body)
+		}
+	}
+	if rec := get("/api/vpc-cidr?env=prod&candidate=10.20.0.0/16"); !strings.Contains(rec.Body.String(), "stage") {
+		t.Errorf("the range of stage, in the same directory, is not considered: %s", rec.Body)
 	}
 }
