@@ -118,33 +118,17 @@ func processSelectedProfile(selectedProfile string, envName string) error {
 				return fmt.Errorf("region mismatch: profile region %s != environment region %s", region, env.Region)
 			}
 
-			env.AccountID = accountID
-			env.AWSProfile = selectedProfile
-			// Only update region if it was empty
-			if env.Region == "" {
-				env.Region = region
-			}
-
-			// Save the updated environment
-			if err := saveEnvToFile(env, envName+".yaml"); err != nil {
+			if err := saveSelectedAccount(envName, env, selectedProfile, accountID, region); err != nil {
 				return fmt.Errorf("failed to save environment: %w", err)
 			}
 
 			fmt.Printf("AWS profile '%s' selected successfully (Account: %s, Region: %s) and saved to %s.yaml\n", selectedProfile, accountID, region, envName)
 		} else {
 			// If no specific environment, try to update all environments that don't have account_id
-			envFiles, _ := findFilesWithExts([]string{".yaml", ".yml"})
+			envNames, _ := listEnvironmentNames()
 			updatedEnvs := []string{}
 
-			for _, envFile := range envFiles {
-				// Only process files in current directory
-				// Skip DNS config file
-				if strings.Contains(envFile, "/") || envFile == "dns.yaml" {
-					continue
-				}
-
-				envName := strings.TrimSuffix(envFile, ".yaml")
-				envName = strings.TrimSuffix(envName, ".yml")
+			for _, envName := range envNames {
 				env, err := loadEnv(envName)
 				if err != nil {
 					continue
@@ -157,15 +141,11 @@ func processSelectedProfile(selectedProfile string, envName string) error {
 						fmt.Printf("Warning: Skipping %s - region mismatch (profile: %s, env: %s)\n", envName, region, env.Region)
 						continue
 					}
-					env.AccountID = accountID
-					env.AWSProfile = selectedProfile
-					// Only update region if it was empty
-					if env.Region == "" {
-						env.Region = region
+					if err := saveSelectedAccount(envName, env, selectedProfile, accountID, region); err != nil {
+						fmt.Printf("Warning: Could not update %s.yaml: %v\n", envName, err)
+						continue
 					}
-					if err := saveEnvToFile(env, envName+".yaml"); err == nil {
-						updatedEnvs = append(updatedEnvs, envName)
-					}
+					updatedEnvs = append(updatedEnvs, envName)
 				}
 			}
 
@@ -183,6 +163,16 @@ func processSelectedProfile(selectedProfile string, envName string) error {
 	}
 
 	return nil
+}
+
+// saveSelectedAccount writes the profile the user picked, its account and, when
+// the environment has none, its region into the environment's YAML.
+func saveSelectedAccount(envName string, env Env, profile, accountID, region string) error {
+	set := map[string]interface{}{"aws_profile": profile, "account_id": accountID}
+	if env.Region == "" {
+		set["region"] = region
+	}
+	return editEnvFields(".", envName, set)
 }
 
 func getLocalAWSProfiles() ([]string, error) {

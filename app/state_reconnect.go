@@ -568,18 +568,26 @@ func exportYAMLAWSEnv(env Env, out io.Writer) {
 	if envName == "" {
 		envName = "this environment"
 	}
-	set := func(name, want string) {
+	session := currentSessionIdentity()
+	if session.EnvName != env.Env {
+		session = sessionIdentity{}
+	}
+	set := func(name, want, fromSession string) {
 		if want == "" {
 			return
 		}
 		if shell := os.Getenv(name); shell != "" && shell != want {
-			fmt.Fprintf(out, "ℹ️  %s in this shell is %q; %s says %q. meroku uses %q for %s.\n", name, shell, yamlName, want, want, envName)
+			source := yamlName + " says"
+			if want == fromSession {
+				source = "this session uses"
+			}
+			fmt.Fprintf(out, "ℹ️  %s in this shell is %q; %s %q. meroku uses %q for %s.\n", name, shell, source, want, want, envName)
 		}
 		os.Setenv(name, want)
 	}
-	set("AWS_PROFILE", env.AWSProfile)
+	set("AWS_PROFILE", env.AWSProfile, session.Profile)
 	if env.Region != "" {
-		set("AWS_REGION", env.Region)
+		set("AWS_REGION", env.Region, session.Region)
 		if os.Getenv("AWS_DEFAULT_REGION") != env.Region {
 			os.Setenv("AWS_DEFAULT_REGION", env.Region)
 		}

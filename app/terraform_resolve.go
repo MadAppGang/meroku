@@ -312,6 +312,7 @@ func terraformResolutionForDir(ctx context.Context, dir, verb string) (terraform
 	if err := yaml.Unmarshal(data, &e); err != nil {
 		return terraformResolution{}, fmt.Errorf("terraform: reading %s: %w", found, err)
 	}
+	applySessionIdentity(name, &e)
 	if err := terraformBackendAgreement(abs, verb, e); err != nil {
 		return terraformResolution{}, err
 	}

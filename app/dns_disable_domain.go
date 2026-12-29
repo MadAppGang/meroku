@@ -2,42 +2,22 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"strings"
-	"time"
+
+	"madappgang.com/meroku/yamledit"
 )
 
-// disableCustomDomain sets domain.enabled to false in <env>.yaml.
-//
-// It rewrites the single line rather than round-tripping through the Env struct.
-// A marshal/unmarshal cycle silently drops every key the Go type does not model
-// and reformats the rest, which is far too much collateral change for flipping
-// one boolean — and this file is the one thing in a project that cannot be
-// regenerated.
-//
-// Returns the path of the backup it wrote.
+// disableCustomDomain sets domain.enabled to false in the environment's YAML
+// and returns the path of the backup it wrote, which is empty when the domain
+// was off already.
 func disableCustomDomain(envName string) (string, error) {
-	path := envName + ".yaml"
-
-	original, err := os.ReadFile(path)
+	f, err := readEnvFile(".", envName)
 	if err != nil {
-		return "", fmt.Errorf("could not read %s: %w", path, err)
+		return "", err
 	}
-
-	updated, changed := setDomainEnabledFalse(string(original))
-	if !changed {
-		return "", fmt.Errorf("could not find domain.enabled in %s", path)
+	if _, found := setDomainEnabledFalse(string(f.Data)); !found {
+		return "", fmt.Errorf("could not find domain.enabled in %s", f.Path)
 	}
-
-	backup := fmt.Sprintf("%s.backup_%s", path, time.Now().Format("20060102_150405"))
-	if err := os.WriteFile(backup, original, 0o644); err != nil {
-		return "", fmt.Errorf("could not back up %s: %w", path, err)
-	}
-
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-		return backup, fmt.Errorf("could not write %s: %w", path, err)
-	}
-	return backup, nil
+	return editEnvFileFields(f, map[string]interface{}{"domain.enabled": false}, envWriteOptions{Backup: true})
 }
 
 // applyDNSOutcome acts on what the DNS setup screen returned, and reports
@@ -79,38 +59,25 @@ func applyDNSOutcome(envName string, e *Env, outcome dnsSetupOutcome) (bool, err
 	}
 }
 
-// setDomainEnabledFalse flips the `enabled` key inside the top-level `domain`
-// block, leaving every other byte of the document alone.
-//
-// Scoping to that block matters: `enabled: true` appears under postgres,
-// cognito, ses, sqs, alb and pubsub_appsync as well, and a naive replace would
-// silently disable whichever came first.
+// setDomainEnabledFalse returns an env YAML with domain.enabled off and
+// everything else as it was, and whether the document has the key.
 func setDomainEnabledFalse(doc string) (string, bool) {
-	lines := strings.Split(doc, "\n")
-	inDomain := false
-
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		// A top-level key is unindented. Reaching one ends the domain block.
-		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-			inDomain = trimmed == "domain:"
-			continue
-		}
-
-		if !inDomain {
-			continue
-		}
-
-		if key, value, found := strings.Cut(trimmed, ":"); found && strings.TrimSpace(key) == "enabled" {
-			if strings.TrimSpace(value) == "false" {
-				return doc, true // already off; nothing to change but not an error
-			}
-			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-			lines[i] = indent + "enabled: false"
-			return strings.Join(lines, "\n"), true
-		}
+	data, err := yamledit.Decode([]byte(doc))
+	if err != nil {
+		return doc, false
 	}
-
-	return doc, false
+	domain, ok := asYAMLMapping(data["domain"])
+	if !ok || !domain.has("enabled") {
+		return doc, false
+	}
+	if enabled, _ := domain.lookup("enabled"); enabled == false {
+		return doc, true
+	}
+	out, _, err := yamledit.Apply([]byte(doc), []yamledit.Edit{{
+		Op: yamledit.Set, Path: yamledit.Keys("domain", "enabled"), Value: false,
+	}}, envKeyOrder)
+	if err != nil {
+		return doc, false
+	}
+	return string(out), true
 }

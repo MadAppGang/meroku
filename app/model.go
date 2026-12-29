@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v2"
@@ -1530,11 +1531,10 @@ func loadEnvToMap(name string) (map[string]interface{}, error) {
 	}
 
 	// Convert to JSON-compatible format for template rendering
-	converted := convertToJSONCompatible(e)
-	if convertedMap, ok := converted.(map[string]interface{}); ok {
-		return convertedMap, nil
+	if converted, ok := convertToJSONCompatible(e).(map[string]interface{}); ok {
+		e = converted
 	}
-
+	applySessionIdentityMap(strings.TrimSuffix(filepath.Base(name), filepath.Ext(name)), e)
 	return e, nil
 }
 
@@ -1547,12 +1547,12 @@ func saveEnv(e Env) error {
 	return os.WriteFile(filename, yamlData, 0o644)
 }
 
-func saveEnvToFile(e Env, filepath string) error {
+func saveEnvToFile(e Env, path string) error {
 	yamlData, err := yaml.Marshal(e)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath, yamlData, 0o644)
+	return os.WriteFile(path, yamlData, 0o644)
 }
 
 // var AWSRegions = []string{

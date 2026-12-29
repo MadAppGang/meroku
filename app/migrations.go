@@ -758,20 +758,23 @@ func migrateToV12(data map[string]interface{}, out io.Writer) error {
 	fieldsAdded := 0
 
 	// Define default values for RDS boolean fields
-	booleanDefaults := map[string]interface{}{
-		"multi_az":                            false,
-		"storage_encrypted":                   true,
-		"deletion_protection":                 false,
-		"skip_final_snapshot":                 true,
-		"iam_database_authentication_enabled": false,
+	booleanDefaults := []struct {
+		field string
+		value bool
+	}{
+		{"multi_az", false},
+		{"storage_encrypted", true},
+		{"deletion_protection", false},
+		{"skip_final_snapshot", true},
+		{"iam_database_authentication_enabled", false},
 	}
 
 	// Add missing boolean fields with defaults
-	for field, defaultValue := range booleanDefaults {
-		if _, exists := postgres[field]; !exists {
-			postgres[field] = defaultValue
+	for _, d := range booleanDefaults {
+		if _, exists := postgres[d.field]; !exists {
+			postgres[d.field] = d.value
 			fieldsAdded++
-			fmt.Fprintf(out, "    ✓ Added %s = %v (default)\n", field, defaultValue)
+			fmt.Fprintf(out, "    ✓ Added %s = %v (default)\n", d.field, d.value)
 		}
 	}
 
@@ -1087,16 +1090,22 @@ func migrateToV18(data map[string]interface{}, out io.Writer) error {
 		return nil
 	}
 
-	// Collect all test emails from domains
-	allTestEmails := make(map[string]bool) // Use map for deduplication
+	// Every address once, in the order of the file: the global list first, then
+	// each domain's.
+	var emailSlice []interface{}
+	seen := make(map[string]bool)
+	collect := func(emails []interface{}) {
+		for _, email := range emails {
+			if emailStr, ok := email.(string); ok && emailStr != "" && !seen[emailStr] {
+				seen[emailStr] = true
+				emailSlice = append(emailSlice, emailStr)
+			}
+		}
+	}
 
 	// Add existing global test_emails if any
 	if existingEmails, ok := ses["test_emails"].([]interface{}); ok {
-		for _, email := range existingEmails {
-			if emailStr, ok := email.(string); ok && emailStr != "" {
-				allTestEmails[emailStr] = true
-			}
-		}
+		collect(existingEmails)
 	}
 
 	// Collect test_emails from each domain and remove the field
@@ -1107,22 +1116,13 @@ func migrateToV18(data map[string]interface{}, out io.Writer) error {
 		}
 
 		if testEmails, ok := domain["test_emails"].([]interface{}); ok {
-			for _, email := range testEmails {
-				if emailStr, ok := email.(string); ok && emailStr != "" {
-					allTestEmails[emailStr] = true
-				}
-			}
+			collect(testEmails)
 			// Remove test_emails from domain
 			delete(domain, "test_emails")
 		}
 	}
 
-	// Convert map to slice
-	if len(allTestEmails) > 0 {
-		emailSlice := make([]interface{}, 0, len(allTestEmails))
-		for email := range allTestEmails {
-			emailSlice = append(emailSlice, email)
-		}
+	if len(emailSlice) > 0 {
 		ses["test_emails"] = emailSlice
 		fmt.Fprintf(out, "    ✓ Consolidated %d test email(s) to global level\n", len(emailSlice))
 	} else {
@@ -1556,18 +1556,33 @@ func isEmptyList(value interface{}) bool {
 
 // applyMigrations applies all necessary migrations to bring data to current version
 func applyMigrations(data map[string]interface{}, currentVersion int, out io.Writer) error {
+	_, err := applyMigrationsNoted(data, currentVersion, out)
+	return err
+}
+
+// applyMigrationsNoted is applyMigrations that also returns which paths each
+// version changed.
+func applyMigrationsNoted(data map[string]interface{}, currentVersion int, out io.Writer) ([]migrationNote, error) {
 	if currentVersion >= CurrentSchemaVersion {
-		return nil
+		return nil, nil
 	}
 
 	fmt.Fprintf(out, "Schema version detected: v%d (current: v%d)\n", currentVersion, CurrentSchemaVersion)
 	fmt.Fprintln(out, "Applying migrations...")
 
+	var notes []migrationNote
 	for _, migration := range AllMigrations {
-		if migration.Version > currentVersion {
-			if err := migration.Apply(data, out); err != nil {
-				return fmt.Errorf("migration to v%d failed: %w", migration.Version, err)
-			}
+		if migration.Version <= currentVersion {
+			continue
+		}
+		before := copyYAMLValue(data)
+		if err := migration.Apply(data, out); err != nil {
+			return nil, fmt.Errorf("migration to v%d failed: %w", migration.Version, err)
+		}
+		note := migrationNote{Version: migration.Version}
+		note.compare("", before, data)
+		if !note.empty() {
+			notes = append(notes, note)
 		}
 	}
 
@@ -1575,18 +1590,7 @@ func applyMigrations(data map[string]interface{}, currentVersion int, out io.Wri
 	data["schema_version"] = CurrentSchemaVersion
 	fmt.Fprintf(out, "✓ Successfully migrated to v%d\n", CurrentSchemaVersion)
 
-	return nil
-}
-
-// backupFile creates a timestamped backup of the original file in the backup/ directory
-func backupFile(filepath string) error {
-	backupPath, err := CreateProjectBackup(filepath)
-	if err != nil {
-		return fmt.Errorf("failed to create backup: %w", err)
-	}
-
-	fmt.Printf("  ✓ Backup created: %s\n", backupPath)
-	return nil
+	return notes, nil
 }
 
 // loadEnvWithMigration loads a YAML file and applies migrations if needed
@@ -1603,66 +1607,39 @@ func loadEnvWithMigration(name string) (Env, error) {
 	if err := yaml.Unmarshal(data, &dataMap); err != nil {
 		return e, fmt.Errorf("error unmarshaling YAML: %v", err)
 	}
-
-	// Detect and apply migrations
-	currentVersion := detectSchemaVersion(dataMap)
-	if err := checkSchemaNotNewer(yamlPath, currentVersion); err != nil {
+	version := detectSchemaVersion(dataMap)
+	if err := checkSchemaNotNewer(yamlPath, version); err != nil {
 		return e, err
 	}
 
-	if currentVersion < CurrentSchemaVersion {
+	if version < CurrentSchemaVersion {
 		fmt.Printf("\n═══════════════════════════════════════════════════════════\n")
 		fmt.Printf("  YAML Schema Migration Required\n")
 		fmt.Printf("═══════════════════════════════════════════════════════════\n")
 		fmt.Printf("File: %s\n", yamlPath)
 
-		// Create backup
-		if err := backupFile(yamlPath); err != nil {
-			return e, fmt.Errorf("failed to create backup: %w", err)
-		}
-
-		// Apply migrations
-		if err := applyMigrations(dataMap, currentVersion, os.Stdout); err != nil {
-			return e, fmt.Errorf("migration failed: %w", err)
-		}
-
-		// Save migrated data
-		migratedData, err := yaml.Marshal(dataMap)
-		if err != nil {
-			return e, fmt.Errorf("error marshaling migrated data: %v", err)
-		}
-
-		if err := os.WriteFile(yamlPath, migratedData, 0644); err != nil {
-			return e, fmt.Errorf("error writing migrated file: %v", err)
+		if data, err = migrateEnvFile(yamlPath, os.Stdout); err != nil {
+			return e, err
 		}
 
 		fmt.Printf("  ✓ Migrated file saved: %s\n", yamlPath)
 		fmt.Printf("═══════════════════════════════════════════════════════════\n\n")
-
-		// Re-read the migrated data
-		data = migratedData
 	}
 
 	// Unmarshal to Env struct
 	if err := yaml.Unmarshal(data, &e); err != nil {
 		return e, fmt.Errorf("error unmarshaling YAML to Env struct: %v", err)
 	}
+	applySessionIdentity(filepath.Base(name), &e)
 
 	return e, nil
 }
 
-// readEnvYAML finds <name>.yaml in the places loadEnvWithMigration has always
-// looked, and returns its path and content.
+// readEnvYAML finds <name>.yaml in envFileSearchPaths and returns its path and
+// content.
 func readEnvYAML(name string) (string, []byte, error) {
-	possiblePaths := []string{
-		name + ".yaml",
-		"project/" + name + ".yaml",
-		"../../project/" + name + ".yaml",
-		"../" + name + ".yaml",
-	}
-
 	var lastErr error
-	for _, path := range possiblePaths {
+	for _, path := range envFileSearchPaths(name) {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			lastErr = err
@@ -1680,16 +1657,20 @@ func readEnvYAML(name string) (string, []byte, error) {
 func loadEnvReadOnly(name string) (Env, error) {
 	var e Env
 
-	_, data, err := readEnvYAML(name)
+	path, data, err := readEnvYAML(name)
 	if err != nil {
 		return e, err
 	}
 
-	var dataMap map[string]interface{}
+	dataMap := map[string]interface{}{}
 	if err := yaml.Unmarshal(data, &dataMap); err != nil {
 		return e, fmt.Errorf("error unmarshaling YAML: %v", err)
 	}
-	if currentVersion := detectSchemaVersion(dataMap); currentVersion < CurrentSchemaVersion {
+	currentVersion := detectSchemaVersion(dataMap)
+	if err := checkSchemaNotNewer(path, currentVersion); err != nil {
+		return e, err
+	}
+	if currentVersion < CurrentSchemaVersion {
 		if err := applyMigrations(dataMap, currentVersion, io.Discard); err != nil {
 			return e, fmt.Errorf("migration failed: %w", err)
 		}
@@ -1701,16 +1682,13 @@ func loadEnvReadOnly(name string) (Env, error) {
 	if err := yaml.Unmarshal(data, &e); err != nil {
 		return e, fmt.Errorf("error unmarshaling YAML to Env struct: %v", err)
 	}
+	applySessionIdentity(filepath.Base(name), &e)
 	return e, nil
 }
 
 // loadEnvMapReadOnly loads <env>.yaml as the map applyTemplate renders from,
 // migrating it in memory only: no backup, no write and no output. It reads the
 // same file generate reads (resolveEnvFilePath) and returns its path.
-//
-// A migrated map goes through a YAML marshal and unmarshal before conversion,
-// as a migrated file does when generate re-reads it, so values a migration
-// inserted have the YAML-decoded types the validators expect.
 func loadEnvMapReadOnly(env string) (path string, envMap map[string]interface{}, err error) {
 	path, err = resolveEnvFilePath(env)
 	if err != nil {
@@ -1720,27 +1698,41 @@ func loadEnvMapReadOnly(env string) (path string, envMap map[string]interface{},
 	if err != nil {
 		return path, nil, fmt.Errorf("error reading YAML file %s: %w", path, err)
 	}
+	envMap, err = loadEnvMapFromBytes(data, path)
+	if err != nil {
+		return path, nil, err
+	}
+	applySessionIdentityMap(env, envMap)
+	return path, envMap, nil
+}
 
-	var raw map[string]interface{}
+// loadEnvMapFromBytes returns the map applyTemplate renders from for the text
+// of an env YAML, migrated in memory. name is the file's name for messages.
+//
+// A migrated map goes through a YAML marshal and unmarshal before conversion,
+// as a migrated file does when generate re-reads it, so values a migration
+// inserted have the YAML-decoded types the validators expect.
+func loadEnvMapFromBytes(data []byte, name string) (map[string]interface{}, error) {
+	raw := map[string]interface{}{}
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return path, nil, fmt.Errorf("error unmarshaling YAML: %v", err)
+		return nil, fmt.Errorf("error unmarshaling YAML: %v", err)
 	}
 	version := detectSchemaVersion(raw)
-	if err := checkSchemaNotNewer(path, version); err != nil {
-		return path, nil, err
+	if err := checkSchemaNotNewer(name, version); err != nil {
+		return nil, err
 	}
 
 	if version < CurrentSchemaVersion {
 		if err := applyMigrations(raw, version, io.Discard); err != nil {
-			return path, nil, fmt.Errorf("migration failed: %w", err)
+			return nil, fmt.Errorf("migration failed: %w", err)
 		}
 		migrated, err := yaml.Marshal(raw)
 		if err != nil {
-			return path, nil, fmt.Errorf("error marshaling migrated data: %v", err)
+			return nil, fmt.Errorf("error marshaling migrated data: %v", err)
 		}
 		raw = nil
 		if err := yaml.Unmarshal(migrated, &raw); err != nil {
-			return path, nil, fmt.Errorf("error unmarshaling migrated YAML: %v", err)
+			return nil, fmt.Errorf("error unmarshaling migrated YAML: %v", err)
 		}
 	}
 
@@ -1748,7 +1740,7 @@ func loadEnvMapReadOnly(env string) (path string, envMap map[string]interface{},
 	if !ok || envMap == nil {
 		envMap = map[string]interface{}{}
 	}
-	return path, envMap, nil
+	return envMap, nil
 }
 
 // migrateFileIfNeeded brings a config up to the current schema version, and says
@@ -1782,9 +1774,8 @@ func migrateFileIfNeeded(path string) error {
 }
 
 // MigrateYAMLFile migrates a single YAML file to the current schema version
-func MigrateYAMLFile(filepath string) error {
-	// Read the file
-	data, err := os.ReadFile(filepath)
+func MigrateYAMLFile(path string) error {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
@@ -1797,37 +1788,21 @@ func MigrateYAMLFile(filepath string) error {
 
 	// Detect version
 	currentVersion := detectSchemaVersion(dataMap)
-	if err := checkSchemaNotNewer(filepath, currentVersion); err != nil {
+	if err := checkSchemaNotNewer(path, currentVersion); err != nil {
 		return err
 	}
 
 	if currentVersion >= CurrentSchemaVersion {
-		fmt.Printf("File %s is already at current version (v%d)\n", filepath, currentVersion)
+		fmt.Printf("File %s is already at current version (v%d)\n", path, currentVersion)
 		return nil
 	}
 
 	fmt.Printf("\n═══════════════════════════════════════════════════════════\n")
-	fmt.Printf("  Migrating: %s\n", filepath)
+	fmt.Printf("  Migrating: %s\n", path)
 	fmt.Printf("═══════════════════════════════════════════════════════════\n")
 
-	// Create backup
-	if err := backupFile(filepath); err != nil {
-		return fmt.Errorf("failed to create backup: %w", err)
-	}
-
-	// Apply migrations
-	if err := applyMigrations(dataMap, currentVersion, os.Stdout); err != nil {
-		return fmt.Errorf("migration failed: %w", err)
-	}
-
-	// Save migrated data
-	migratedData, err := yaml.Marshal(dataMap)
-	if err != nil {
-		return fmt.Errorf("error marshaling migrated data: %v", err)
-	}
-
-	if err := os.WriteFile(filepath, migratedData, 0644); err != nil {
-		return fmt.Errorf("error writing migrated file: %v", err)
+	if _, err := migrateEnvFile(path, os.Stdout); err != nil {
+		return err
 	}
 
 	fmt.Printf("  ✓ Migration complete!\n")
@@ -1836,7 +1811,8 @@ func MigrateYAMLFile(filepath string) error {
 	return nil
 }
 
-// MigrateAllYAMLFiles migrates all YAML files in the project directory
+// MigrateAllYAMLFiles migrates every environment YAML in the project
+// directory. Other YAML files are left alone.
 func MigrateAllYAMLFiles() error {
 	projectDir := "project"
 
@@ -1846,22 +1822,37 @@ func MigrateAllYAMLFiles() error {
 	}
 
 	// Find all YAML files
-	files, err := filepath.Glob(filepath.Join(projectDir, "*.yaml"))
+	candidates, err := filepath.Glob(filepath.Join(projectDir, "*.yaml"))
 	if err != nil {
 		return fmt.Errorf("failed to find YAML files: %w", err)
 	}
+	var files []string
+	for _, file := range candidates {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return fmt.Errorf("failed to read file: %w", err)
+		}
+		if looksLikeEnvironmentData(data) {
+			files = append(files, file)
+		}
+	}
 
 	if len(files) == 0 {
-		fmt.Println("No YAML files found to migrate")
+		fmt.Println("No environment YAML files found to migrate")
 		return nil
 	}
 
 	fmt.Printf("Found %d YAML file(s) to check for migration\n\n", len(files))
 
+	var failed []string
 	for _, file := range files {
 		if err := MigrateYAMLFile(file); err != nil {
 			fmt.Printf("Error migrating %s: %v\n", file, err)
+			failed = append(failed, file)
 		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d of %d file(s) were not migrated: %s", len(failed), len(files), strings.Join(failed, ", "))
 	}
 
 	return nil

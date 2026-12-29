@@ -437,6 +437,9 @@ func handleGenerateCommand(args []string) error {
 	}
 
 	env := args[0]
+	if err := validEnvName(env); err != nil {
+		return err
+	}
 	fmt.Printf("Generating Terraform configuration for environment: %s\n", env)
 
 	if err := generateEnvironmentFiles(env); err != nil {
@@ -538,10 +541,9 @@ func applyTemplate(env string) error {
 		return err
 	}
 
-	// Read the template file
-	templateFile := filepath.Join("infrastructure", "env", "main.hbs")
-	templateContent, err := os.ReadFile(templateFile)
-	if err != nil {
+	// Before the YAML is migrated: without a template there is nothing to render.
+	templateFile := envTemplateFile(".")
+	if _, err := os.Stat(templateFile); err != nil {
 		return fmt.Errorf("reading template %s: %w", templateFile, err)
 	}
 
@@ -598,56 +600,18 @@ func applyTemplate(env string) error {
 	printGenerateNotices(os.Stdout, generateNotices(envMap))
 	printConfigWarnings(os.Stdout, configWarnings(envMap, envLevel))
 
-	// Custom files share main.tf's root namespace; refuse one that redeclares a
-	// name the template uses before rendering anything.
-	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
+	for _, w := range customPreWarnings() {
+		fmt.Printf("⚠️  %s\n", w)
+	}
+	result, err := renderEnv(".", env, envMap, renderOverrides{})
+	if err != nil {
 		return err
-	}
-
-	envMap["modules"] = "../../infrastructure/modules"
-	envMap["custom_modules"] = "../../custom"
-
-	// Check for custom pre/post modules and set flags
-	envMap["has_custom_pre"] = hasCustomModule("pre")
-	envMap[customPreBackendPoliciesKey] = false
-	if envMap["has_custom_pre"] == true {
-		declared, warnings := customPreDeclaresBackendPolicies()
-		for _, w := range warnings {
-			fmt.Printf("⚠️  %s\n", w)
-		}
-		envMap[customPreBackendPoliciesKey] = declared
-	}
-	envMap["has_custom_post"] = hasCustomModule("post")
-
-	// Create a new template and parse the content
-	tmpl, err := raymond.Parse(string(templateContent))
-	if err != nil {
-		return fmt.Errorf("parsing template %s: %w", templateFile, err)
-	}
-	// Execute the template with the environment data
-	result, err := tmpl.Exec(envMap)
-	if err != nil {
-		return fmt.Errorf("executing template %s: %v", templateFile, describeArrayHelperError(err, string(templateContent), envMap))
-	}
-
-	// Append custom terraform files
-	customTf := getCustomTerraformContent(env)
-	if customTf != "" {
-		result = result + "\n" + customTf
 	}
 
 	// Generate bridge file for custom terraform reference
 	generateBridgeFile(env, envMap)
 
 	mainTf := filepath.Join("env", env, "main.tf")
-
-	// Checked before writing, so a bad render cannot replace a working main.tf
-	// with one that no longer parses. The custom terraform appended above is part
-	// of what gets checked, which is deliberate: it lands in this file and breaks
-	// it in exactly the same way.
-	if err := validateGeneratedHCL(mainTf, result); err != nil {
-		return err
-	}
 
 	// The error here was dropped. A full disk, a read-only checkout or a missing
 	// env/<env>/ directory all produced the same cheerful success message and no
@@ -660,6 +624,124 @@ func applyTemplate(env string) error {
 	// generated main.tf never inherits them.
 	if err := removeNeonDeployFiles(filepath.Join("env", env)); err != nil {
 		return fmt.Errorf("removing deploy-time Neon files in env/%s: %w", env, err)
+	}
+	return nil
+}
+
+// envTemplateFile is the template every environment's main.tf is rendered from.
+func envTemplateFile(root string) string {
+	return filepath.Join(root, "infrastructure", "env", "main.hbs")
+}
+
+// customPreWarnings returns what is wrong with the files of custom/pre, if the
+// project has that module.
+func customPreWarnings() []string {
+	if !hasCustomModule("pre") {
+		return nil
+	}
+	_, warnings := customPreDeclaresBackendPolicies()
+	return warnings
+}
+
+// renderOverrides are values that a render uses in place of the YAML's.
+type renderOverrides struct {
+	GitHubOIDCCreateProvider *bool
+}
+
+// apply puts the overrides into envMap, without changing the maps in it.
+func (o renderOverrides) apply(envMap map[string]interface{}) {
+	if o.GitHubOIDCCreateProvider == nil {
+		return
+	}
+	old, ok := envMap["workload"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	workload := make(map[string]interface{}, len(old)+1)
+	for key, value := range old {
+		workload[key] = value
+	}
+	workload["github_oidc_create_provider"] = *o.GitHubOIDCCreateProvider
+	envMap["workload"] = workload
+}
+
+// renderEnv returns the main.tf of env for a config map that passed
+// validateConfigBeforePreprocess and preprocessEnvMap. The result is checked to
+// be valid HCL. It prints nothing, writes nothing and leaves envMap alone.
+//
+// root must be the working directory: the custom terraform files that belong
+// to a render are found from there.
+func renderEnv(root, env string, envMap map[string]interface{}, o renderOverrides) (string, error) {
+	if err := requireWorkingDirectory(root); err != nil {
+		return "", err
+	}
+	registerCustomHelpers()
+
+	templateFile := envTemplateFile(root)
+	templateContent, err := os.ReadFile(templateFile)
+	if err != nil {
+		return "", fmt.Errorf("reading template %s: %w", templateFile, err)
+	}
+
+	// Custom files share main.tf's root namespace; refuse one that redeclares a
+	// name the template uses before rendering anything.
+	if err := validateCustomTerraformRootNamesFor(env, envMap[awsccRenderKey] == true); err != nil {
+		return "", err
+	}
+
+	data := make(map[string]interface{}, len(envMap)+5)
+	for key, value := range envMap {
+		data[key] = value
+	}
+	o.apply(data)
+	data["modules"] = "../../infrastructure/modules"
+	data["custom_modules"] = "../../custom"
+
+	// Check for custom pre/post modules and set flags
+	data["has_custom_pre"] = hasCustomModule("pre")
+	data[customPreBackendPoliciesKey] = false
+	if data["has_custom_pre"] == true {
+		data[customPreBackendPoliciesKey], _ = customPreDeclaresBackendPolicies()
+	}
+	data["has_custom_post"] = hasCustomModule("post")
+
+	// Create a new template and parse the content
+	tmpl, err := raymond.Parse(string(templateContent))
+	if err != nil {
+		return "", fmt.Errorf("parsing template %s: %w", templateFile, err)
+	}
+	// Execute the template with the environment data
+	result, err := tmpl.Exec(data)
+	if err != nil {
+		return "", fmt.Errorf("executing template %s: %v", templateFile, describeArrayHelperError(err, string(templateContent), data))
+	}
+
+	// Append custom terraform files
+	if customTf := getCustomTerraformContent(env); customTf != "" {
+		result = result + "\n" + customTf
+	}
+
+	// Checked before anything is written, so a bad render cannot replace a
+	// working main.tf with one that no longer parses. The custom terraform
+	// appended above is part of what gets checked, which is deliberate: it lands
+	// in this file and breaks it in exactly the same way.
+	if err := validateGeneratedHCL(filepath.Join("env", env, "main.tf"), result); err != nil {
+		return "", err
+	}
+	return result, nil
+}
+
+func requireWorkingDirectory(root string) error {
+	want, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	got, err := os.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(want, got) {
+		return fmt.Errorf("the render must run in the project directory %s", root)
 	}
 	return nil
 }

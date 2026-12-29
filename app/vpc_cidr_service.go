@@ -467,19 +467,13 @@ func assignVPCCIDR(ctx context.Context, deps vpcCIDRDeps, env Env, opts vpcCIDRA
 	if err != nil {
 		return result, err
 	}
-	backup, err := CreateProjectBackup(path)
+	f, err := readEnvFileAt(path)
 	if err != nil {
-		return result, fmt.Errorf("failed to back up %s: %w", path, err)
+		return result, err
 	}
-	result.BackupPath = backup
-
-	fresh, err := loadEnv(strings.TrimSuffix(path, filepath.Ext(path)))
+	result.BackupPath, err = editEnvFileFields(f, map[string]interface{}{"vpc_cidr": result.CIDR}, envWriteOptions{Backup: true})
 	if err != nil {
-		return result, fmt.Errorf("failed to reload %s: %w", path, err)
-	}
-	fresh.VPCCIDR = result.CIDR
-	if err := saveEnvToFile(fresh, path); err != nil {
-		return result, fmt.Errorf("failed to write %s: %w", path, err)
+		return result, fmt.Errorf("failed to write the new range: %w", err)
 	}
 	result.Changed = true
 	return result, nil

@@ -257,31 +257,17 @@ func main() {
 			}
 		} else {
 			// Environment has account_id, find matching profile
-			if env.AWSProfile != "" {
-				// Verify the saved profile still works
-				accountID, err := getAWSAccountID(env.AWSProfile)
-				if err != nil || accountID != env.AccountID {
-					// Saved profile doesn't work, find the correct one
-					profile, err := findAWSProfileByAccountID(env.AccountID)
-					if err != nil {
-						fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
-						fmt.Println("Please configure AWS access for this account or select a different environment.")
-						os.Exit(1)
-					}
-					env.AWSProfile = profile
-					saveEnvToFile(env, selectedEnvironment+".yaml")
-				}
-			} else {
-				// No profile saved, find one
-				profile, err := findAWSProfileByAccountID(env.AccountID)
-				if err != nil {
-					fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
-					fmt.Println("Please configure AWS access for this account or select a different environment.")
-					os.Exit(1)
-				}
-				env.AWSProfile = profile
-				saveEnvToFile(env, selectedEnvironment+".yaml")
+			configured := yamlIdentity{Profile: env.AWSProfile, Region: env.Region}
+			profile, err := profileForAccount(env.AWSProfile, env.AccountID)
+			if err != nil {
+				fmt.Printf("Error: No AWS profile found for account ID: %s\n", env.AccountID)
+				fmt.Println("Please configure AWS access for this account or select a different environment.")
+				os.Exit(1)
 			}
+			env.AWSProfile = profile
+			env.Region = regionForSession(env)
+			useIdentityForSession(selectedEnvironment, configured, env.AWSProfile, env.Region)
+			printSessionIdentity(selectedEnvironment, configured, env)
 
 			// Set the AWS profile and region
 			os.Setenv("AWS_PROFILE", env.AWSProfile)

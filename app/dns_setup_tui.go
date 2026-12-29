@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -3356,10 +3357,10 @@ func (m DNSSetupModel) copyToClipboard(text string) tea.Cmd {
 	}
 }
 
-// ensureProductionEnvironmentWithAccountID creates prod.yaml with provided account ID
+// ensureProductionEnvironmentWithAccountID creates prod.yaml with provided
+// account ID. An environment that has the name already is changed in place.
 func ensureProductionEnvironmentWithAccountID(rootDomain, accountID, profile string) error {
 	prodName := productionEnvName()
-	prodPath := prodName + ".yaml"
 
 	// Get project name from existing files or use a default
 	projectName := getProjectNameForDNS()
@@ -3373,7 +3374,21 @@ func ensureProductionEnvironmentWithAccountID(rootDomain, accountID, profile str
 		}
 	}
 
-	// Create new production environment
+	// The zone is created later, so the domain asks for one.
+	domain := map[string]interface{}{
+		"domain.enabled":               true,
+		"domain.domain_name":           rootDomain,
+		"domain.create_domain_zone":    true,
+		"domain.add_env_domain_prefix": false, // No prefix for production
+	}
+	f, err := readEnvFile(".", prodName)
+	if err == nil {
+		return configureExistingProduction(f, accountID, profile, region, domain)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	vpcCIDR, err := newEnvVPCCIDR(prodName)
 	if err != nil {
 		return err
@@ -3383,15 +3398,36 @@ func ensureProductionEnvironmentWithAccountID(rootDomain, accountID, profile str
 	env.AccountID = accountID
 	env.AWSProfile = profile
 	env.Region = region
-
-	// Set up domain configuration (zone will be created later)
 	env.Domain.Enabled = true
 	env.Domain.DomainName = rootDomain
-	env.Domain.CreateDomainZone = true             // Will be created
-	env.Domain.AddEnvDomainPrefix = boolPtr(false) // No prefix for production
+	env.Domain.CreateDomainZone = true
+	env.Domain.AddEnvDomainPrefix = boolPtr(false)
 
-	// Save the configuration
-	return saveEnvToFile(env, prodPath)
+	_, err = createEnvironment(".", env)
+	return err
+}
+
+// configureExistingProduction makes an existing environment the production one,
+// in the given account. It refuses an environment that belongs to another
+// account: its resources live there.
+func configureExistingProduction(f envFile, accountID, profile, region string, domain map[string]interface{}) error {
+	data, err := f.decode()
+	if err != nil {
+		return fmt.Errorf("%s: %w", f.Path, err)
+	}
+	if existing, _ := identityText(data["account_id"]); existing != "" && existing != accountID {
+		return fmt.Errorf("%s belongs to AWS account %s, not to %s; change account_id in it by hand if that is what you want",
+			f.Path, existing, accountID)
+	}
+	set := map[string]interface{}{"is_prod": true, "account_id": accountID, "aws_profile": profile}
+	if existing, _ := data["region"].(string); existing == "" {
+		set["region"] = region
+	}
+	for key, value := range domain {
+		set[key] = value
+	}
+	_, err = editEnvFileFields(f, set, envWriteOptions{Backup: true})
+	return err
 }
 
 // getProjectNameForDNS gets the project name from existing environment files
@@ -3411,34 +3447,33 @@ func getProjectNameForDNS() string {
 // ensureProductionEnvironment creates or updates prod.yaml with DNS configuration
 func ensureProductionEnvironment(rootDomain, zoneID, accountID string) error {
 	prodName := productionEnvName()
-	prodPath := prodName + ".yaml"
 
-	// Try to load existing prod.yaml
-	var env Env
-	if data, err := os.ReadFile(prodPath); err == nil {
-		// File exists, unmarshal it
-		if err := yaml.Unmarshal(data, &env); err != nil {
-			return fmt.Errorf("error parsing existing prod.yaml: %v", err)
-		}
-	} else {
-		// File doesn't exist, create new environment
-		vpcCIDR, err := newEnvVPCCIDR(prodName)
-		if err != nil {
-			return err
-		}
-		env = createEnv("project", prodName, vpcCIDR)
-		env.IsProd = true
+	err := editEnvFields(".", prodName, map[string]interface{}{
+		"domain.enabled":               true,
+		"domain.domain_name":           rootDomain,
+		"domain.zone_id":               zoneID,
+		"domain.create_domain_zone":    false, // We already have the zone
+		"domain.add_env_domain_prefix": false, // No prefix for production
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
-	// Update domain configuration
+	// File doesn't exist, create new environment
+	vpcCIDR, err := newEnvVPCCIDR(prodName)
+	if err != nil {
+		return err
+	}
+	env := createEnv("project", prodName, vpcCIDR)
+	env.IsProd = true
 	env.Domain.Enabled = true
 	env.Domain.DomainName = rootDomain
 	env.Domain.ZoneID = zoneID
-	env.Domain.CreateDomainZone = false            // We already have the zone
-	env.Domain.AddEnvDomainPrefix = boolPtr(false) // No prefix for production
+	env.Domain.CreateDomainZone = false
+	env.Domain.AddEnvDomainPrefix = boolPtr(false)
 
-	// Save the updated configuration
-	return saveEnvToFile(env, prodPath)
+	_, err = createEnvironment(".", env)
+	return err
 }
 
 // propagateRootZoneInfo updates all environment files with root zone information
@@ -3457,40 +3492,38 @@ func propagateRootZoneInfo(dnsConfig *DNSConfig) error {
 	}
 
 	for _, envName := range envFiles {
-		path := fmt.Sprintf("%s.yaml", envName)
-
-		// Try to load existing environment
-		var env Env
-		if data, err := os.ReadFile(path); err == nil {
-			// File exists, unmarshal it
-			if err := yaml.Unmarshal(data, &env); err != nil {
-				// Skip this file if we can't parse it
-				continue
-			}
-		} else {
-			// File doesn't exist, create new environment
-			projectName := getProjectNameForDNS()
-			vpcCIDR, err := newEnvVPCCIDR(envName)
-			if err != nil {
-				return err
-			}
-			env = createEnv(projectName, envName, vpcCIDR)
+		err := editEnvFields(".", envName, map[string]interface{}{
+			"domain.enabled": true,
+			// CRITICAL: Keep domain_name as root domain!
+			"domain.domain_name":           dnsConfig.RootDomain,
+			"domain.create_domain_zone":    true, // Will create subdomain zone
+			"domain.add_env_domain_prefix": true, // This makes it dev.example.com
+			"domain.root_zone_id":          dnsConfig.RootAccount.ZoneID,
+			"domain.root_account_id":       dnsConfig.RootAccount.AccountID,
+		})
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			// Log error but continue with other files
+			fmt.Printf("Warning: Could not update %s.yaml: %v\n", envName, err)
+			continue
 		}
 
-		// CRITICAL: Keep domain_name as root domain!
+		// File doesn't exist, create new environment
+		vpcCIDR, err := newEnvVPCCIDR(envName)
+		if err != nil {
+			return err
+		}
+		env := createEnv(getProjectNameForDNS(), envName, vpcCIDR)
 		env.Domain.Enabled = true
 		env.Domain.DomainName = dnsConfig.RootDomain
-		env.Domain.CreateDomainZone = true            // Will create subdomain zone
-		env.Domain.AddEnvDomainPrefix = boolPtr(true) // This makes it dev.example.com
-
-		// Add DNS info for delegation
+		env.Domain.CreateDomainZone = true
+		env.Domain.AddEnvDomainPrefix = boolPtr(true)
 		env.Domain.RootZoneID = dnsConfig.RootAccount.ZoneID
 		env.Domain.RootAccountID = dnsConfig.RootAccount.AccountID
-
-		// Save the updated configuration
-		if err := saveEnvToFile(env, path); err != nil {
-			// Log error but continue with other files
-			fmt.Printf("Warning: Could not update %s: %v\n", path, err)
+		if _, err := createEnvironment(".", env); err != nil {
+			fmt.Printf("Warning: Could not create %s.yaml: %v\n", envName, err)
 		}
 	}
 
