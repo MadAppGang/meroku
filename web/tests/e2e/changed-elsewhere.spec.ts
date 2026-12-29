@@ -83,6 +83,7 @@ test("Another section changed elsewhere · an edit keeps that change, saves, and
 	await expect(notices(page)).toHaveCount(1);
 	await expect(notices(page)).toContainText("dev was also changed elsewhere");
 	await expect(notices(page)).toContainText("Your own change is saved");
+	await expect(notices(page)).toContainText("fields you had open were reset");
 
 	// The page is up to date again: the next edit meets no conflict.
 	await healthEndpoint(page).fill("/live");
@@ -116,6 +117,7 @@ test("The same setting changed elsewhere · that change stays, the page shows it
 	const dropped = notices(page);
 	await expect(dropped).toContainText("Your last change to dev was not saved");
 	await expect(dropped).toContainText("changed elsewhere");
+	await expect(dropped).toContainText("fields you had open were reset");
 	await expect(dropped).toContainText("make your change again");
 	await expect(dropped).toBeInViewport({ ratio: 1 });
 	await expect(healthEndpoint(page)).toHaveValue("/from-agent");
@@ -319,6 +321,69 @@ test("Cross-account ECR · the server changes the file, and the next edit meets 
 			ecr_account_id: "000000000001",
 			ecr_image_events: true,
 		});
+		await expect
+			.poll(() => saves.map((save) => save.status))
+			.toEqual([200, 200]);
+		await expect(notices(page)).toHaveCount(0);
+	} finally {
+		rmSync(envYaml.path("staging"), { force: true });
+	}
+});
+
+test("Cross-account ECR · while a source is connected the mode cannot change, a save waits, and the mode shown is the one in the file", async ({
+	page,
+	app,
+	envYaml,
+}) => {
+	seed(envYaml);
+	const source: Config = {
+		...envYaml.read(),
+		env: "staging",
+		account_id: "000000000001",
+	};
+	writeFileSync(envYaml.path("staging"), yaml.dump(source), "utf8");
+	try {
+		const { saves } = watchServer(page);
+		let release = () => {};
+		await page.route("**/configure-cross-account-ecr", async (route) => {
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			// The server ends with another mode than the page had.
+			change(envYaml, (config) => {
+				config.ecr_strategy = "local";
+			});
+			await route.fulfill({ status: 500, json: { error: "half way" } });
+		});
+		await app.open("dev");
+		await openPanel(page, app, "Amazon ECR", "Settings");
+		const create = page.getByRole("radio", { name: /Create ECR Repository/ });
+		const cross = page.getByRole("radio", { name: /Use Cross-Account ECR/ });
+		await cross.click();
+		const sent = page.waitForRequest("**/configure-cross-account-ecr");
+		await page
+			.getByRole("combobox", { name: "Select ECR Source Environment" })
+			.selectOption("staging");
+		await sent;
+		await expect(create).toBeDisabled();
+		await expect(cross).toBeDisabled();
+
+		// Another panel, and back: the request still runs.
+		await openPanel(page, app, "Backend service", "Settings");
+		await healthEndpoint(page).fill("/ready");
+		await openPanel(page, app, "Amazon ECR", "Settings");
+		await expect(create).toBeDisabled();
+		await expect(page.getByText("Saving configuration...")).toBeVisible();
+		expect(saves.length).toBe(1);
+		expect(backend(envYaml).backend_health_endpoint).toBeUndefined();
+
+		release();
+		await expect
+			.poll(() => backend(envYaml).backend_health_endpoint)
+			.toBe("/ready");
+		expect(envYaml.read().ecr_strategy).toBe("local");
+		await expect(create).toBeEnabled();
+		await expect(create).toBeChecked();
 		await expect
 			.poll(() => saves.map((save) => save.status))
 			.toEqual([200, 200]);

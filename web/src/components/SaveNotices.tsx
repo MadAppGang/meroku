@@ -79,8 +79,8 @@ export function noticeChangeDropped(environment: string) {
 		description: (
 			<p>
 				The same settings were changed elsewhere, for example by an agent or in
-				another tab. This page now shows the current settings. Check them, and
-				make your change again.
+				another tab. This page now shows the current settings, and fields you
+				had open were reset. Check them, and make your change again.
 			</p>
 		),
 	});
@@ -94,7 +94,8 @@ export function noticeOtherChange(environment: string) {
 		description: (
 			<p>
 				Other settings were changed, for example by an agent or in another tab.
-				This page now shows them too. Your own change is saved.
+				This page now shows them too. Your own change is saved, but fields you
+				had open were reset: check what you were typing.
 			</p>
 		),
 	});

@@ -2125,6 +2125,8 @@ export const infrastructureApi = {
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify({ env }),
+				// The saves of the environment wait for the answer.
+				signal: AbortSignal.timeout(30_000),
 			},
 		);
 		if (!response.ok) {

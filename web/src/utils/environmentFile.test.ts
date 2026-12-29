@@ -265,14 +265,58 @@ describe("EnvironmentFile", () => {
 			const server = fakeServer(initial);
 			const { page, file, edit } = openPage(server);
 			await file.load();
+			let saved: Promise<void> | undefined;
 			await file.changeOnServer(async () => {
 				server.change({ provider: false });
-				await edit({ port: 1 });
+				saved = edit({ port: 1 });
 			});
+			await saved;
 			expect(server.config()).toEqual({ ...initial, port: 1, provider: false });
 			expect(page.config).toEqual(server.config());
+			expect(server.saves.map((s) => s.accepted)).toEqual([true]);
 			expect(page.events).toEqual(["saved"]);
 			expect(page.revision).toBe(0);
+		});
+
+		test("does not undo a save made after it was sent", async () => {
+			const server = fakeServer({ ...initial, strategy: "cross_account" });
+			const { page, file, edit } = openPage(server);
+			await file.load();
+			let finish = () => {};
+			const request = file.changeOnServer(async () => {
+				await new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+				server.change({ strategy: "cross_account", account: "1" });
+			});
+			await new Promise((resolve) => setTimeout(resolve, 1));
+			const saved = edit({ strategy: "local" });
+			await new Promise((resolve) => setTimeout(resolve, 1));
+			expect(server.saves.length).toBe(0);
+			finish();
+			await request;
+			await saved;
+			expect(server.config()).toEqual({
+				...initial,
+				strategy: "local",
+				account: "1",
+			});
+			expect(page.config).toEqual(server.config());
+			expect(server.saves.map((s) => s.accepted)).toEqual([true]);
+		});
+
+		test("does not stop the queue when the file cannot be read after it", async () => {
+			const server = fakeServer(initial);
+			const { page, file, edit } = openPage(server);
+			await file.load();
+			server.onRead = () => {
+				server.onRead = () => {};
+				throw new Error("no answer");
+			};
+			await file.changeOnServer(async () => server.change({ provider: false }));
+			await edit({ port: 1 });
+			expect(server.config()).toEqual({ ...initial, port: 1, provider: false });
+			expect(page.config).toEqual(server.config());
 		});
 
 		test("leaves the page with the right digest when it fails half way", async () => {

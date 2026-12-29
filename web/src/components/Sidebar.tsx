@@ -143,6 +143,8 @@ interface SidebarProps {
 	configRevision?: number;
 	/** Sends a request with which the server may change the environment file. */
 	changeOnServer?: ChangeOnServer;
+	/** Whether such a request runs now. */
+	changingOnServer?: boolean;
 	/**
 	 * Applies `update` to the config the owner holds when it is called, only
 	 * while that is the config of the environment file `file` and `file` is
@@ -168,6 +170,7 @@ export function Sidebar({
 	environment,
 	configRevision,
 	changeOnServer,
+	changingOnServer,
 	onConfigUpdate,
 	accountInfo,
 	onDeleteNode,
@@ -652,6 +655,7 @@ export function Sidebar({
 						<ECRNodeProperties
 							config={config}
 							changeOnServer={changeOnServer}
+							changingOnServer={changingOnServer}
 							onConfigChange={onConfigChange}
 							accountInfo={accountInfo}
 						/>

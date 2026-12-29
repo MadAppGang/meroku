@@ -49,7 +49,8 @@ export interface EnvironmentFilePage {
 /**
  * The file of one environment as the page knows it: what it held when it was
  * last read or saved, with the digest that names this state, and the config of
- * the page that is not saved yet. Reads and saves go one after another.
+ * the page that is not saved yet. Reads, saves and requests that change the file
+ * on the server go one after another.
  */
 export class EnvironmentFile {
 	private readonly name: string;
@@ -61,7 +62,6 @@ export class EnvironmentFile {
 	private unsaved: YamlInfrastructureConfig | null = null;
 	private waitingSave: Promise<void> | null = null;
 	private last: Promise<void> = Promise.resolve();
-	private ownChanges = 0;
 
 	constructor(
 		name: string,
@@ -86,6 +86,8 @@ export class EnvironmentFile {
 	 */
 	save(config: YamlInfrastructureConfig): Promise<void> {
 		this.unsaved = pruneUndefined(config);
+		// Also while it waits: it is not in the file yet.
+		this.page.saving(this.name);
 		this.waitingSave ??= this.next(() => {
 			this.waitingSave = null;
 			return this.saveUnsaved();
@@ -95,24 +97,28 @@ export class EnvironmentFile {
 
 	/**
 	 * Sends a request with which the server may change the file itself, after the
-	 * saves made so far, and reads the file again.
+	 * saves made so far, and reads the file again. A save made meanwhile waits and
+	 * goes on top of what the server wrote, so `request` must not wait for a save,
+	 * a load or another such request of this file.
 	 */
-	async changeOnServer<T>(request: () => Promise<T>): Promise<T> {
-		await this.last;
-		this.ownChanges++;
-		try {
-			return await request();
-		} finally {
-			await this.load().catch((error) =>
-				console.error("Failed to load configuration:", error),
-			);
-			this.ownChanges--;
-		}
+	changeOnServer<T>(request: () => Promise<T>): Promise<T> {
+		return this.next(async () => {
+			try {
+				return await request();
+			} finally {
+				await this.read({ ownChange: true }).catch((error) =>
+					console.error("Failed to load configuration:", error),
+				);
+			}
+		});
 	}
 
-	private next(step: () => Promise<void>): Promise<void> {
+	private next<T>(step: () => Promise<T>): Promise<T> {
 		const done = this.last.then(step);
-		this.last = done.catch(() => {});
+		this.last = done.then(
+			() => {},
+			() => {},
+		);
 		return done;
 	}
 
@@ -152,7 +158,6 @@ export class EnvironmentFile {
 	}
 
 	private async saveAfterOtherChange(): Promise<void> {
-		const own = this.ownChanges > 0;
 		const { changedElsewhere } = await this.readAfterOtherChange();
 		if (!this.unsaved) return;
 		try {
@@ -163,7 +168,7 @@ export class EnvironmentFile {
 			await this.readAfterOtherChange({ dropUnsaved: true });
 			return;
 		}
-		if (changedElsewhere && !own) this.page.savedWithOtherChange(this.name);
+		if (changedElsewhere) this.page.savedWithOtherChange(this.name);
 	}
 
 	private async readAfterOtherChange(options?: { dropUnsaved: boolean }) {
@@ -180,7 +185,7 @@ export class EnvironmentFile {
 		}
 	}
 
-	private async read({ dropUnsaved = false } = {}) {
+	private async read({ dropUnsaved = false, ownChange = false } = {}) {
 		const { content, digest } = await this.server.read(this.name);
 		const config = (yaml.load(content) ?? null) as YamlInfrastructureConfig;
 		// Taken only now: the page may have changed while the server answered.
@@ -196,7 +201,7 @@ export class EnvironmentFile {
 		this.known = { config, digest };
 		this.unsaved = kept ?? null;
 		// A panel stays as it is after a request it made itself.
-		this.page.show(this.name, next, dropped || (news && this.ownChanges === 0));
+		this.page.show(this.name, next, dropped || (news && !ownChange));
 		if (dropped) this.page.droppedForOtherChange(this.name);
 		return { changedElsewhere: news };
 	}

@@ -77,6 +77,8 @@ export default function App() {
 	const environmentFilesRef = useRef(new Map<string, EnvironmentFile>());
 	// Grows when the config on the page is replaced by another writer's.
 	const [configRevision, setConfigRevision] = useState(0);
+	// The requests under way with which the server may change the file.
+	const [serverChanges, setServerChanges] = useState(0);
 	const [accountInfo, setAccountInfo] = useState<AccountInfo | null>(null);
 	const [showAddServiceDialog, setShowAddServiceDialog] = useState(false);
 	const [showAddScheduledTaskDialog, setShowAddScheduledTaskDialog] =
@@ -186,6 +188,11 @@ export default function App() {
 		checkActiveEnvironment();
 	}, [setSelectedEnvironment]);
 
+	// Leaves the status of a save that was made after the one with `outcome`.
+	const clearSaveStatus = useCallback((outcome: "success" | "error") => {
+		setSaveStatus((now) => (now === outcome ? "idle" : now));
+	}, []);
+
 	const environmentFile = useCallback(
 		(envName: string): EnvironmentFile => {
 			const files = environmentFilesRef.current;
@@ -224,21 +231,21 @@ export default function App() {
 							setWarningsRefreshKey((prev) => prev + 1);
 
 							// Reset status after 2 seconds
-							setTimeout(() => setSaveStatus("idle"), 2000);
+							setTimeout(() => clearSaveStatus("success"), 2000);
 						},
 						saveFailed: (name, error) => {
 							console.error("Failed to save configuration:", error);
 							noticeSaveRefused(name, error);
 							setSaveStatus("error");
 							// Reset status after 3 seconds
-							setTimeout(() => setSaveStatus("idle"), 3000);
+							setTimeout(() => clearSaveStatus("error"), 3000);
 						},
 						savedWithOtherChange: noticeOtherChange,
 						droppedForOtherChange: (name) => {
 							clearSaveRefused(name);
 							noticeChangeDropped(name);
 							setSaveStatus("error");
-							setTimeout(() => setSaveStatus("idle"), 3000);
+							setTimeout(() => clearSaveStatus("error"), 3000);
 						},
 					},
 				);
@@ -246,7 +253,7 @@ export default function App() {
 			}
 			return file;
 		},
-		[setConfig],
+		[setConfig, clearSaveStatus],
 	);
 
 	const loadConfiguration = useCallback(
@@ -290,9 +297,16 @@ export default function App() {
 
 	// Sends a request with which the server may change the open file itself.
 	const changeOnServer = useCallback(
-		<T,>(request: () => Promise<T>): Promise<T> => {
+		async <T,>(request: () => Promise<T>): Promise<T> => {
 			const { file } = heldConfigRef.current;
-			return file ? environmentFile(file).changeOnServer(request) : request();
+			setServerChanges((prev) => prev + 1);
+			try {
+				return await (file
+					? environmentFile(file).changeOnServer(request)
+					: request());
+			} finally {
+				setServerChanges((prev) => prev - 1);
+			}
 		},
 		[environmentFile],
 	);
@@ -742,6 +756,7 @@ export default function App() {
 										environment={selectedEnvironment || undefined}
 										configRevision={configRevision}
 										changeOnServer={changeOnServer}
+										changingOnServer={serverChanges > 0}
 										onConfigUpdate={handleConfigUpdate}
 										onConfigChange={handleConfigChange}
 										accountInfo={accountInfo || undefined}
