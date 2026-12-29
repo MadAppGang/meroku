@@ -15,11 +15,18 @@ import (
 // What a person or an agent may see of an env YAML: its data without secret
 // values, and its text without them.
 
+// unknownKey is a key that meroku does not know. Value is redactedMarker, or the
+// value itself when it is empty.
+type unknownKey struct {
+	Path  string      `json:"path"`
+	Value interface{} `json:"value"`
+}
+
 // configForDisplay returns the settings of an env YAML as JSON data with every
-// secret value replaced by redactedMarker, and the paths of the keys that
+// secret value that is not empty replaced by redactedMarker, and the keys that
 // meroku does not know, which the data leaves out.
-func configForDisplay(data map[string]interface{}) (shown map[string]interface{}, unknown []string) {
-	unknown = []string{}
+func configForDisplay(data map[string]interface{}) (shown map[string]interface{}, unknown []unknownKey) {
+	unknown = []unknownKey{}
 	shown, _ = configRoot.display(data, &unknown).(map[string]interface{})
 	return shown, unknown
 }
@@ -27,7 +34,11 @@ func configForDisplay(data map[string]interface{}) (shown map[string]interface{}
 // unknownConfigKeys returns the paths of the keys that meroku does not know.
 func unknownConfigKeys(data map[string]interface{}) []string {
 	_, unknown := configForDisplay(data)
-	return unknown
+	paths := make([]string, len(unknown))
+	for i, key := range unknown {
+		paths[i] = key.Path
+	}
+	return paths
 }
 
 // shown is a value at p as JSON data, with secrets and unknown values masked.
@@ -35,7 +46,10 @@ func (p configPlace) shown(value interface{}) interface{} { return p.display(val
 
 // display masks value. With unknown, the keys that meroku does not know are
 // recorded there and left out.
-func (p configPlace) display(value interface{}, unknown *[]string) interface{} {
+func (p configPlace) display(value interface{}, unknown *[]unknownKey) interface{} {
+	if isEmptyValue(value) {
+		return plainValue(value)
+	}
 	if p.unknown {
 		return redactedMarker
 	}
@@ -48,7 +62,7 @@ func (p configPlace) display(value interface{}, unknown *[]string) interface{} {
 			_, child, _ := m.findKey(key)
 			place := p.key(key)
 			if place.unknown && unknown != nil {
-				*unknown = append(*unknown, place.path)
+				*unknown = append(*unknown, unknownKey{Path: place.path, Value: place.display(child, nil)})
 				continue
 			}
 			out[key] = place.display(child, unknown)
@@ -66,10 +80,24 @@ func (p configPlace) display(value interface{}, unknown *[]string) interface{} {
 		}
 		return out
 	}
-	if p.secret && value != nil {
+	if p.secret {
 		return redactedMarker
 	}
 	return plainValue(value)
+}
+
+// isEmptyValue reports whether YAML data is null, an empty text or an empty
+// collection. There is nothing in it to mask, and a mask would say that the
+// setting is set.
+func isEmptyValue(value interface{}) bool {
+	if value == nil || value == "" {
+		return true
+	}
+	if m, ok := asYAMLMapping(value); ok {
+		return len(allKeys(m, yamlMapping{})) == 0
+	}
+	list, ok := value.([]interface{})
+	return ok && len(list) == 0
 }
 
 // plainValue converts YAML data to the types that JSON data has, whole numbers
@@ -224,7 +252,10 @@ func (m *maskedText) entry(p configPlace, key, value *yaml.Node, until int, inFl
 		until = m.withoutCommentsBelow(value, key.Line, until, key.Column-1)
 	}
 	m.hideLines(key.Line+1, until)
-	if !p.unknown && m.isEmptyCollection(key) {
+	if comment, ok := m.emptyAfterKey(key, value); ok {
+		if comment >= 0 {
+			m.hide(key.Line, comment)
+		}
 		return
 	}
 	m.hideAfterKey(key)
@@ -234,7 +265,7 @@ func (m *maskedText) entry(p configPlace, key, value *yaml.Node, until int, inFl
 	switch value.Kind {
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(value.Content); i += 2 {
-			m.showKey(value.Content[i])
+			m.showKey(value.Content[i], value.Content[i+1])
 		}
 	case yaml.SequenceNode:
 		m.showNames(p, value)
@@ -250,7 +281,7 @@ func (m *maskedText) showNames(p configPlace, list *yaml.Node) {
 		}
 		for i := 0; i+1 < len(item.Content); i += 2 {
 			key, value := item.Content[i], item.Content[i+1]
-			m.showKey(key)
+			m.showKey(key, value)
 			if !slices.Contains(p.rule().Identity, key.Value) || value.Kind != yaml.ScalarNode || value.Line != key.Line {
 				continue
 			}
@@ -263,21 +294,47 @@ func (m *maskedText) showNames(p configPlace, list *yaml.Node) {
 	}
 }
 
-// showKey shows a key inside a hidden block and keeps its value hidden.
-func (m *maskedText) showKey(key *yaml.Node) {
+// showKey shows a key inside a hidden block and keeps its value hidden, unless
+// that is empty.
+func (m *maskedText) showKey(key, value *yaml.Node) {
+	if comment, ok := m.emptyAfterKey(key, value); ok {
+		delete(m.hidden, key.Line)
+		if comment >= 0 {
+			m.hide(key.Line, comment)
+		}
+		return
+	}
 	if after, ok := m.afterKey(key); ok {
 		m.hidden[key.Line] = after
 	}
 }
 
-// isEmptyCollection reports whether a key has nothing but {} or [] behind it.
-func (m *maskedText) isEmptyCollection(key *yaml.Node) bool {
+// reEmptyValue is an empty value with nothing behind it on its line but a
+// comment.
+var reEmptyValue = regexp.MustCompile(`^(?:(?:""|''|\{\}|\[\]|~|null|Null|NULL)(?:\s*$|\s+#)|\s*$|#)`)
+
+// emptyAfterKey reports whether the line of a key ends in an empty value.
+// comment is the column of the comment behind it, which can hold the value that
+// was there before, or -1.
+func (m *maskedText) emptyAfterKey(key, value *yaml.Node) (comment int, ok bool) {
+	isEmptyScalar := value.Kind == yaml.ScalarNode && (value.Value == "" || value.ShortTag() == "!!null")
+	isEmptyCollection := (value.Kind == yaml.MappingNode || value.Kind == yaml.SequenceNode) && len(value.Content) == 0
+	if !isEmptyScalar && !isEmptyCollection {
+		return -1, false
+	}
 	after, ok := m.afterKey(key)
 	if !ok {
-		return false
+		return -1, false
 	}
-	rest := strings.TrimSpace(string([]rune(m.line(key.Line))[after:]))
-	return rest == "{}" || rest == "[]"
+	rest := reEmptyValue.FindString(string([]rune(m.line(key.Line))[after:]))
+	switch {
+	case strings.HasSuffix(rest, "#"):
+		return after + utf8.RuneCountInString(rest) - 1, true
+	case rest != "":
+		return -1, true
+	}
+	// The value can be on a line below, or there is none.
+	return -1, after >= utf8.RuneCountInString(m.line(key.Line))
 }
 
 func (m *maskedText) hideAfterKey(key *yaml.Node) {

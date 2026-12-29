@@ -156,7 +156,7 @@ type mcpTool struct {
 
 // mcpToolSets are the tools of the server. A file that defines tools adds its
 // set here.
-var mcpToolSets = []func() ([]mcpTool, error){envTools, runTools}
+var mcpToolSets = []func() ([]mcpTool, error){envTools, configTools, runTools}
 
 func (s *mcpServer) protocolServer() (*mcp.Server, error) {
 	server := mcp.NewServer(
