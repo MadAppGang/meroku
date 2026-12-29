@@ -90,35 +90,31 @@ func getEnvironments(w http.ResponseWriter, r *http.Request) {
 
 	var environments []Environment
 
-	// Read only files in the current directory (not subdirectories)
-	files, err := os.ReadDir(".")
+	names, paths, err := projectEnvFiles(".")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".yaml") {
-			name := strings.TrimSuffix(file.Name(), ".yaml")
-			env := Environment{
-				Name: name,
-				Path: file.Name(),
-			}
-
-			// Check if this is the active environment
-			if name == selectedEnvironment {
-				env.IsActive = true
-				env.Profile = selectedAWSProfile
-
-				// Load the environment to get account ID
-				if envData, err := loadEnv(name); err == nil {
-					env.AccountID = envData.AccountID
-				}
-			}
-
-			environments = append(environments, env)
+	for _, name := range names {
+		env := Environment{
+			Name: name,
+			Path: paths[name],
 		}
+
+		// Check if this is the active environment
+		if name == selectedEnvironment {
+			env.IsActive = true
+			env.Profile = selectedAWSProfile
+
+			// Load the environment to get account ID
+			if envData, err := loadWebEnv(name); err == nil {
+				env.AccountID = envData.AccountID
+			}
+		}
+
+		environments = append(environments, env)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -135,7 +131,7 @@ func getEnvironmentConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f, err := readEnvFile("", envName)
+	f, err := readProjectEnvFile("", envName)
 	if err != nil {
 		writeEnvFileError(w, err)
 		return
@@ -156,6 +152,40 @@ func envNameParameter(w http.ResponseWriter, r *http.Request) (string, bool) {
 		return "", false
 	}
 	return envName, true
+}
+
+// webEnvParameter loads the environment that the env parameter names, or
+// answers the request when there is none.
+func webEnvParameter(w http.ResponseWriter, r *http.Request) (Env, bool) {
+	envName := r.URL.Query().Get("env")
+	if envName == "" {
+		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
+		return Env{}, false
+	}
+	if err := validEnvName(envName); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return Env{}, false
+	}
+	e, err := loadWebEnv(envName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		writeAPIError(w, http.StatusNotFound, "environment not found")
+		return Env{}, false
+	case err != nil:
+		writeAPIError(w, http.StatusInternalServerError, "failed to parse environment config")
+		return Env{}, false
+	}
+	return e, true
+}
+
+// loadWebEnv loads an environment of the served project, the working
+// directory, without writing its file.
+func loadWebEnv(name string) (Env, error) {
+	if _, err := readProjectEnvFile("", name); err != nil {
+		return Env{}, err
+	}
+	// It looks in the same two places first.
+	return loadEnvReadOnly(name)
 }
 
 // configUpdateRequest is the body of a save.
@@ -194,26 +224,34 @@ func updateEnvironmentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	digest, err := saveEnvironmentConfig("", envName, req)
+	saved, err := saveEnvironmentConfig("", envName, req)
 	if err != nil {
 		writeEnvFileError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"message": "configuration updated successfully",
-		"digest":  digest,
-	})
+	saved.Message = "configuration updated successfully"
+	writeJSON(w, http.StatusOK, saved)
 }
 
-// saveEnvironmentConfig saves the text of a web editor and returns the digest
-// of the file after it.
-func saveEnvironmentConfig(root, envName string, req configUpdateRequest) (digest string, err error) {
-	found, err := readEnvFile(root, envName)
+// configUpdateResponse is the answer to a save.
+type configUpdateResponse struct {
+	Message string `json:"message"`
+	// Digest is the one of the file after the save.
+	Digest string `json:"digest"`
+	// Backup is the copy of the file as it was before, when one was made.
+	Backup string `json:"backup,omitempty"`
+	// LostComments went with what the save removed. The backup has them.
+	LostComments []commentNote `json:"lost_comments,omitempty"`
+}
+
+// saveEnvironmentConfig saves the text of a web editor.
+func saveEnvironmentConfig(root, envName string, req configUpdateRequest) (saved configUpdateResponse, err error) {
+	found, err := readProjectEnvFile(root, envName)
 	if err != nil {
-		return "", err
+		return saved, err
 	}
 	err = withEnvYAMLLock(found.Root, func() error {
-		f, err := readEnvFileAt(found.Path)
+		f, err := readProjectEnvFile(root, envName)
 		if err != nil {
 			return err
 		}
@@ -230,6 +268,7 @@ func saveEnvironmentConfig(root, envName string, req configUpdateRequest) (diges
 			options.Backup = unreadable != nil
 		} else {
 			change, err = f.applyBrowserSave([]byte(*req.Content))
+			options.Backup = len(change.Lost) > 0
 		}
 		var unsupported *yamledit.UnsupportedError
 		if errors.As(err, &unsupported) {
@@ -242,14 +281,15 @@ func saveEnvironmentConfig(root, envName string, req configUpdateRequest) (diges
 		if err != nil {
 			return fmt.Errorf("%s was not saved: %w", f.Path, err)
 		}
-		digest = yamledit.DigestOf(change.Data).String()
+		saved.Digest = yamledit.DigestOf(change.Data).String()
 		if !change.changed() {
 			return nil
 		}
-		_, err = change.write(options)
+		saved.LostComments = f.commentNotes(change.Lost)
+		saved.Backup, err = change.write(options)
 		return err
 	})
-	return digest, err
+	return saved, err
 }
 
 // replaceText changes the whole text of the file to data, which must be a
@@ -404,26 +444,8 @@ func getECSClusterInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config to get project name
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -484,26 +506,8 @@ func getECSNetworkInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config to get project name
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -694,26 +698,8 @@ func getECSServicesInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -857,36 +843,31 @@ func getECRSources(w http.ResponseWriter, r *http.Request) {
 
 	var sources []ECRSource
 
-	// Read all .yaml files in the current directory
-	files, err := os.ReadDir(".")
+	names, _, err := projectEnvFiles(".")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".yaml") {
-			envName := strings.TrimSuffix(file.Name(), ".yaml")
+	for _, envName := range names {
+		// Load the environment config
+		envConfig, err := loadWebEnv(envName)
+		if err != nil {
+			continue // Skip files that can't be loaded
+		}
 
-			// Load the environment config
-			envConfig, err := loadEnv(envName)
-			if err != nil {
-				continue // Skip files that can't be loaded
+		// Only include environments with local ECR strategy
+		if envConfig.ECRStrategy == "local" && envConfig.AccountID != "" {
+			source := ECRSource{
+				Name:            envName,
+				AccountID:       envConfig.AccountID,
+				Region:          envConfig.Region,
+				ECRStrategy:     envConfig.ECRStrategy,
+				TrustedAccounts: envConfig.ECRTrustedAccounts,
 			}
 
-			// Only include environments with local ECR strategy
-			if envConfig.ECRStrategy == "local" && envConfig.AccountID != "" {
-				source := ECRSource{
-					Name:            envName,
-					AccountID:       envConfig.AccountID,
-					Region:          envConfig.Region,
-					ECRStrategy:     envConfig.ECRStrategy,
-					TrustedAccounts: envConfig.ECRTrustedAccounts,
-				}
-
-				sources = append(sources, source)
-			}
+			sources = append(sources, source)
 		}
 	}
 
@@ -961,7 +942,7 @@ func connectCrossAccountECR(root, source, target string) (ecrConnection, error) 
 		if err := validEnvName(env.name); err != nil {
 			return c, &requestError{status: http.StatusBadRequest, msg: err.Error()}
 		}
-		f, err := readEnvFile(root, env.name)
+		f, err := readProjectEnvFile(root, env.name)
 		if errors.Is(err, os.ErrNotExist) {
 			return c, &requestError{status: http.StatusNotFound, msg: fmt.Sprintf("%s environment not found: %v", env.role, err)}
 		}
@@ -1139,7 +1120,7 @@ func checkECRTrustPolicyDeployedInAWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load source environment
-	sourceEnv, err := loadEnv(req.SourceEnv)
+	sourceEnv, err := loadWebEnv(req.SourceEnv)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("source environment not found: %v", err)})

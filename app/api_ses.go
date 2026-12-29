@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ses"
 	"github.com/aws/aws-sdk-go-v2/service/ses/types"
 	"github.com/aws/aws-sdk-go-v2/service/support"
-	"gopkg.in/yaml.v2"
 )
 
 // SESStatusResponse represents the SES account status
@@ -215,23 +213,12 @@ func sendTestEmail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load environment config to get the from email
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
+	envConfig, err := loadWebEnv(envName)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(TestEmailResponse{
 			Success: false,
 			Error:   "Failed to load environment config",
-		})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(TestEmailResponse{
-			Success: false,
-			Error:   "Failed to parse environment config",
 		})
 		return
 	}
@@ -496,27 +483,9 @@ func getProductionAccessPrefill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load environment config to get domain info
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
+	envConfig, err := loadWebEnv(envName)
 	if err != nil {
-		// Return generic prefill if config not found
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ProductionAccessPrefillResponse{
-			WebsiteURL:              "https://example.com",
-			UseCaseDescription:      "We are building a web application that needs to send transactional emails to our users. These emails include account verification, password resets, order confirmations, and important notifications about their account activity.",
-			MailingListBuildProcess: "Users explicitly sign up on our website and provide consent to receive emails. We use double opt-in verification to ensure email addresses are valid and that users want to receive our communications. We never purchase email lists or add users without their explicit consent.",
-			BounceComplaintProcess:  "We have implemented automated bounce and complaint handling using AWS SNS topics. Hard bounces are immediately removed from our mailing list. Soft bounces are retried up to 3 times before removal. Complaints result in immediate unsubscription. We maintain a suppression list to prevent sending to addresses that have bounced or complained.",
-			AdditionalInfo:          "We follow email best practices including: proper authentication (SPF, DKIM, DMARC), clear unsubscribe links in every email, sending only to users who have explicitly opted in, and monitoring our sender reputation. We use AWS CloudWatch to track bounce and complaint rates.",
-			ExpectedDailyVolume:     "1000-5000",
-			ExpectedPeakVolume:      "10000",
-			DomainName:              "example.com",
-		})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		// Return generic prefill if parsing fails
+		// Return generic prefill if there is no config to read
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ProductionAccessPrefillResponse{
 			WebsiteURL:              "https://example.com",

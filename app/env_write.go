@@ -43,6 +43,79 @@ func readEnvFile(root, name string) (envFile, error) {
 		name, strings.Join(paths, ", "), os.ErrNotExist)
 }
 
+// projectEnvDirs are the directories below the project directory that hold env
+// YAMLs, in the order they are used.
+var projectEnvDirs = []string{"", "project"}
+
+// readProjectEnvFile is readEnvFile for a caller that serves one project: it
+// reads only a YAML of the project at root, also when a symlink leads
+// elsewhere. The web server uses it for every environment name it is sent.
+func readProjectEnvFile(root, name string) (envFile, error) {
+	if err := validEnvName(name); err != nil {
+		return envFile{}, err
+	}
+	for _, dir := range projectEnvDirs {
+		path := filepath.Join(root, dir, name+".yaml")
+		inside, err := insideProject(root, path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return envFile{}, err
+		}
+		if !inside {
+			return envFile{}, fmt.Errorf("%s leads out of the project: %w", path, os.ErrNotExist)
+		}
+		return readEnvFileAt(path)
+	}
+	return envFile{}, fmt.Errorf("environment file '%s.yaml' not found in the project: %w", name, os.ErrNotExist)
+}
+
+// insideProject reports whether the file at path is in the project directory
+// root once all symlinks are followed.
+func insideProject(root, path string) (bool, error) {
+	real := make([]string, 0, 2)
+	for _, p := range []string{root, path} {
+		p, err := filepath.Abs(p)
+		if err != nil {
+			return false, err
+		}
+		if p, err = filepath.EvalSymlinks(p); err != nil {
+			return false, err
+		}
+		real = append(real, p)
+	}
+	return pathWithin(real[0], real[1]), nil
+}
+
+// projectEnvFiles returns the names of the YAMLs that readProjectEnvFile reads
+// in the project at root, those in the project directory first, and the path of
+// each, relative to root.
+func projectEnvFiles(root string) (names []string, paths map[string]string, err error) {
+	paths = map[string]string{}
+	for _, dir := range projectEnvDirs {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			if dir != "" {
+				continue // there need not be a project/
+			}
+			return nil, nil, err
+		}
+		for _, entry := range entries {
+			name, isYAML := strings.CutSuffix(entry.Name(), ".yaml")
+			if !isYAML || entry.IsDir() || paths[name] != "" || validEnvName(name) != nil {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			if inside, err := insideProject(root, filepath.Join(root, path)); err != nil || !inside {
+				continue
+			}
+			names, paths[name] = append(names, name), path
+		}
+	}
+	return names, paths, nil
+}
+
 // readEnvFileAt reads the env YAML at path.
 func readEnvFileAt(path string) (envFile, error) {
 	data, err := os.ReadFile(path)
@@ -153,6 +226,24 @@ func (f envFile) applyEdits(edits []yamledit.Edit) (yamlChange, error) {
 	return yamlChange{From: f, Data: out, Lost: lost, Left: left}, nil
 }
 
+// commentNotes describes comments of the file without what they may hide: a
+// comment can hold a setting that was switched off, and its value.
+func (f envFile) commentNotes(comments []yamledit.LostComment) []commentNote {
+	if len(comments) == 0 {
+		return nil
+	}
+	texts, err := maskedComments(f, strings.TrimSuffix(filepath.Base(f.Path), ".yaml"), comments)
+	data, _ := yamledit.Decode(f.Data)
+	notes := make([]commentNote, len(comments))
+	for i, c := range comments {
+		notes[i] = commentNote{Path: pathOfSteps(data, c.Owner), Line: c.Line, Text: redactedMarker}
+		if err == nil {
+			notes[i].Text = texts[i]
+		}
+	}
+	return notes
+}
+
 // changed reports whether the change alters the text.
 func (c yamlChange) changed() bool { return string(c.Data) != string(c.From.Data) }
 
@@ -225,7 +316,8 @@ func withEnvYAMLLock(root string, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	lock, err := filelock.Acquire(filepath.Join(dir, "locks", "yaml.lock"), envYAMLLockWait)
+	// Not in locks/, where every name belongs to an environment.
+	lock, err := filelock.Acquire(filepath.Join(dir, "yaml.lock"), envYAMLLockWait)
 	if errors.Is(err, filelock.ErrLocked) {
 		return errEnvYAMLBusy
 	}

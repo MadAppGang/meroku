@@ -339,8 +339,12 @@ func awsPlaceOfNewEnv(in envCreateArguments) (account, region string, err error)
 	}
 
 	known := profile.SSOAccountID
-	if role, err := arn.Parse(profile.RoleARN); known == "" && err == nil {
-		known = role.AccountID
+	if profile.RoleARN != "" {
+		// The SSO login is only the way into the role.
+		known = ""
+		if role, err := arn.Parse(profile.RoleARN); err == nil {
+			known = role.AccountID
+		}
 	}
 	account, region = in.AccountID, in.Region
 	switch {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -13,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/gorilla/websocket"
-	"gopkg.in/yaml.v2"
 	"os"
 )
 
@@ -93,18 +93,8 @@ func getServiceLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Load environment config
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 
@@ -227,15 +217,12 @@ func streamServiceLogs(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 
 	// Load environment config
-	filename := fmt.Sprintf("%s.yaml", envName)
-	content, err := os.ReadFile(filename)
-	if err != nil {
+	envConfig, err := loadWebEnv(envName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		conn.WriteJSON(map[string]string{"error": "environment not found"})
 		return
-	}
-
-	var envConfig Env
-	if err := yaml.Unmarshal(content, &envConfig); err != nil {
+	case err != nil:
 		conn.WriteJSON(map[string]string{"error": "failed to parse environment config"})
 		return
 	}

@@ -62,7 +62,7 @@ func migrateEnvFile(path string, out io.Writer) (data []byte, err error) {
 					fmt.Fprintf(out, "  ⚠️  %s cannot be edited in place (%v).\n", path, unsupported)
 					fmt.Fprintln(out, "     The migrated file loses its comments, key order and formatting. The backup keeps them.")
 				}
-				printLostComments(out, migrated.Change.Lost)
+				printLostComments(out, f.commentNotes(migrated.Change.Lost))
 			},
 		})
 		if err != nil {
@@ -73,7 +73,7 @@ func migrateEnvFile(path string, out io.Writer) (data []byte, err error) {
 	return data, err
 }
 
-func printLostComments(out io.Writer, lost []yamledit.LostComment) {
+func printLostComments(out io.Writer, lost []commentNote) {
 	if len(lost) == 0 {
 		return
 	}

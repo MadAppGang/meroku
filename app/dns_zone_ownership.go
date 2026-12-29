@@ -17,6 +17,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,10 +36,12 @@ type hostedZone struct {
 }
 
 // stateZone is what terraform state says about the domain zone.
-// Known is false when state could not be read; nothing is concluded then.
+// Known is false when state could not be read, and Err says why. A state that
+// does not exist is known to hold no zone.
 type stateZone struct {
 	Known  bool
 	ZoneID string
+	Err    error
 }
 
 // zoneChoice is the zone the pre-flight checks and what must happen to state
@@ -65,6 +69,12 @@ type zoneChoice struct {
 func chooseZone(state stateZone, zones []hostedZone, delegatedNS []string) zoneChoice {
 	if len(zones) == 0 {
 		return zoneChoice{}
+	}
+	if state.Err != nil {
+		// The apply creates a second zone if state does not hold this one.
+		return zoneChoice{Blocked: fmt.Sprintf(
+			"a public zone with this name exists (%s), and terraform state cannot be read, so it is not known whether the apply uses it: %s",
+			zones[0].ID, withoutCredentials(state.Err.Error()))}
 	}
 
 	delegated := -1
@@ -95,8 +105,8 @@ func chooseZone(state stateZone, zones []hostedZone, delegatedNS []string) zoneC
 
 	switch {
 	case !state.Known:
-		// State unreadable (not initialised yet): fall back to the zone the
-		// delegation points at, and import nothing.
+		// State unreadable: fall back to the zone the delegation points at, and
+		// import nothing.
 		if delegated >= 0 {
 			return pick(delegated)
 		}
@@ -196,8 +206,64 @@ func terraformInEnv(purpose tfPurpose, dir, profile string, args ...string) (str
 	return out.String(), err
 }
 
-// stateZoneLookup reads the domain zone's ID from terraform state.
+// stateZoneLookup reads the domain zone's ID from terraform state. The state
+// object itself answers when Terraform cannot: before env/<env> is initialised,
+// after its backend changed, and before the first deploy, when Terraform fails
+// because there is no state.
 var stateZoneLookup = func(e Env) stateZone {
+	if zone := terraformStateZone(e); zone.Known {
+		return zone
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), eventsStatePullTimeout)
+	defer cancel()
+	data, err := eventsRemoteStateReader(ctx, e)
+	if errors.Is(err, errRemoteStateAbsent) {
+		return stateZone{Known: true}
+	}
+	if err != nil {
+		return stateZone{Err: err}
+	}
+	id, err := zoneIDOfState(data)
+	if err != nil {
+		return stateZone{Err: err}
+	}
+	return stateZone{Known: true, ZoneID: id}
+}
+
+// zoneIDOfState is the ID of the domain zone in a state document, or "" when it
+// holds none.
+func zoneIDOfState(data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	var f terraformStateFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return "", fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+	}
+	for _, r := range f.Resources {
+		if r.Mode != "managed" || r.Module+"."+r.Type+"."+r.Name+"[0]" != zoneTargetAddress {
+			continue
+		}
+		for _, raw := range r.Instances {
+			var zone struct {
+				Attributes struct {
+					ZoneID string `json:"zone_id"`
+				} `json:"attributes"`
+			}
+			if err := json.Unmarshal(raw, &zone); err != nil {
+				return "", fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
+			}
+			if zone.Attributes.ZoneID == "" {
+				return "", fmt.Errorf("%s has no zone_id in the state", zoneTargetAddress)
+			}
+			return zone.Attributes.ZoneID, nil
+		}
+	}
+	return "", nil
+}
+
+// terraformStateZone asks Terraform in env/<env>.
+func terraformStateZone(e Env) stateZone {
 	dir := envTerraformDir(e.Env)
 	if _, err := os.Stat(filepath.Join(dir, ".terraform")); err != nil {
 		return stateZone{}

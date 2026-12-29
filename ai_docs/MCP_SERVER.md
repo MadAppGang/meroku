@@ -60,6 +60,10 @@ else, name the directory:
 The server talks to the client on stdin and stdout, works until stdin closes and writes messages for people to
 stderr. AWS credentials come from the profile that each environment's YAML names.
 
+A profile with `credential_source = Environment` takes them from the shell. Terraform then uses the keys of the shell
+as they are, without the role of the profile, so meroku starts it only if those keys belong to the environment's
+account. This check also protects the terminal UI.
+
 To check the installation, ask the agent to call `env_list`:
 
 ```json
@@ -261,7 +265,7 @@ such a part alone, as a stage. Most deploys have only `main`.
 | Stage | What it does | When |
 |---|---|---|
 | `state_backend` | Creates the S3 state bucket, and the DynamoDB lock table if the YAML names one | They do not exist |
-| `dns_zone_import`, `dns_zone` | Imports or creates the Route 53 zone | The zone is not in the state |
+| `dns_zone_import`, `dns_zone` | Imports the Route 53 zone if the account has it, or creates it. If the account has it and the state cannot be read, `plan` answers `needs_person` | The zone is not in the state |
 | `neon_release` | Removes Neon objects from the state. Nothing is deleted in Neon | A Neon object left the YAML |
 | `neon_projects` | Creates the Neon project and databases | They changed |
 | `main` | Everything else | On every deploy, last |
@@ -291,6 +295,13 @@ stage `neon_release` always need it. This plan replaces a bucket, and the object
   ],
   "needs_confirm": true
 }
+```
+
+An object that the plan takes over instead of creating has its id in `import_id`, also in `plan_show`. Check it before
+you agree: the address does not tell which hosted zone it is.
+
+```json
+{"address": "module.domain.aws_route53_zone.domain[0]", "action": "import", "import_id": "ZEXAMPLEZONE"}
 ```
 
 To see the old and new value of each attribute, call `plan_show` with the `plan_id` and the address:
@@ -347,12 +358,15 @@ as the YAML did here:
 | `changed` | Meaning |
 |---|---|
 | `yaml` | The environment's YAML |
-| `generated`, `lock_file`, `archives` | A file in `env/<env>/`, its provider lock file, or a built archive |
+| `generated`, `lock_file` | A Terraform file in `env/<env>/`, or its provider lock file |
+| `archives` | An archive such as `.zip`, `.jar` or `.tar.gz` in `env/<env>/`, `infrastructure/` or `custom/`, or another file that the plan uploads to Lambda or S3 |
 | `infrastructure`, `custom` | A file in `infrastructure/` or `custom/` |
 | `state`, `stage` | The Terraform state, or the stage that is due |
 | `target` | The account, region, workspace, state location or AWS endpoint |
 | `terraform_version`, `meroku_version` | One of the programs |
 | `plan_file` | The saved plan itself |
+
+The YAML is checked for the last time right before the first change. A setting saved after that belongs to the next plan.
 
 Call `plan` again and show the person the new plan, because it can differ from the one they agreed to.
 
@@ -420,6 +434,7 @@ environment stays busy until it ends. Then call `plan` to see what is left to do
 
 ```text
 .meroku/
+├── yaml.lock                            held for a moment while an environment file is written
 ├── locks/dev.lock                       held while something plans or deploys dev
 └── runs/dev-20261229-053609-dcef37/
     ├── run.json                         what run_status reads
@@ -458,7 +473,9 @@ removes it. When the state is locked, the answer says who holds it and which com
 }
 ```
 
-`holder_alive` is `null` when the server cannot know it, as for a lock from another machine.
+`holder_alive` is `null` when the server cannot know it, as for a lock from another machine. A lock that meroku itself
+took, for a Terraform upgrade or a Neon release, is also `null` after that meroku ended: a Terraform it started can still
+be writing the state.
 
 ## Errors
 
@@ -500,8 +517,8 @@ These need a person, for example to log in to AWS or to edit a file by hand:
 | Code | What the person does |
 |---|---|
 | `aws_login_required` | `aws sso login --profile <profile>` |
-| `aws_account_mismatch` | Corrects the profile, or `account_id` in the YAML |
-| `aws_error` | Reads the message from AWS, often a missing permission |
+| `aws_account_mismatch` | Corrects the profile, or `account_id` in the YAML. If the message names the keys of the shell: exports the credentials of the role itself, or uses a profile with `source_profile` or SSO |
+| `aws_error` | Reads the message from AWS, often a missing permission, or corrects the profile's `credential_process` |
 | `field_refused` | Edits the YAML, if the change is really wanted |
 | `yaml_ambiguous` | Corrects the YAML, for example a key that stands in it twice |
 | `yaml_unsupported` | Edits the YAML in a text editor. The server cannot make this change without losing formatting |
@@ -526,7 +543,7 @@ An agent sees that a secret exists, not its value. Answers, diffs, errors and lo
 - `workload.slack_webhook`, `amplify_apps[].github_oauth_token`, CloudFront `custom_headers` and a pool's
   `user_data_extra`;
 - everything below a key that meroku does not know;
-- values that Terraform marks as sensitive, and secrets in the state.
+- values that Terraform marks as sensitive, and secrets and environment variables in the state and the plan.
 
 An agent can still set a secret: it sends the new value, and the answer shows it masked, as below. A value that
 contains `[REDACTED]` is refused, so an agent cannot write a masked answer back over the real secret.
@@ -545,6 +562,8 @@ Masking has limits:
   quotes or alone on a line.
 - A value that equals the project, environment, region, account id or a workload's name is not masked in running
   text.
+- An environment variable that is only in the state or the plan, and repeats another attribute there, such as a port or
+  a bucket name, is not masked in running text. One whose name says that it is secret, such as `DB_PASSWORD`, always is.
 - An encoded, hashed or split secret is not found.
 
 Keep real secrets in SSM Parameter Store, where the YAML does not hold them:
@@ -553,12 +572,15 @@ Keep real secrets in SSM Parameter Store, where the YAML does not hold them:
 ## Limits
 
 - **The visual web editor can undo an agent's change.** It saves the whole file and does not tell the server which
-  version it read. A page that was open before the change overwrites it on the next save, so reload the page first.
+  version it read. A page that was open before the change overwrites it on the next save, so reload the page first. A
+  save there that removes settings with comments makes a backup and names both in its response. The page does not show
+  them.
 - **Windows:** `deploy` and `destroy` answer `unsupported_platform`. The other tools work, `plan` included.
 - **Without `infrastructure/`:** settings can be changed, with the warning `render_not_checked`. `unset` and `plan`
   are refused.
 - **Custom modules:** a file that a module reads from outside `infrastructure/`, `custom/` and `env/<env>/` can
-  change without making a plan stale.
+  change without making a plan stale, unless the plan names it as an upload of a Lambda function, a Lambda layer or an
+  S3 object.
 - **File names:** an environment is a `.yaml` file in the project directory or in `project/`. A `.yml` file is
   listed with a problem and not read.
 
@@ -606,6 +628,12 @@ And the tests:
 | `mcp_e2e_test.go` | The real `meroku mcp` over stdio, from `env_create` to `destroy`: untouched lines of the YAML, stages, confirmation, a stale plan, a cancelled deploy, and that no secret reaches a message, stderr or a run's files |
 | `testdata/mcp/` | What that test runs against: a local stand-in for AWS and a synthetic project. It needs no account and no network |
 | `testdata/faketerraform/` | The Terraform stand-in of the tests of plan, apply and destroy |
+| `yamledit/`, `filelock/` | Edits that change only their place, also random ones with a fixed seed; a lock that ends with its process |
+| `config_schema_test.go` | Every setting has a description, every secret one a rule, and the tool definitions stay below their size limit |
+| `run_mask_test.go` | Secret values in every place and spelling |
+| `browser_yaml_test.go`, `api_env_files_test.go` | Saves of the web editor, and that reading, saving and listing stay in the project |
+| `web_env_routes_test.go` | That no route of the web server reads an environment outside the project, and that a new route is listed as taking an environment or not |
+| `env_unchanged_test.go` | Opening, planning and cancelling write no environment file |
 
 ```bash
 cd app && go test . -run TestMCP

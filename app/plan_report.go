@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -83,6 +84,8 @@ type planChangeDetail struct {
 	// Changed are the top-level attributes an update or a replacement changes.
 	Changed         []string `json:"changed,omitempty"`
 	PreviousAddress string   `json:"previous_address,omitempty"`
+	// ImportID is the id of the existing object that the apply takes over.
+	ImportID string `json:"import_id,omitempty"`
 	// Reason is Terraform's action_reason; ReplaceBecause are the attributes
 	// that force the replacement.
 	Reason         string   `json:"reason,omitempty"`
@@ -202,6 +205,9 @@ func summarizePlan(p TerraformPlanVisual) planReport {
 		if moved {
 			d.PreviousAddress = rc.PreviousAddress
 		}
+		if imported {
+			d.ImportID = importID(rc.Change.Importing)
+		}
 		if action == planUpdate || action == planReplace || action == planOther {
 			d.Changed = rc.Change.Changed
 			if d.Changed == nil {
@@ -240,6 +246,16 @@ func summarizePlan(p TerraformPlanVisual) planReport {
 		r.Empty = len(r.Details) == 0 && len(c.Outputs) == 0
 	}
 	return r
+}
+
+// importID is the id of an imported object, or its identity as JSON for a
+// resource that is imported by several attributes.
+func importID(importing map[string]interface{}) string {
+	if id, ok := importing["id"].(string); ok && id != "" {
+		return id
+	}
+	data, _ := json.Marshal(importing) // it came from JSON
+	return string(data)
 }
 
 func detailRank(a planAction) int {

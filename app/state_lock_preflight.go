@@ -9,8 +9,8 @@ package main
 // lock was taken on this machine and the process lookup confirms that its
 // holder is gone, nothing can still be writing the state, and the lock is
 // released by a delete conditional on the object that was inspected. A lock
-// held by a live run, taken on another machine, or whose holder cannot be
-// checked stops the deploy with the reason instead.
+// held by a live run, taken on another machine, written by meroku itself, or
+// whose holder cannot be checked stops the deploy with the reason instead.
 
 import (
 	"context"
@@ -60,8 +60,8 @@ var stateLockReader = func(ctx context.Context, e Env) (stateLock, bool, error) 
 		Key:    aws.String(stateLockKey(e)),
 	})
 	if err != nil {
-		var noKey *types.NoSuchKey
-		if errors.As(err, &noKey) {
+		// Before the first deploy there is no bucket either.
+		if isRemoteStateAbsentError(err) {
 			return stateLock{}, false, nil
 		}
 		return stateLock{}, false, fmt.Errorf("reading the state lock: %w", err)
@@ -175,8 +175,8 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 	case h.Meroku && h.Liveness == lockAlive:
 		return fmt.Errorf("%s's state is locked by a %s still running on this machine (meroku PID %d, started %s); let it finish, then deploy again",
 			e.Env, merokuLockName(lock), h.PID, lock.Created)
-	case h.Meroku && h.Liveness != lockDead:
-		return errors.New(merokuLockUnknownText(e.Env, lock))
+	case h.Meroku:
+		return errors.New(merokuLockUnknownText(e.Env, lock, h))
 	case h.Liveness == lockAlive && h.PID != 0:
 		return fmt.Errorf("%s's state is locked by a terraform %s still running on this machine (PID %d, started %s), "+
 			"probably in another meroku window; let it finish or stop it, then deploy again",
@@ -205,18 +205,9 @@ func clearStaleStateLock(ctx context.Context, e Env) error {
 		}
 		return fmt.Errorf("releasing the stale state lock %s: %w", lock.ID, err)
 	}
-	fmt.Printf("🔓 Released a state lock left by %s started %s that is no longer running\n",
-		lockRunName(lock), lock.Created)
+	fmt.Printf("🔓 Released a state lock left by a terraform %s started %s that is no longer running\n",
+		lockOperation(lock), lock.Created)
 	return nil
-}
-
-// lockRunName names the run behind a lock: "meroku terraform upgrade" or
-// "a terraform <operation>".
-func lockRunName(l stateLock) string {
-	if isMerokuLock(l) {
-		return "a " + merokuLockName(l)
-	}
-	return "a terraform " + lockOperation(l)
 }
 
 func lockOperation(l stateLock) string {

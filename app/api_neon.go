@@ -106,7 +106,7 @@ func defaultNeonLookupDeps() neonLookupDependencies {
 		Auth:    defaultNeonAuthDeps(),
 		Tokens:  neonWebTokens,
 		NewAPI:  newNeonAPI,
-		LoadEnv: loadEnv,
+		LoadEnv: loadWebEnv,
 
 		QuerySchemas: queryNeonSchemas,
 	}

@@ -26,7 +26,7 @@ const (
 var vpcCIDRAPIDeps = defaultVPCCIDRDeps
 
 // vpcCIDRAPILoadEnv loads the requested environment. A seam for tests.
-var vpcCIDRAPILoadEnv = loadEnv
+var vpcCIDRAPILoadEnv = loadWebEnv
 
 func getVPCCIDRReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

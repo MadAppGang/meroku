@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,13 +95,14 @@ func planJob(ctx context.Context, r *runHandle) error {
 	}
 	made.Stage = withStage.Stage
 
+	var uploads []string
 	summary := runPlanSummary{}
 	summary.MoreStages, summary.Migrated, summary.MigrationNotes = s.More, p.Migrated, p.MigrationNotes
 	if appliesTerraformPlan(s.Name) {
 		if err := r.phase("planning"); err != nil {
 			return err
 		}
-		if err := planWithTerraform(ctx, r, p, s, &summary); err != nil {
+		if uploads, err = planWithTerraform(ctx, r, p, s, &summary); err != nil {
 			return err
 		}
 		if fp.PlanFile, err = sumOfFile(r.planFile()); err != nil {
@@ -123,6 +125,9 @@ func planJob(ctx context.Context, r *runHandle) error {
 
 	now, err := readPlanInputs(root, rec.Env)
 	if err != nil {
+		return err
+	}
+	if err := now.addUploads(root, uploads); err != nil {
 		return err
 	}
 	made.Archives = now.Archives
@@ -175,8 +180,8 @@ func itemsDigest(items []stageItem) string {
 }
 
 // planWithTerraform saves the Terraform plan of s in the run's directory and
-// adds what it does to summary.
-func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stage, summary *runPlanSummary) error {
+// adds what it does to summary. uploads are the files that the apply uploads.
+func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stage, summary *runPlanSummary) (uploads []string, err error) {
 	if len(p.NeonConnections) > 0 {
 		ctx = withNeonCredentials(ctx, true)
 	}
@@ -203,24 +208,25 @@ func planWithTerraform(ctx context.Context, r *runHandle, p *preparedEnv, s stag
 	})
 	r.recordDiagnostics(found)
 	if err != nil {
-		return terraformFailure(ctx, r, p, "plan", run, err)
+		return nil, terraformFailure(ctx, r, p, "plan", run, err)
 	}
 
 	data, err := showPlanJSON(ctx, p.Dir, o.PlanFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := r.maskPlan(data); err != nil {
-		return err
+		return nil, err
 	}
 	plan, err := decodePlan(data, o.PlanFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	uploads = uploadsOfPlan(p.Dir, plan)
 	r.mask.plan(&plan)
 	summary.planReport = summarizePlan(plan)
 	summary.Values = valuesOfPlan(plan, summary.Details)
-	return nil
+	return uploads, nil
 }
 
 // valuesOfPlan are the values of the changed attributes, one entry for each of
@@ -328,9 +334,6 @@ func deployJob(ctx context.Context, r *runHandle) error {
 	}
 
 	claim := func() error {
-		if err := checkPlanFiles(root, plan); err != nil {
-			return err
-		}
 		if err := checkPlanTarget(ctx, p, plan); err != nil {
 			return err
 		}
@@ -348,7 +351,18 @@ func deployJob(ctx context.Context, r *runHandle) error {
 				return errRunCancelled
 			}
 		}
-		return r.consume()
+		// Nobody can save the YAML between the check and the claim. A save after
+		// it belongs to the next plan.
+		lockRoot := root
+		if f, err := readEnvFileInside(root, plan.Env); err == nil {
+			lockRoot = f.Root
+		}
+		return withEnvYAMLLock(lockRoot, func() error {
+			if err := checkPlanFiles(root, plan); err != nil {
+				return err
+			}
+			return r.consume()
+		})
 	}
 	if !appliesTerraformPlan(s.Name) {
 		return applyItems(ctx, r, p, s, claim)
@@ -545,7 +559,7 @@ func (a *planApply) run(ctx context.Context, o planOptions) error {
 	defer stop()
 
 	// The apply can have made secrets, and its messages can quote them.
-	state, known := a.learnSecrets(after)
+	state, known := a.learnSecrets(after, run)
 	if a.makesSecrets && !known {
 		for i := range a.found {
 			a.found[i].Detail = "(left out: the state, which has the secrets of this apply, cannot be read)"
@@ -620,11 +634,13 @@ func (a *planApply) onEvent(msg TerraformJSONMessage) {
 }
 
 // learnSecrets makes the run mask the secrets of the state as it is after the
-// apply. known is false when there is no state to read.
-func (a *planApply) learnSecrets(ctx context.Context) (state []byte, known bool) {
+// apply. known is false when no state can be read that has them: there is none,
+// or Terraform did not get to store it.
+func (a *planApply) learnSecrets(ctx context.Context, run tfRun) (state []byte, known bool) {
 	texts := [][]byte{}
-	if data, _, err := readTerraformStateObject(ctx, a.p.Env); err == nil {
-		state, known = data, true
+	if data, read, err := readTerraformStateObject(ctx, a.p.Env); err == nil {
+		state = data
+		known = read.Exists && !read.Empty && run.ExitCode >= 0 && !slices.ContainsFunc(run.Errors, isStateNotSaved)
 		texts = append(texts, data)
 	}
 	switch data, err := os.ReadFile(filepath.Join(a.p.Dir, "errored.tfstate")); {
@@ -712,6 +728,7 @@ func (r *runHandle) recordDiagnostics(found []DiagnosticInfo) {
 // shownDiagnostic is d masked, and then cut: the half of a secret would not be
 // recognised.
 func (r *runHandle) shownDiagnostic(d DiagnosticInfo) runDiagnostic {
+	d.Detail = withoutCredentials(d.Detail)
 	out := r.mask.diagnostic(d)
 	out.Summary, out.Detail = cutText(out.Summary, diagnosticChars), cutText(out.Detail, diagnosticChars)
 	return out
@@ -743,7 +760,7 @@ func failureText(run tfRun) string {
 			lines = append(lines, fmt.Sprintf("it ended with exit code %d and no message", run.ExitCode))
 		}
 	}
-	return strings.Join(lines, "\n")
+	return withoutCredentials(strings.Join(lines, "\n"))
 }
 
 func isStateLockRefusal(run tfRun) bool {
@@ -778,7 +795,7 @@ func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command
 		return planStaleError(r.info(), []string{staleState}, nil, []string{"the Terraform state changed after the plan was made"})
 	case slices.ContainsFunc(run.Errors, func(d DiagnosticInfo) bool {
 		// A provider that cannot log in names no resource.
-		return d.Address == "" && isAWSLoginExpired(errors.New(d.Summary+" "+d.Detail))
+		return d.Address == "" && needsAWSLogin(errors.New(d.Summary+" "+d.Detail))
 	}):
 		return awsToolError(p.Env, errors.New(text))
 	}
@@ -796,13 +813,32 @@ func terraformFailure(ctx context.Context, r *runHandle, p *preparedEnv, command
 	return e
 }
 
-// Secrets that Terraform knows. They are the values it marks as sensitive, and
-// values under a name that says what they are: a state written by an older
-// Terraform marks less.
+// Secrets that Terraform knows. They are the values it marks as sensitive,
+// values under a name that says what they are, because a state written by an
+// older Terraform marks less, and the environment variables of workloads.
 
 var reSecretName = regexp.MustCompile(`(?i)(password|passwd|secret|secret_?(key|string|binary|value)|private_?key(_pem|_openssh|_pem_pkcs8)?|(auth|access|oauth|api|bearer)?_?token|api_?key|connection_?(uri|string))$`)
 
-type terraformSecrets struct{ found []secretValue }
+type terraformSecrets struct {
+	found []secretValue
+	// variables are the values of environment variables, and plain those of
+	// other attributes. See all.
+	variables []secretValue
+	plain     map[string]struct{}
+}
+
+// all are the secrets that were found. A variable that repeats a plain
+// attribute, such as a port, a host or the name of a bucket, is none: masking
+// it would hide the attribute's value in every message.
+func (t *terraformSecrets) all() []secretValue {
+	out := slices.Clone(t.found)
+	for _, v := range t.variables {
+		if _, plain := t.plain[v.Value]; !plain || reSecretName.MatchString(v.Name) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
 
 // leaves takes every text and number below v.
 func (t *terraformSecrets) leaves(name string, v interface{}) {
@@ -887,6 +923,112 @@ func (t *terraformSecrets) resource(values, mask interface{}) {
 			t.named(name, v)
 		}
 	}
+	t.attribute("", values)
+}
+
+// attribute sorts the texts and numbers below v into variables and plain ones.
+// Text that is JSON, as container_definitions is, is read too.
+func (t *terraformSecrets) attribute(name string, v interface{}) {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		for key, child := range x {
+			if doc, isText := child.(string); envCarryingAttributes[key] && !(isText && jsonDocument(doc) != nil) {
+				t.variable(key, child)
+			} else {
+				t.attribute(key, child)
+			}
+		}
+	case []interface{}:
+		for _, child := range x {
+			t.attribute(name, child)
+		}
+	case string, float64:
+		text := scalarText(x)
+		if doc := jsonDocument(text); doc != nil {
+			t.attribute(name, doc)
+		} else if name != "value" && !reSecretName.MatchString(name) {
+			if t.plain == nil {
+				t.plain = map[string]struct{}{}
+			}
+			t.plain[text] = struct{}{}
+		}
+	}
+}
+
+// jsonDocument is the object or list that text is, or nil.
+func jsonDocument(text string) interface{} {
+	if text = strings.TrimSpace(text); !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "[") {
+		return nil
+	}
+	var v interface{}
+	_ = json.Unmarshal([]byte(text), &v) // nil is the answer for other text
+	return v
+}
+
+// variable takes the values below v, the content of one of
+// envCarryingAttributes: a map of names, a list of {name, value}, a block that
+// holds one of these beside other settings, or a script.
+func (t *terraformSecrets) variable(name string, v interface{}) {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		if entry, ok := x["name"].(string); ok && x["value"] != nil {
+			t.variable(entry, x["value"])
+			return
+		}
+		for key, child := range x {
+			if _, isText := child.(string); envCarryingAttributes[key] && !isText {
+				t.attribute("", x)
+				return
+			}
+		}
+		for key, child := range x {
+			t.variable(key, child)
+		}
+	case []interface{}:
+		for _, child := range x {
+			t.variable(name, child)
+		}
+	case string:
+		switch {
+		case x == "true" || x == "false":
+		case name == "user_data" || name == "user_data_base64" || name == "custom_headers":
+			t.script(name, x)
+		default:
+			t.variables = append(t.variables, secretValue{Name: name, Value: x})
+			t.document(x)
+		}
+	case float64:
+		t.variables = append(t.variables, secretValue{Name: name, Value: scalarText(x)})
+	}
+}
+
+// What a script assigns to a variable (NAME=value), and what a YAML text holds
+// under a name for a secret or, as a list of headers does, under "value".
+var (
+	reScriptVariable = regexp.MustCompile(`\b([A-Z_][A-Z0-9_]*)=("[^"\n]*"|'[^'\n]*'|[^\s;&|"']+)`)
+	reScriptSetting  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:password|secret|token|key)|value):[ \t]+("[^"\n]*"|'[^'\n]*'|[^\s"']+)`)
+)
+
+const scriptLineLen = 16
+
+// script takes the values that a script or a text with headers assigns, and its
+// longer lines. Short ones, such as "done", stand in many messages.
+func (t *terraformSecrets) script(name, text string) {
+	if decoded, err := base64.StdEncoding.DecodeString(text); err == nil && utf8.Valid(decoded) {
+		t.variables = append(t.variables, secretValue{Name: name, Value: text})
+		text = string(decoded)
+	}
+	for _, m := range slices.Concat(reScriptVariable.FindAllStringSubmatch(text, -1), reScriptSetting.FindAllStringSubmatch(text, -1)) {
+		// A reference to another variable is no value.
+		if value := strings.Trim(m[2], "\"'"); value != "" && !strings.HasPrefix(value, "$") {
+			t.variables = append(t.variables, secretValue{Name: m[1], Value: value})
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); utf8.RuneCountInString(line) >= scriptLineLen {
+			t.variables = append(t.variables, secretValue{Name: name, Value: line})
+		}
+	}
 }
 
 // secretsOfState finds the secrets in the text of a Terraform state.
@@ -924,7 +1066,7 @@ func secretsOfState(data []byte) ([]secretValue, error) {
 			}
 		}
 	}
-	return t.found, nil
+	return t.all(), nil
 }
 
 // at takes the value that a path of the state names. A step is
@@ -1031,7 +1173,7 @@ func (r *runHandle) maskPlan(data []byte) (makesSecrets bool, err error) {
 		t.marked(name, c.Change.Before, c.Change.BeforeSensitive)
 		t.marked(name, c.Change.After, c.Change.AfterSensitive)
 	}
-	r.mask.add(t.found)
+	r.mask.add(t.all())
 	return makesSecrets, nil
 }
 

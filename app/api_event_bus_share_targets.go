@@ -12,7 +12,10 @@ import (
 
 // resolveShareTargetsEnvFile finds the env file the share targets are listed
 // for. A variable so tests can replace it.
-var resolveShareTargetsEnvFile = resolveEnvFilePath
+var resolveShareTargetsEnvFile = func(envName string) (string, error) {
+	f, err := readProjectEnvFile("", envName)
+	return f.Path, err
+}
 
 func writeShareTargetsJSON(w http.ResponseWriter, status int, body interface{}) {
 	w.Header().Set("Content-Type", "application/json")

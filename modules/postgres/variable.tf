@@ -36,7 +36,7 @@ variable "project" {
 variable "db_name" {
   type        = string
   default     = ""
-  description = "Database name. If empty, uses project name as default"
+  description = "Database name. If empty, the project name, with every character AWS refuses replaced by an underscore"
 }
 
 variable "username" {

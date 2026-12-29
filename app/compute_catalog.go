@@ -256,7 +256,7 @@ type computeEnv struct {
 // endpoint reports `region` in its envelope and caches per region, so
 // inheriting AWS_REGION would let a response contradict its own region field.
 func resolveComputeEnv(ctx context.Context, envName string) (*computeEnv, error) {
-	envConfig, err := loadEnv(envName)
+	envConfig, err := loadWebEnv(envName)
 	if err != nil {
 		return nil, err
 	}

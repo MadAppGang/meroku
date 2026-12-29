@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 )
 
 // sessionIdentity is the AWS profile and region that meroku uses for one
@@ -194,16 +197,64 @@ func accountInAWSConfig(profile string) (accountID string, exists bool) {
 	return shared.SSOAccountID, true
 }
 
-// isAWSLoginExpired reports an error that a new login would clear.
-func isAWSLoginExpired(err error) bool {
+// credentialProcessFailed reports that the credential_process of a profile gave
+// no valid credentials. The error can be one of an SDK or a text that Terraform
+// printed.
+func credentialProcessFailed(err error) bool {
 	if err == nil {
 		return false
 	}
-	text := " " + strings.ToLower(err.Error())
-	for _, sign := range []string{"expired", " sso", "refresh cached"} {
-		if strings.Contains(text, sign) {
-			return true
-		}
+	var process *processcreds.ProviderError
+	if errors.As(err, &process) {
+		return true
 	}
-	return false
+	text := err.Error()
+	return slices.ContainsFunc([]string{"process output", "credential_process", "credential process"},
+		func(sign string) bool { return strings.Contains(text, sign) })
+}
+
+// needsAWSLogin reports an error that no other call can get past, because the
+// profile gives no credentials.
+func needsAWSLogin(err error) bool { return isAWSLoginExpired(err) || credentialProcessFailed(err) }
+
+// quotedCredentials starts the part of an AWS error that repeats credentials.
+// The SDK quotes all that a credential_process printed when it cannot parse it.
+// A service that refuses a signature can quote the request it expected, and the
+// session token is one of its headers.
+var quotedCredentials = regexp.MustCompile(`(?s)(parse failed of process output:|The Canonical String for this request).*`)
+
+// withoutCredentials is the text of an AWS error with no credentials in it.
+// Where the quoted part ends is not known, so the rest of the text goes too.
+func withoutCredentials(text string) string {
+	return quotedCredentials.ReplaceAllString(text, "$1 [REDACTED]")
+}
+
+// awsLoginSigns are what AWS and its SDKs say, in lower case, when a login has
+// expired or was never made. Certificates and the tokens of other services
+// expire too, so the word alone is no sign.
+var awsLoginSigns = []string{
+	"expiredtoken", // ExpiredToken and ExpiredTokenException
+	"requestexpired",
+	"cached sso token",
+	"refresh sso token",
+	"loading sso token",
+	"token from sso",
+	"sso session has expired",
+	"sso session associated with this profile has expired",
+	"login session has expired, please reauthenticate",
+}
+
+// isAWSLoginExpired reports an error that a new AWS login would clear. The
+// error can be one of an SDK or a text that Terraform printed.
+func isAWSLoginExpired(err error) bool {
+	if err == nil || credentialProcessFailed(err) {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	has := func(sign string) bool { return strings.Contains(text, sign) }
+	if slices.ContainsFunc(awsLoginSigns, has) {
+		return true
+	}
+	// The SSO service refuses a token that it does not know any more.
+	return has("operation error sso") && (has("unauthorizedexception") || has("invalidgrantexception"))
 }

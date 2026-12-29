@@ -1,0 +1,78 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// maskOfState is a run's mask after it has read a state with these resources.
+func maskOfState(t *testing.T, attributes ...map[string]any) *textMask {
+	t.Helper()
+	var resources []map[string]any
+	for _, a := range attributes {
+		resources = append(resources, map[string]any{"instances": []map[string]any{{"attributes": a}}})
+	}
+	data, err := json.Marshal(map[string]any{"resources": resources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets, err := secretsOfState(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newTextMask(secrets, "shop", "dev", "eu-central-1", "api")
+}
+
+func TestSecretsOfEnvironmentVariables(t *testing.T) {
+	definitions := `[{"name":"api","image":"example/api","portMappings":[{"containerPort":8080}],
+		"environment":[{"name":"HINT","value":"container-hint"},{"name":"PORT","value":"8080"},{"name":"BUCKET","value":"shop-data-dev"},
+			{"name":"ON","value":"true"},{"name":"PROJECT","value":"shop"},{"name":"PIN","value":"731"},{"name":"DB_PASSWORD","value":"postgres"}]}]`
+	script := "#!/bin/bash\nexport HINT=script-hint\necho ECS_CLUSTER=shop_cluster_dev >> /etc/ecs/ecs.config\nif true; then\n  curl -H \"X-Key: header-hint\" example.com\nfi\ndone\n"
+	m := maskOfState(t,
+		map[string]any{"container_definitions": definitions},
+		map[string]any{"environment": []any{map[string]any{"variables": map[string]any{"HINT": "lambda-hint"}}}},
+		map[string]any{"environment_variables": map[string]any{"HINT": "amplify-hint"}, "environment": "staging"},
+		map[string]any{"environment": []any{map[string]any{"image": "aws/codebuild/standard:7.0", "environment_variable": []any{map[string]any{"name": "HINT", "type": "PLAINTEXT", "value": "codebuild-hint"}}}}},
+		map[string]any{"origin": []any{map[string]any{"custom_header": []any{map[string]any{"name": "X-Hint", "value": "cloudfront-hint"}}}}},
+		map[string]any{"custom_headers": "customHeaders:\n  - headers:\n    - key: X-Hint\n      value: app-hint\n"},
+		map[string]any{"user_data": base64.StdEncoding.EncodeToString([]byte(script))},
+		map[string]any{"input": `{"containerOverrides":[{"name":"api","environment":[{"name":"HINT","value":"schedule-hint"}]}]}`},
+		map[string]any{"bucket": "shop-data-dev", "name": "shop_cluster_dev", "username": "postgres"},
+	)
+	for _, secret := range []string{"container-hint", "lambda-hint", "amplify-hint", "codebuild-hint", "cloudfront-hint", "app-hint", "script-hint",
+		"schedule-hint", `curl -H "X-Key: header-hint" example.com`, base64.StdEncoding.EncodeToString([]byte(script)), "PIN=731"} {
+		if got := m.text("error: " + secret + "."); strings.Contains(got, secret) {
+			t.Errorf("not masked: %s", got)
+		}
+	}
+	// A variable whose name says that it is secret stays one, whatever else has
+	// its value.
+	if got := m.text("login postgres"); got != "login "+redactedMarker {
+		t.Errorf("DB_PASSWORD: %s", got)
+	}
+	for _, plain := range []string{
+		"port 8080 of the bucket shop-data-dev in the cluster shop_cluster_dev",
+		"api of shop in dev is true, after 731 seconds and when done",
+		"image aws/codebuild/standard:7.0 of example/api",
+	} {
+		if got := m.text(plain); got != plain {
+			t.Errorf("unreadable: %s", got)
+		}
+	}
+}
+
+func TestSecretsOfAPlan(t *testing.T) {
+	plan := `{"resource_changes":[{"change":{"actions":["update"],
+		"before":{"environment":[{"variables":{"HINT":"planted-before"}}]},
+		"after":{"environment":[{"variables":{"HINT":"planted-after"}}],"function_name":"shop-hook"}}}]}`
+	r := &runHandle{mask: newTextMask(nil)}
+	if _, err := r.maskPlan([]byte(plan)); err != nil {
+		t.Fatal(err)
+	}
+	want := "shop-hook " + redactedMarker + " " + redactedMarker
+	if got := r.mask.text("shop-hook planted-before planted-after"); got != want {
+		t.Errorf("got %s", got)
+	}
+}

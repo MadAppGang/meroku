@@ -46,12 +46,7 @@ func getEventsDeployed(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "env parameter is required")
 		return
 	}
-	exists, err := configWarningsEnvExists(envName)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !exists {
+	if !configWarningsEnvExists(envName) {
 		writeAPIError(w, http.StatusNotFound, "unknown environment: "+envName)
 		return
 	}

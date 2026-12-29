@@ -1100,6 +1100,10 @@ func readRemoteStateSummary(ctx context.Context, client *s3.Client, env Env) (re
 	if err != nil {
 		return remoteStateSummary{}, fmt.Errorf("failed to read s3://%s/%s: %w", env.StateBucket, env.StateFile, err)
 	}
+	// Terraform takes an empty object for no state.
+	if len(data) == 0 {
+		return remoteStateSummary{}, errRemoteStateAbsent
+	}
 
 	summary, err := summarizeTerraformState(data)
 	if err != nil {

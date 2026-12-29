@@ -96,6 +96,10 @@ type lockHolder struct {
 	PID int
 	// Meroku is true when meroku itself wrote the lock (holdStateLock).
 	Meroku bool
+	// Gone is true when the meroku that wrote the lock has ended on this
+	// machine. Liveness stays lockUnknown: under its lock meroku runs Terraform
+	// with -lock=false, and that Terraform can outlive it.
+	Gone bool
 	// Liveness says whether the holder is known to run, known to be gone, or
 	// neither.
 	Liveness lockLiveness
@@ -278,7 +282,8 @@ var terraformProcessesIn = func(dir string) ([]int, bool) {
 
 // findLockHolder looks for the run behind lock on this machine. A lock
 // meroku wrote is judged by the process recorded in its Info,
-// before any terraform process search. A lock Terraform wrote records no
+// before any terraform process search, and is never dead: only a person can
+// tell that no Terraform of that run is left. A lock Terraform wrote records no
 // process ID; it is alive when a terraform runs in envDir, dead when it was
 // taken on this host and the search ran without error and found none, and
 // unknown when the search could not answer.
@@ -291,13 +296,11 @@ func findLockHolder(lock stateLock, envDir string) lockHolder {
 	if isMerokuLock(lock) {
 		h.Meroku = true
 		pid, liveness := merokuLockLiveness(lock.Info)
-		h.Liveness = liveness
-		if liveness == lockAlive {
-			h.ThisMachine = true
-			h.PID = pid
-		}
-		if liveness == lockDead {
-			h.ThisMachine = true
+		switch liveness {
+		case lockAlive:
+			h.ThisMachine, h.PID, h.Liveness = true, pid, lockAlive
+		case lockDead:
+			h.ThisMachine, h.Gone = true, true
 		}
 		return h
 	}
@@ -381,25 +384,24 @@ func stopLockHolder(pid int, timeout time.Duration) error {
 // offers a key to stop that meroku: an interrupt could land in the middle of
 // its state write.
 func describeMerokuStateLock(env string, lock stateLock, h lockHolder, since string) []string {
-	switch h.Liveness {
-	case lockAlive:
+	if h.Liveness == lockAlive {
 		return []string{
 			fmt.Sprintf("🔒 %s's state is locked by %s, started at %s by %s.", env, merokuLockName(lock), since, lock.Who),
 			fmt.Sprintf("That %s is still running on this machine (meroku PID %d). Let it finish; this destroy can be started again afterwards.", merokuLockNoun(lock), h.PID),
 		}
-	case lockDead:
-		return []string{
-			fmt.Sprintf("🔒 %s's state is locked by %s, started at %s by %s.", env, merokuLockName(lock), since, lock.Who),
-			"That " + merokuLockNoun(lock) + " is no longer running on this machine: it ended without releasing the lock.",
-			"Press [u] to release it; this destroy then starts again.",
-		}
 	}
-	return []string{"🔒 " + merokuLockUnknownText(env, lock)}
+	return []string{"🔒 " + merokuLockUnknownText(env, lock, h)}
 }
 
-// merokuLockUnknownText is the text for a lock meroku wrote whose holder
-// cannot be checked.
-func merokuLockUnknownText(env string, lock stateLock) string {
+// merokuLockUnknownText is the text for a lock meroku wrote whose holder is
+// gone or cannot be checked.
+func merokuLockUnknownText(env string, lock stateLock, h lockHolder) string {
+	if h.Gone {
+		return fmt.Sprintf("%s's state is locked by %s, started %s by %s (%s). "+
+			"That %s has ended without releasing the lock, but a terraform it started can still be writing the state, so the lock stays. "+
+			"When no terraform of it is running any more, remove the lock with: %s",
+			env, merokuLockName(lock), lock.Created, lock.Who, lock.Info, merokuLockNoun(lock), terraformForceUnlockHint(env, lock.ID))
+	}
 	return fmt.Sprintf("%s's state is locked by %s, started %s by %s (%s). "+
 		"meroku could not check whether that %s is still running, so the lock stays. "+
 		"If it has ended, remove the lock with: %s",

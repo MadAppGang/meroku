@@ -56,8 +56,8 @@ Backups are automatically created when:
 5. **DNS setup** - Making an existing environment the production one, or turning off its domain
 6. **GitHub OIDC** - Writing `workload.github_oidc_create_provider` when an apply starts
 
-A save in the web UI and a `config_set_` tool of the [MCP server](./MCP_SERVER.md) make a backup only when
-the file also needs a migration. Keep the environment files in Git to go back to an earlier version.
+A save in the web UI makes a backup only when it removes comments or the file also needs a migration, and a
+`config_set_` tool of the [MCP server](./MCP_SERVER.md) only for a migration. Keep the environment files in Git to go back to an earlier version.
 
 ## Backup Naming Convention
 
@@ -70,9 +70,8 @@ Examples:
 
 ## File Permissions
 
-- **YAML files**: `0644` (readable by all)
-- **AWS config**: `0600` (owner-only, secure)
-- **Terraform files**: `0644` (readable by all)
+A backup gets the permissions of the file it copies, never more: the backup of a `0600` YAML is `0600`.
+The backup of an AWS config is at most `0600`, also when the config itself is open to other users.
 
 ## Backup Locations
 
@@ -130,10 +129,10 @@ All backup creation goes through `app/backup_util.go`:
 // Create a backup with default settings
 backupPath, err := CreateProjectBackup("dev.yaml")
 
-// Create a backup with custom permissions
-backupPath, err := CreateFileBackupWithPermissions("main.tf", 0644)
+// Create a backup with at most the given permissions
+backupPath, err := CreateFileBackupWithPermissions("main.tf", 0640)
 
-// Create AWS config backup (0600 permissions)
+// Create AWS config backup (at most 0600)
 backupPath, err := CreateAWSConfigBackup("~/.aws/config")
 ```
 
@@ -141,7 +140,7 @@ backupPath, err := CreateAWSConfigBackup("~/.aws/config")
 
 1. **Automatic directory creation** - Creates `backup/` if it doesn't exist
 2. **Collision handling** - Adds microseconds to timestamp if file exists
-3. **Flexible configuration** - Customizable permissions and directory structure
+3. **Flexible configuration** - A limit for the permissions, and the directory structure
 4. **Error handling** - Returns detailed errors for troubleshooting
 
 ## Restoring from Backup

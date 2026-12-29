@@ -399,7 +399,7 @@ func getGithubOIDCStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	env, err := loadEnv(req.Env)
+	env, err := loadWebEnv(req.Env)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("environment not found: %v", err)})

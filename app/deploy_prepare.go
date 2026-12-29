@@ -17,8 +17,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"gopkg.in/yaml.v2"
 
 	"madappgang.com/meroku/yamledit"
@@ -320,8 +318,30 @@ func newPreparedEnv(root, env string, policy deployPolicy, out io.Writer) (*prep
 }
 
 // migrate writes the YAML at the current schema version, if it is older, and
-// loads it.
+// loads it. A file that somebody changes in the meantime is read and checked
+// again, once.
 func (p *preparedEnv) migrate() error {
+	err := p.writeMigration()
+	var changed *yamledit.ChangedError
+	if errors.As(err, &changed) {
+		err = p.writeMigration()
+	}
+	if err != nil {
+		return err
+	}
+	if p.YAML, err = readEnvFileInside(p.Root, p.Name); err != nil {
+		return err
+	}
+	if p.Env, err = loadEnvOfRoot(p.Root, p.Name); err != nil {
+		return &toolError{Code: codeValidationFailed, Message: err.Error()}
+	}
+	return nil
+}
+
+// writeMigration writes the migration that is due. What is written is what was
+// checked: a file with other content than the one read here is a
+// *yamledit.ChangedError.
+func (p *preparedEnv) writeMigration() error {
 	f, err := readEnvFileInside(p.Root, p.Name)
 	if errors.Is(err, os.ErrNotExist) {
 		return &toolError{Code: codeEnvNotFound, Message: fmt.Sprintf("there is no environment %q in this project", p.Name), NextStep: "Call env_list."}
@@ -334,47 +354,41 @@ func (p *preparedEnv) migrate() error {
 	var unsupported *yamledit.UnsupportedError
 	switch {
 	case errors.As(err, &ambiguous):
-		return &toolError{Code: codeYAMLAmbiguous, Message: fmt.Sprintf("%s: %v", f.Path, err), NextStep: "A person has to correct the file."}
+		return &toolError{Code: codeYAMLAmbiguous, Message: fmt.Sprintf("%s: %v", f.Path, err),
+			Details: map[string]interface{}{"line": ambiguous.Line}, NextStep: "A person has to correct the file."}
 	case errors.As(err, &unsupported):
 		return &toolError{Code: codeYAMLUnsupported, Message: fmt.Sprintf("%s needs a migration that cannot keep its formatting: %v. Nothing was written.", f.Path, err),
+			Details:  map[string]interface{}{"reason": unsupported.Reason, "line": unsupported.Line},
 			NextStep: fmt.Sprintf("A person can migrate the file, without its comments, with: meroku generate %s", p.Name)}
 	case err != nil:
 		return &toolError{Code: codeValidationFailed, Message: err.Error()}
 	}
-	if m.Change.changed() {
-		masked, err := maskedComments(f, p.Name, m.Change.Lost)
-		if err != nil {
-			return err
-		}
-		if len(m.Change.Lost) > 0 && !p.policy.AllowCommentLoss {
-			lost := make([]map[string]interface{}, 0, len(m.Change.Lost))
-			for i, c := range m.Change.Lost {
-				lost = append(lost, map[string]interface{}{"line": c.Line, "text": masked[i]})
-			}
-			return &toolError{Code: codeCommentsWouldBeLost,
-				Message:  fmt.Sprintf("the migration of %s to the current schema would drop %d comment(s). Nothing was written.", f.Path, len(lost)),
-				Details:  map[string]interface{}{"comments": lost},
-				NextStep: "Send the call again with allow_comment_loss: true. The backup keeps the comments."}
-		}
-		// It names the comments that are lost.
-		var said strings.Builder
-		_, err = migrateEnvFile(f.Path, &said)
-		text := said.String()
-		for i, c := range m.Change.Lost {
-			text = strings.ReplaceAll(text, c.Text+"\n", masked[i]+"\n")
-		}
-		fmt.Fprint(p.out, text)
-		if err != nil {
-			return err
-		}
-		p.Migrated, p.MigrationNotes = true, m.Notes
+	if !m.Change.changed() {
+		return nil
 	}
-	if p.YAML, err = readEnvFileInside(p.Root, p.Name); err != nil {
+	masked, err := maskedComments(f, p.Name, m.Change.Lost)
+	if err != nil {
 		return err
 	}
-	if p.Env, err = loadEnvOfRoot(p.Root, p.Name); err != nil {
-		return &toolError{Code: codeValidationFailed, Message: err.Error()}
+	if len(m.Change.Lost) > 0 && !p.policy.AllowCommentLoss {
+		lost := make([]map[string]interface{}, 0, len(m.Change.Lost))
+		for i, c := range m.Change.Lost {
+			lost = append(lost, map[string]interface{}{"line": c.Line, "text": masked[i]})
+		}
+		return &toolError{Code: codeCommentsWouldBeLost,
+			Message:  fmt.Sprintf("the migration of %s to the current schema would drop %d comment(s). Nothing was written.", f.Path, len(lost)),
+			Details:  map[string]interface{}{"comments": lost},
+			NextStep: "Send the call again with allow_comment_loss: true. The backup keeps the comments."}
 	}
+	backup, err := m.Change.write(envWriteOptions{Backup: true})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(p.out, "Migrated %s to schema v%d. Backup: %s\n", f.Path, CurrentSchemaVersion, backup)
+	for i, c := range m.Change.Lost {
+		fmt.Fprintf(p.out, "  dropped with its setting, line %d: %s\n", c.Line, masked[i])
+	}
+	p.Migrated, p.MigrationNotes = true, m.Notes
 	return nil
 }
 
@@ -428,15 +442,19 @@ func (p *preparedEnv) checkTarget(ctx context.Context) error {
 	if err != nil {
 		return awsToolError(p.Env, err)
 	}
-	who, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	account, err := awsAccountOf(ctx, cfg)
 	if err != nil {
 		return awsToolError(p.Env, fmt.Errorf("asking AWS for the account of profile %s: %w", p.Env.AWSProfile, err))
 	}
-	if account := aws.ToString(who.Account); account != p.Env.AccountID {
+	if account != p.Env.AccountID {
 		return &toolError{Code: codeAWSAccountMismatch,
 			Message:  fmt.Sprintf("profile %s belongs to account %s, and %s.yaml says %s", p.Env.AWSProfile, account, p.Name, p.Env.AccountID),
 			Details:  map[string]interface{}{"expected": p.Env.AccountID, "actual": account},
 			NextStep: "Set the right aws_profile with config_set_environment, or have a person correct account_id."}
+	}
+	// Asked again for every Terraform child, and here before anything is done.
+	if err := checkTerraformAccount(ctx, p.Env, terraformChildEnvironment(childEnv(), p.Env, "")); err != nil {
+		return err
 	}
 	return p.checkStateSaved(ctx)
 }
@@ -530,7 +548,7 @@ func (p *preparedEnv) checkGithubOIDC(ctx context.Context) error {
 	}
 	oidc, err := decideGithubOIDCProvider(ctx, p.Env)
 	switch {
-	case err != nil && isAWSLoginExpired(err):
+	case err != nil && needsAWSLogin(err):
 		return awsToolError(p.Env, err)
 	case err != nil:
 		p.Warnings = append(p.Warnings, fmt.Sprintf("the account's GitHub OIDC provider could not be checked: %v", err))
@@ -675,7 +693,7 @@ func zoneStage(res dnsPreflightResult) (stage, bool) {
 func (p *preparedEnv) dnsStage(ctx context.Context) (stage, bool, error) {
 	res, err := checkDNSPreflight(ctx, p.Env)
 	if err != nil {
-		if isAWSLoginExpired(err) {
+		if needsAWSLogin(err) {
 			return stage{}, false, awsToolError(p.Env, err)
 		}
 		p.Warnings = append(p.Warnings, fmt.Sprintf("the DNS delegation could not be checked: %v. If the domain is not delegated, the certificate cannot be issued and the apply fails.", err))
@@ -692,7 +710,7 @@ func (p *preparedEnv) dnsStage(ctx context.Context) (stage, bool, error) {
 			NextStep: fmt.Sprintf("A person has to add these NS records for %s in the zone %s, or run: meroku dns delegate %s", res.ZoneName, res.ParentDomain, p.Name)}
 	case res.Plan == dnsPlanMissingZone:
 		return stage{}, false, &toolError{Code: codeNeedsPerson, Message: res.Reason,
-			NextStep: "A person has to correct the domain settings or create the hosted zone."}
+			NextStep: "A person has to correct what the message names: the domain settings, the hosted zone, or the access to the state."}
 	case res.Plan == dnsPlanAdopt && res.AdoptReplaces != "":
 		return stage{}, false, &toolError{Code: codeNeedsPerson, Message: res.Reason,
 			Details:  map[string]interface{}{"zone_in_state": res.AdoptReplaces, "delegated_zone": res.ZoneID},
@@ -965,7 +983,7 @@ func (e *terraformRunError) Error() string {
 	if len(lines) == 0 {
 		lines = append(lines, lastLines(strings.Join(e.Run.Output, "\n"), 12))
 	}
-	return fmt.Sprintf("terraform %s failed: %s", e.Command, redactSecrets(strings.Join(lines, "\n")))
+	return fmt.Sprintf("terraform %s failed: %s", e.Command, redactSecrets(withoutCredentials(strings.Join(lines, "\n"))))
 }
 
 func (e *terraformRunError) Unwrap() error { return e.Err }
@@ -974,22 +992,28 @@ func (e *terraformRunError) Unwrap() error { return e.Err }
 func (e *terraformRunError) diagnostics() []map[string]interface{} {
 	out := make([]map[string]interface{}, 0, len(e.Run.Errors))
 	for _, d := range e.Run.Errors {
-		out = append(out, map[string]interface{}{"summary": redactSecrets(d.Summary), "detail": redactSecrets(d.Detail), "address": d.Address})
+		out = append(out, map[string]interface{}{"summary": redactSecrets(d.Summary), "detail": redactSecrets(withoutCredentials(d.Detail)), "address": d.Address})
 	}
 	return out
 }
 
-// awsToolError is a failed AWS call, or an expired login.
+// awsToolError is a failed AWS call, an expired login, or a profile without
+// credentials.
 func awsToolError(e Env, err error) error {
 	var known *toolError
 	if errors.As(err, &known) {
 		return known
 	}
+	if credentialProcessFailed(err) {
+		return &toolError{Code: codeAWSError, Message: fmt.Sprintf("the credential_process of profile %s gave no valid credentials", e.AWSProfile),
+			NextStep: fmt.Sprintf("A person has to run the credential_process command of profile %s in a terminal and correct it.", e.AWSProfile)}
+	}
+	text := withoutCredentials(err.Error())
 	if isAWSLoginExpired(err) {
-		return &toolError{Code: codeAWSLoginRequired, Message: fmt.Sprintf("the AWS login of profile %s has expired: %v", e.AWSProfile, err),
+		return &toolError{Code: codeAWSLoginRequired, Message: fmt.Sprintf("the AWS login of profile %s has expired: %s", e.AWSProfile, text),
 			NextStep: "A person has to run: aws sso login --profile " + e.AWSProfile}
 	}
-	return &toolError{Code: codeAWSError, Message: err.Error()}
+	return &toolError{Code: codeAWSError, Message: text}
 }
 
 // toolError turns an error of a preparation or a stage into one with a code. An
@@ -1005,6 +1029,9 @@ func (p *preparedEnv) toolError(err error) error {
 		run        *terraformRunError
 		unreadable *terraformStateUnreadableError
 		step       *terraformStepError
+		version    *terraformVersionChangedError
+		notPlain   *terraformStateVersionNotPlainError
+		changed    *yamledit.ChangedError
 	)
 	switch {
 	case err == nil:
@@ -1023,6 +1050,15 @@ func (p *preparedEnv) toolError(err error) error {
 		return &toolError{Code: codePlanStale, Message: err.Error(), Details: map[string]interface{}{"changed": []string{"state"}}, NextStep: "Call plan again."}
 	case errors.Is(err, errStageChanged):
 		return &toolError{Code: codePlanStale, Message: err.Error(), Details: map[string]interface{}{"changed": []string{"stage"}}, NextStep: "Call plan again."}
+	case errors.As(err, &version):
+		return &toolError{Code: codePlanStale, Message: err.Error(), Details: map[string]interface{}{"changed": []string{staleTerraformVersion}}, NextStep: "Call plan again."}
+	case errors.As(err, &notPlain):
+		return &toolError{Code: codeNeedsPerson, Message: err.Error(),
+			NextStep: "A person has to move the state to a release with: meroku terraform upgrade " + p.Name}
+	case errors.As(err, &changed):
+		return &toolError{Code: codeFileChanged, Message: "Another program keeps changing the environment file. Nothing was written.", NextStep: "Repeat the call."}
+	case errors.Is(err, errEnvYAMLBusy):
+		return &toolError{Code: codeFileBusy, Message: err.Error(), NextStep: "Repeat the call."}
 	case errors.As(err, &neonAuth):
 		return &toolError{Code: codeNeedsPerson, Message: strings.TrimSpace(err.Error()),
 			NextStep: fmt.Sprintf("A person has to run `%s login`, or set NEON_API_KEY for the MCP server.", neonCLI())}
@@ -1034,14 +1070,14 @@ func (p *preparedEnv) toolError(err error) error {
 	case errors.As(err, &run):
 		return &toolError{Code: codeTerraformFailed, Message: err.Error(), Details: map[string]interface{}{"diagnostics": run.diagnostics()}}
 	case errors.As(err, &step), errors.As(err, &unreadable):
-		if isAWSLoginExpired(err) {
+		if needsAWSLogin(err) {
 			return awsToolError(p.Env, err)
 		}
 		if errors.As(err, &unreadable) && unreadable.Kind == stateUnreadableAccess {
 			return awsToolError(p.Env, err)
 		}
 		return &toolError{Code: codeTerraformFailed, Message: err.Error()}
-	case isAWSLoginExpired(err):
+	case needsAWSLogin(err):
 		return awsToolError(p.Env, err)
 	}
 	return err

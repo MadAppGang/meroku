@@ -27,23 +27,8 @@ func getAPIGatewayInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	envName := r.URL.Query().Get("env")
-	if envName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "env parameter is required"})
-		return
-	}
-
-	// Load the environment config
-	if _, err := resolveEnvFilePath(envName); err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "environment not found"})
-		return
-	}
-	envConfig, err := loadEnvReadOnly(envName)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "failed to parse environment config"})
+	envConfig, ok := webEnvParameter(w, r)
+	if !ok {
 		return
 	}
 

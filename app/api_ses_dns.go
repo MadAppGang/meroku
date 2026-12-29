@@ -20,11 +20,11 @@ var sesDNSAPIReader sesDNSLiveReader = readRoute53TXT
 // sesDNSAPILoadEnvMap loads the requested environment's YAML as a map. A seam
 // for tests.
 var sesDNSAPILoadEnvMap = func(envName string) (map[string]interface{}, error) {
-	path, err := resolveEnvFilePath(envName)
-	if err != nil {
+	if _, err := readProjectEnvFile("", envName); err != nil {
 		return nil, err
 	}
-	return loadEnvToMap(path)
+	_, envMap, err := loadEnvMapReadOnly(envName)
+	return envMap, err
 }
 
 func getSESDNSReport(w http.ResponseWriter, r *http.Request) {

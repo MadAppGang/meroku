@@ -88,8 +88,9 @@ type planInputs struct {
 	// Infrastructure and Custom are the sources in those directories.
 	Infrastructure fileSums `json:"infrastructure"`
 	Custom         fileSums `json:"custom"`
-	// Archives are build outputs in both directories. An apply uploads the file
-	// it finds, and planning can write them.
+	// Archives are build outputs in both directories and in env/<env>/, and the
+	// other files that the plan uploads. An apply uploads the file it finds, and
+	// planning can write them.
 	Archives fileSums `json:"archives"`
 	// Stage are the files in env/<env>/ that exist only while a plan is made.
 	Stage fileSums `json:"-"`
@@ -178,16 +179,27 @@ func sumOfFile(path string) (string, error) {
 // planned.
 var stageFiles = []string{zoneImportFile, neonRetiredFile, neonRetiredOverrideFile}
 
-// readEnvDir reads Terraform's files in env/<env>/.
+// readEnvDir reads Terraform's files in env/<env>/ and the archives below it.
 func (in *planInputs) readEnvDir(root, env string) error {
 	in.Generated, in.LockFile, in.Stage = fileSums{}, fileSums{}, fileSums{}
+	if in.Archives == nil {
+		in.Archives = fileSums{}
+	}
 	dir := filepath.Join(root, "env", env)
-	entries, err := os.ReadDir(dir)
+	info, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	w := sourceWalk{root: root, env: env, archives: in.Archives}
+	if err := w.walk(filepath.Join("env", env), false, []fs.FileInfo{info}); err != nil {
+		return fmt.Errorf("reading env/%s/: %w", env, err)
 	}
 	for _, e := range entries {
 		var group fileSums
@@ -246,7 +258,19 @@ func (in *planInputs) readSources(root, env string) error {
 
 const buildDirName = ".build"
 
+// isArchive reports a file that is built from others, by its name.
+func isArchive(name string) bool {
+	name = strings.ToLower(name)
+	for _, end := range []string{".zip", ".jar", ".war", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z"} {
+		if strings.HasSuffix(name, end) {
+			return true
+		}
+	}
+	return false
+}
+
 // sourceWalk reads a directory of sources and of what is built from them.
+// Without files it reads the archives only.
 type sourceWalk struct {
 	root, env       string
 	files, archives fileSums
@@ -270,7 +294,7 @@ func (w sourceWalk) walk(path string, built bool, above []fs.FileInfo) error {
 		info, err := os.Stat(full)
 		if errors.Is(err, fs.ErrNotExist) {
 			// A link to nothing, or a file that was just deleted.
-			if target, err := os.Readlink(full); err == nil {
+			if target, err := os.Readlink(full); err == nil && w.files != nil {
 				w.files[key] = sumOf([]byte(target))
 			}
 			continue
@@ -288,15 +312,71 @@ func (w sourceWalk) walk(path string, built bool, above []fs.FileInfo) error {
 				return err
 			}
 		case info.Mode().IsRegular():
-			sum, err := sumOfFile(full)
-			if err != nil {
+			group := w.files
+			if built || isArchive(e.Name()) {
+				group = w.archives
+			}
+			if group == nil {
+				continue
+			}
+			if group[key], err = sumOfFile(full); err != nil {
 				return err
 			}
-			if built || strings.EqualFold(filepath.Ext(e.Name()), ".zip") {
-				w.archives[key] = sum
-			} else {
-				w.files[key] = sum
-			}
+		}
+	}
+	return nil
+}
+
+// uploadAttributes are the attributes that name a local file which an apply
+// reads and uploads.
+var uploadAttributes = map[string]string{
+	"aws_lambda_function":      "filename",
+	"aws_lambda_layer_version": "filename",
+	"aws_s3_bucket_object":     "source",
+	"aws_s3_object":            "source",
+	"aws_synthetics_canary":    "zip_file",
+}
+
+// uploadsOfPlan are the paths of the files that the apply of plan uploads.
+// Terraform reads them from dir.
+func uploadsOfPlan(dir string, plan TerraformPlanVisual) []string {
+	var out []string
+	for _, rc := range plan.ResourceChanges {
+		switch classifyActions(rc.Change.Actions) {
+		case planCreate, planUpdate, planReplace:
+		default:
+			continue
+		}
+		path, _ := rc.Change.After[uploadAttributes[rc.Type]].(string)
+		if path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		out = append(out, path)
+	}
+	return out
+}
+
+// addUploads adds the files at paths that no group has yet to the archives. A
+// file that is not there yet is left out: the apply builds it.
+func (in *planInputs) addUploads(root string, paths []string) error {
+	for _, path := range paths {
+		key := projectPath(root, path)
+		if slices.ContainsFunc([]fileSums{in.Archives, in.Infrastructure, in.Custom, in.Generated, in.LockFile, in.YAML},
+			func(s fileSums) bool { return s[key] != "" }) {
+			continue
+		}
+		info, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if in.Archives[key], err = sumOfFile(path); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -515,6 +595,16 @@ func checkPlanFiles(root string, plan runRecord) error {
 		return fmt.Errorf("reading what the plan was made from: %w", err)
 	}
 	now.Stage = nil // the saved plan has their content
+	uploads := []string{}
+	for path := range then.Archives {
+		if path = filepath.FromSlash(path); !filepath.IsAbs(path) {
+			path = filepath.Join(root, path)
+		}
+		uploads = append(uploads, path)
+	}
+	if err := now.addUploads(root, uploads); err != nil {
+		return fmt.Errorf("reading what the plan uploads: %w", err)
+	}
 	changed, files := now.changedSince(then)
 
 	if plan.Fingerprint.PlanFile != "" {
