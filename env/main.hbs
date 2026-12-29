@@ -882,7 +882,20 @@ module "workloads" {
 {{#if neon_render}}
   # A new or changed database_url reaches the task definitions in the apply
   # that writes it.
+{{#if postgres.enabled}}
+  # So does the password of the RDS database, which the backend gets as well.
+  ssm_dependencies = merge(module.neon_ssm.dependency_tokens, {
+    backend = "${lookup(module.neon_ssm.dependency_tokens, "backend", "")},${module.postgres.backend_password_token}"
+  })
+{{else}}
   ssm_dependencies = module.neon_ssm.dependency_tokens
+{{/if}}
+{{else}}
+{{#if postgres.enabled}}
+  # The database password reaches the backend's task definition in the apply
+  # that writes it.
+  ssm_dependencies = { backend = module.postgres.backend_password_token }
+{{/if}}
 {{/if}}
   # Variables and secrets the capability modules add per workload (local.workload_extra_env).
   extra_env     = local.workload_extra_env

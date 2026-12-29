@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -101,4 +103,65 @@ func TestWorkloadReservedEnv_KeepsServiceOwnBucket(t *testing.T) {
 	if len(own) != 1 || own[0] != "api" {
 		t.Errorf("%s = %v, want [api]", ownBackendBucketEnvKey, own)
 	}
+}
+
+// The password that meroku puts under the backend's SSM path is refused as a
+// variable of the backend, at generate and as a change of the settings. ECS
+// compares names exactly, and no other workload gets that parameter.
+func TestPostgresPasswordInTheVariablesOfTheBackend(t *testing.T) {
+	const on, off = "postgres: {enabled: true}\n", "postgres: {enabled: false}\n"
+	const backend = "workload: {backend_env_variables: {PG_DATABASE_PASSWORD: fake-password}}\n"
+	for _, tt := range []struct {
+		name, yaml string
+		refused    bool
+	}{
+		{"with Postgres", on + backend, true},
+		{"without Postgres", backend, false},
+		{"Postgres off", off + backend, false},
+		{"written in lower case", on + "workload: {backend_env_variables: {pg_database_password: fake-password}}\n", false},
+		{"services and tasks", on + "services: [{name: api, enabled: true, env_vars: {PG_DATABASE_PASSWORD: fake-password}}]\n" +
+			"scheduled_tasks: [{name: report, schedule: rate(1 day), environment_variables: {PG_DATABASE_PASSWORD: fake-password}}]\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sectionsProject(t)
+			writeDevYAML(t, fmt.Sprintf(minimalEnvYAML, CurrentSchemaVersion)+tt.yaml)
+			_, err := generateDev(t)
+			if !tt.refused {
+				if err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("generate accepts it")
+			}
+			for _, want := range []string{"workload.backend_env_variables sets PG_DATABASE_PASSWORD", "meroku sets", "postgres.enabled"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%q does not have %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "fake-password") {
+				t.Errorf("the message has the value: %v", err)
+			}
+
+			writeDevYAML(t, fmt.Sprintf(minimalEnvYAML, CurrentSchemaVersion)+backend)
+			_, changed := applyConfigChange(t.Context(), ".", configChange{Env: "dev", Group: groupOfSetting(t, "postgres"),
+				Set: map[string]interface{}{"postgres": map[string]interface{}{"enabled": true}}})
+			var refusal *toolError
+			if !errors.As(changed, &refusal) || refusal.Code != codeValidationFailed || !strings.HasSuffix(err.Error(), refusal.Message) {
+				t.Errorf("the change of the settings: %v\ngenerate: %v", changed, err)
+			}
+		})
+	}
+}
+
+func groupOfSetting(t *testing.T, name string) configGroup {
+	t.Helper()
+	for _, s := range lonelySettings(t, false, false) {
+		if s.section == name {
+			return s.group
+		}
+	}
+	t.Fatalf("no group has %s", name)
+	return ""
 }

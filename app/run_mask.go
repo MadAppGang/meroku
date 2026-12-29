@@ -637,6 +637,7 @@ func (m *textMask) plan(p *TerraformPlanVisual) {
 			rc.Change.Before = m.attributes(rc.Change.Before)
 			rc.Change.After = m.attributes(rc.Change.After)
 			rc.Change.Importing = m.attributes(rc.Change.Importing)
+			m.containers(rc.Change.Containers)
 		}
 	}
 }

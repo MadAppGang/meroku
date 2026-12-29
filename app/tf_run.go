@@ -172,6 +172,7 @@ func decodePlan(data []byte, name string) (TerraformPlanVisual, error) {
 		for i := range changes {
 			// Two masked values look equal, so the comparison comes first.
 			changes[i].Change.Changed = changedAttributes(changes[i])
+			changes[i].Change.Containers = containersOf(changes[i])
 			maskPlanSensitive(&changes[i])
 		}
 	}
