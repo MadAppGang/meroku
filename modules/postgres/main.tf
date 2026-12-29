@@ -10,15 +10,11 @@ locals {
     "13" = "13.18" # Latest PostgreSQL 13 (approaching end of support)
   }
 
-  # AWS takes a database name of letters, digits and underscores that starts with
-  # a letter, 63 characters at most. A project name that is one already stays as
-  # it is. app/config_replacements.go has the same rule.
-  project_identifier = replace(var.project, "/[^A-Za-z0-9_]/", "_")
-  default_db_name    = substr(can(regex("^[A-Za-z]", local.project_identifier)) ? local.project_identifier : "db_${local.project_identifier}", 0, 63)
-
   # Use default values if variables are empty
   db_username = var.username != "" ? var.username : "postgres"
-  db_name     = var.db_name != "" ? var.db_name : local.default_db_name
+  # AWS refuses a hyphen in a database name. app/config_replacements.go has the
+  # same rule.
+  db_name = var.db_name != "" ? var.db_name : replace(var.project, "-", "_")
 
   db_subnet_ids = var.private_subnets ? var.private_subnet_ids : var.subnet_ids
 

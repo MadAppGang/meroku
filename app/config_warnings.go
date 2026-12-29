@@ -327,7 +327,7 @@ func postgresStorageNotEncryptedWarning(envMap map[string]interface{}) (ConfigWa
 	if !ok || !yamlTrue(postgres["enabled"]) || yamlTrue(postgres["aurora"]) {
 		return ConfigWarning{}, false
 	}
-	if encrypted := postgres["storage_encrypted"]; encrypted == nil || yamlTrue(encrypted) {
+	if encrypted := postgres["storage_encrypted"]; encrypted == nil || encrypted == "" || yamlTrue(encrypted) {
 		return ConfigWarning{}, false
 	}
 	return ConfigWarning{

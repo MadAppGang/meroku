@@ -743,6 +743,18 @@ type Domain struct {
 	AdditionalDomains []AdditionalDomain `yaml:"additional_domains,omitempty"`
 }
 
+// UnmarshalYAML reads a domain block. A block without create_domain_zone creates
+// the zone, as in env/main.hbs.
+func (d *Domain) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type plain Domain
+	read := plain{CreateDomainZone: true}
+	if err := unmarshal(&read); err != nil {
+		return err
+	}
+	*d = Domain(read)
+	return nil
+}
+
 type PostgresEngineVersion string
 
 type Postgres struct {

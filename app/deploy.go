@@ -558,6 +558,12 @@ func validateConfigBeforePreprocess(env string, envMap map[string]interface{}) e
 		return err
 	}
 
+	// A feature without a setting it needs, or a reference to something that
+	// does not exist, renders Terraform that no plan or apply accepts.
+	if err := validateDependentSettingsConfigMap(envMap); err != nil {
+		return err
+	}
+
 	// A VPC range outside the rules (public, reserved, wrong size, host bits
 	// set) is refused before anything is built from it. Existing deployed
 	// environments opt out with allow_vpc_cidr_override: true.

@@ -103,7 +103,7 @@ func sesMainZoneOrigin(envMap map[string]interface{}, domain map[string]interfac
 		// looks it up.
 		return sesZoneCreated
 	}
-	if isTruthy(domain["create_domain_zone"]) {
+	if create := domain["create_domain_zone"]; create == nil || create == "" || isTruthy(create) {
 		return sesZoneCreated
 	}
 	return sesZoneExisting

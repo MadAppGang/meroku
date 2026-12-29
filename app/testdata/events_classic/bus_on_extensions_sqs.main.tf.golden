@@ -253,7 +253,7 @@ module "workloads" {
   docker_image = ""
   setup_FCM_SNS = false
   backend_image_port = 8080
-    ecr_strategy = ""
+    ecr_strategy = "local"
     
   ecr_trusted_accounts = []
   ecr_image_events = false

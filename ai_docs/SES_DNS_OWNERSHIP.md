@@ -14,7 +14,7 @@ follows the same order the template uses to pick the `zone_id`:
 | `domain.additional_domains[]` entry with `zone_id` | existing |
 | `domain.additional_domains[]` entry with `create_zone: true` | created |
 | the main domain, outside prod, with `domain.root_zone_id` (delegated `<env>.` zone) | created |
-| the main domain, `domain.create_domain_zone: true` | created |
+| the main domain, `domain.create_domain_zone: true` or not set | created |
 | the main domain otherwise | existing |
 | none of the above | no zone: records are listed for manual setup |
 

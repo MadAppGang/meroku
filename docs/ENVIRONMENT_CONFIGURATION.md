@@ -318,7 +318,7 @@ The `domain` section manages DNS and domain settings.
 ### `create_domain_zone`
 - **Type**: Boolean
 - **Description**: Create a new Route53 hosted zone for this domain
-- **Default**: `false`
+- **Default**: `true`
 - **Example**: `true`
 - **Notes**: Set to `false` if using an existing zone or external DNS.
 

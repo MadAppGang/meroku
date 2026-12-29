@@ -158,7 +158,7 @@ workload:
 
 domain:
   enabled: <boolean>                         # Enable Route53 domain management
-  create_domain_zone: <boolean>              # Create new hosted zone (false = use existing)
+  create_domain_zone: <boolean>              # Create new hosted zone (default: true; false = use existing)
   domain_name: <string>                      # Base domain name (e.g., "example.com")
   api_domain_prefix: <string>                # API subdomain prefix (e.g., "api" → "api.example.com")
   add_domain_prefix: <boolean>               # Add environment prefix to domain (auto-false for prod env)
@@ -169,9 +169,9 @@ domain:
 
 postgres:
   enabled: <boolean>                         # Enable RDS PostgreSQL database
-  dbname: <string>                           # Database name
+  dbname: <string>                           # Database name (default: the project name, with _ for a hyphen)
   username: <string>                         # Master username (default: "postgres")
-  public_access: <boolean>                   # Allow public internet access
+  public_access: <boolean>                   # Allow public internet access (default: false)
   engine_version: <string>                   # PostgreSQL version: major ("16") or full ("17.5")
   private_subnets: <boolean>                 # Optional (default: false). Put a NEW database in private subnets.
                                              # Needs use_default_vpc: false, a NAT egress_strategy and

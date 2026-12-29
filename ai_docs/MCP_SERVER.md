@@ -172,6 +172,8 @@ The answer, shortened:
 - Objects merge. A key you do not send keeps its value.
 - Entries of a named list, such as `services`, are matched by name. A new name adds an entry at the end.
 - A list without names, such as `cors_rules` or a list of strings, is replaced as a whole.
+- An object or a list that was not there before is one entry in `changes`. Its `after` holds the whole content, with
+  secrets masked.
 - `unset` removes a key or an entry, and `rename` gives an entry a new name.
 - In one call, renames come first, then `unset`, then `set`. Use the new name in the last two.
 
@@ -205,6 +207,10 @@ them, and its answer says what is lost:
 ```
 
 This list is a hint. Only the plan shows everything that a deploy replaces.
+
+A feature can be turned on with `enabled: true` alone when its other settings have a default. `postgres` alone gives
+an encrypted `db.t4g.micro` with 20 GB, one zone and no public address. When a setting has no default, the change is
+refused with `invalid_config` and the message names it, for example `domain.domain_name is missing`.
 
 ### What these tools refuse
 

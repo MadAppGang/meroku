@@ -87,7 +87,7 @@ var replacementRules = []replacementRule{
 		Text: "The environment's domain is another one, so the certificate, the API address and a zone that meroku created are replaced."},
 	{Path: "domain.enabled", When: Removed, Effect: Deletes, Loses: "the DNS records of a zone meroku created",
 		Text: "The certificate, the API address and a zone that meroku created are deleted."},
-	{Path: "domain.create_domain_zone", When: Changed, Effect: Deletes, Loses: "the DNS records of the zone",
+	{Path: "domain.create_domain_zone", When: Changed, Effect: Deletes, Default: "true", Loses: "the DNS records of the zone",
 		If:   func(_, _ yamlMapping, was, _ string) bool { return was == "true" },
 		Text: "The zone that meroku created is deleted with its records."},
 	{Path: "domain.additional_domains[].domain", When: Removed | Renamed, Effect: Deletes, Loses: "the DNS records of a zone meroku created",
@@ -102,12 +102,12 @@ var replacementRules = []replacementRule{
 		Text: "A standard instance and an Aurora cluster are different resources, so the database is replaced by an empty one."},
 	{Path: "postgres.dbname", When: Changed, Effect: Replaces, Loses: "the database and its data",
 		If: func(before, _ yamlMapping, was, now string) bool {
-			return orProject(before, was) != orProject(before, now)
+			return databaseName(before, was) != databaseName(before, now)
 		},
 		Text: "The name is fixed when the database is created, so the database is replaced by an empty one."},
 	{Path: "postgres.username", When: Changed, Effect: Replaces, Default: "postgres", Loses: "the database and its data",
 		Text: "The master user is fixed when the database is created, so the database is replaced by an empty one."},
-	{Path: "postgres.storage_encrypted", When: Changed, Effect: Replaces, Default: "false", Loses: "the database and its data", If: standardPostgres,
+	{Path: "postgres.storage_encrypted", When: Changed, Effect: Replaces, Default: "true", Loses: "the database and its data", If: standardPostgres,
 		Text: "Encryption is fixed when the database is created, so the database is replaced by an empty one."},
 	{Path: "postgres.private_subnets", When: Changed, Effect: RefusedByPlan, Default: "false",
 		Text: "AWS cannot move an existing database to other subnets, so the plan refuses the change."},
@@ -249,11 +249,13 @@ func lowerVersion(_, _ yamlMapping, was, now string) bool {
 	return errA != nil || errB != nil || b < a
 }
 
-func orProject(config yamlMapping, name string) string {
-	if name != "" {
-		return name
+// databaseName is the name modules/postgres gives the database: dbname, or one
+// made from the project name.
+func databaseName(config yamlMapping, dbname string) string {
+	if dbname != "" {
+		return dbname
 	}
-	return settingText(config, "project")
+	return strings.ReplaceAll(settingText(config, "project"), "-", "_")
 }
 
 // settingText is the scalar at a path of map keys, as text.
