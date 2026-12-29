@@ -2,6 +2,12 @@ import { Info } from "lucide-react";
 import { useId } from "react";
 import type { AccountInfo } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import {
+	apiDomainGatewayProblem,
+	autoDeployNote,
+	hasPublicAddress,
+	NO_PUBLIC_ADDRESS,
+} from "../utils/optionalParts";
 import { parseContainerCommand } from "../utils/taskSettings";
 import {
 	Card,
@@ -13,6 +19,7 @@ import {
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Separator } from "./ui/separator";
+import { StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 
 interface BackendServicePropertiesProps {
@@ -61,6 +68,11 @@ export function BackendServiceProperties({
 		});
 	};
 
+	const autoDeploy =
+		config.workload?.backend_auto_deploy ?? config.auto_deploy ?? false;
+	const deployNote = autoDeployNote(config, autoDeploy);
+	const apiDomainProblem = apiDomainGatewayProblem(config);
+
 	const circuitBreaker = config.workload?.backend_circuit_breaker;
 	const rollbackEnabled =
 		circuitBreaker?.enable === true && circuitBreaker?.rollback === true;
@@ -94,11 +106,8 @@ export function BackendServiceProperties({
 					</div>
 					<Switch
 						id={`${uid}-backend_auto_deploy`}
-						checked={
-							config.workload?.backend_auto_deploy ??
-							config.auto_deploy ??
-							false
-						}
+						checked={autoDeploy}
+						disabled={!autoDeploy && deployNote !== null}
 						onCheckedChange={(checked) =>
 							handleWorkloadChange({ backend_auto_deploy: checked })
 						}
@@ -106,11 +115,13 @@ export function BackendServiceProperties({
 					/>
 				</div>
 
-				{!(
-					config.workload?.backend_auto_deploy ??
-					config.auto_deploy ??
-					false
-				) && (
+				{deployNote && (
+					<StatusNote tone={deployNote.tone}>
+						<p>{deployNote.text}</p>
+					</StatusNote>
+				)}
+
+				{!autoDeploy && !deployNote && (
 					<div className="p-3 bg-blue-900/20 border border-blue-700 rounded-lg">
 						<div className="flex items-start gap-2">
 							<Info className="w-4 h-4 text-blue-400 mt-0.5 flex-shrink-0" />
@@ -388,8 +399,12 @@ export function BackendServiceProperties({
 						</div>
 					)}
 
-				{config.domain?.api_domain_prefix &&
-				config.domain.api_domain_prefix !== "" ? (
+				{!hasPublicAddress(config) ? (
+					<StatusNote tone={apiDomainProblem ? "error" : "warning"}>
+						<p>{apiDomainProblem ?? NO_PUBLIC_ADDRESS}</p>
+					</StatusNote>
+				) : config.domain?.api_domain_prefix &&
+					config.domain.api_domain_prefix !== "" ? (
 					<div className="p-3 bg-green-900/20 border border-green-700 rounded-lg">
 						<div className="flex items-start gap-2">
 							<Info className="w-4 h-4 text-green-400 mt-0.5 flex-shrink-0" />

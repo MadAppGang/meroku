@@ -1,18 +1,31 @@
 import { Check, Copy, GitBranch, Zap } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import {
+	deployFunctionCreated,
+	EVENT_WITHOUT_DEPLOY_FUNCTION,
+	removeDeployFunctionProblems,
+} from "../utils/optionalParts";
+import { Card } from "./ui/card";
+import { Label } from "./ui/label";
+import { NoteCode, NoteDetail, StatusNote } from "./ui/status-note";
+import { Switch } from "./ui/switch";
 
 interface ServiceCICDConfigurationProps {
 	config: YamlInfrastructureConfig;
 	serviceName: string;
 	serviceType?: string;
+	onConfigChange?: (config: Partial<YamlInfrastructureConfig>) => void;
 }
 
 export default function ServiceCICDConfiguration({
 	config,
 	serviceName,
 	serviceType,
+	onConfigChange,
 }: ServiceCICDConfigurationProps) {
+	const uid = useId();
+	const functionCreated = deployFunctionCreated(config);
 	const [copied, setCopied] = useState(false);
 
 	const env = config.env || "dev";
@@ -333,6 +346,60 @@ jobs:
 
 	return (
 		<div className="space-y-6">
+			{serviceType === "backend" && (
+				<Card size="compact">
+					<div className="flex items-center justify-between gap-4">
+						<div className="space-y-1">
+							<Label htmlFor={`${uid}-deploy-function`}>Deploy function</Label>
+							<NoteDetail>
+								Rolls out new versions of the backend and every service in this
+								environment. Turn it off only if your own pipeline does that.
+							</NoteDetail>
+						</div>
+						<Switch
+							id={`${uid}-deploy-function`}
+							checked={functionCreated}
+							onCheckedChange={(checked) =>
+								onConfigChange?.({
+									remove_deploy_function: checked ? undefined : true,
+								})
+							}
+							disabled={!onConfigChange}
+						/>
+					</div>
+					{!functionCreated &&
+						removeDeployFunctionProblems(config).map((problem) => (
+							<StatusNote key={problem} tone="error">
+								<p role="alert">{problem}</p>
+							</StatusNote>
+						))}
+				</Card>
+			)}
+
+			{!functionCreated &&
+				(serviceType === "backend" || serviceType === "service") && (
+					<StatusNote tone="warning">
+						<p>
+							The deploy function is off. A deploy of the infrastructure
+							registers a new version but does not roll it out: your own
+							pipeline has to do that.
+						</p>
+						<NoteDetail>
+							To roll out the newest version, run{" "}
+							<NoteCode>
+								aws ecs update-service --cluster {project}_cluster_{env}{" "}
+								--service {ecsServiceName} --task-definition {ecsServiceName}
+							</NoteCode>
+						</NoteDetail>
+					</StatusNote>
+				)}
+
+			{!functionCreated && isCrossAccountECR && (
+				<StatusNote tone="warning">
+					<p>{EVENT_WITHOUT_DEPLOY_FUNCTION}</p>
+				</StatusNote>
+			)}
+
 			{/* Strategy Badge */}
 			<div className="flex items-center gap-3">
 				<div
@@ -399,7 +466,7 @@ jobs:
 			</div>
 
 			{/* Additional Resources */}
-			{isCrossAccountECR && (
+			{isCrossAccountECR && functionCreated && (
 				<div className="bg-slate-800/50 border border-slate-700 rounded-lg p-4">
 					<h3 className="text-sm font-semibold text-slate-200 mb-3">
 						EventBridge Event Schema

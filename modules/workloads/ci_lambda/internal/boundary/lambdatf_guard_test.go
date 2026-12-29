@@ -126,7 +126,7 @@ func TestLambdaTFNeverReadsTheArtifactAtPlanTime(t *testing.T) {
 		"lambda.tf must not read the build artifact with a file*() function: it is evaluated during "+
 			"the plan walk, so a checkout without .build/ could not even plan a destroy")
 
-	require.Regexp(t, `source_code_hash\s*=\s*sha1\("\$\{null_resource\.build_ci_lambda\.triggers\.src\}:\$\{null_resource\.build_ci_lambda\.triggers\.targets\}"\)`, src,
+	require.Regexp(t, `source_code_hash\s*=\s*sha1\("\$\{null_resource\.build_ci_lambda\[0\]\.triggers\.src\}:\$\{null_resource\.build_ci_lambda\[0\]\.triggers\.targets\}"\)`, src,
 		"the function's source hash must come from the build resource, not from a file read, and "+
 			"cover both inputs of the zip: the binary (src) and targets.json (targets)")
 
@@ -625,9 +625,9 @@ func TestRevisionNotifiersAreOrderedAfterTheirServices(t *testing.T) {
 	// The function's source_code_hash reads the targets trigger.
 	fn, ok := balanced(src, `resource "aws_lambda_function" "lambda_deploy" {`)
 	require.True(t, ok, "aws_lambda_function.lambda_deploy not found in lambda.tf")
-	require.Regexp(t, `(?m)^\s*source_code_hash\s*=.*null_resource\.build_ci_lambda\.triggers\.targets`, fn,
+	require.Regexp(t, `(?m)^\s*source_code_hash\s*=.*null_resource\.build_ci_lambda\[0\]\.triggers\.targets`, fn,
 		"aws_lambda_function.lambda_deploy's source_code_hash must read "+
-			"null_resource.build_ci_lambda.triggers.targets. Since the target maps left the function's "+
+			"null_resource.build_ci_lambda[0].triggers.targets. Since the target maps left the function's "+
 			"environment, that reference is the only edge ordering the function — and every "+
 			"aws_lambda_invocation.*_revision naming it — after the ECS services; without it the first "+
 			"apply of a new environment invokes the Lambda before the service exists and goes green "+

@@ -704,6 +704,9 @@ module "workloads" {
   # A target without its own value follows the environment's auto_deploy.
   auto_deploy = {{default auto_deploy false}}
   backend_auto_deploy = {{default workload.backend_auto_deploy (default auto_deploy false)}}
+{{#if (exists remove_deploy_function)}}
+  remove_deploy_function = {{remove_deploy_function}}
+{{/if}}
 
   # Backend scaling configuration
   backend_cpu = {{default workload.backend_cpu 256}}

@@ -108,6 +108,7 @@ union lists the `event_*` codes the events UI keys on.
 | `xray_indexing_unused` | `env` | `app/xray_transaction_search.go` | Yes |
 | `appsync_iam_bundled_schema` | `env` | `app/appsync_iam.go` (code constant in `app/config_warnings.go`) | Yes |
 | `postgres_storage_not_encrypted` | `env` | `app/config_warnings.go` | Yes |
+| `api_no_public_address` | `env` | `app/alb_settings.go` | Yes |
 | `service_no_health_check` | `service` | `app/network_access.go` | Yes |
 | `policy_wildcard_action` | `backend`, `service`, `scheduled_task`, `event_task` | `app/workload_policy.go` | Yes |
 | `own_backend_bucket_env` | `service`, `scheduled_task`, `event_task` | `app/workload_env_reserved.go` | Yes |

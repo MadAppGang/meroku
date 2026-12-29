@@ -274,6 +274,8 @@ export interface YamlInfrastructureConfig {
 	is_prod: boolean;
 	/** Default for targets without their own auto_deploy. Absent means false. */
 	auto_deploy?: boolean;
+	/** True leaves out the function that rolls out new versions. */
+	remove_deploy_function?: boolean;
 	region: string;
 	account_id?: string;
 	state_bucket: string;
@@ -470,7 +472,18 @@ export interface YamlInfrastructureConfig {
 
 	// Load Balancer Configuration
 	alb?: {
-		enabled: boolean;
+		/** Absent means false. */
+		enabled?: boolean;
+		/** True leaves out the API Gateway, with the ALB on or off. */
+		remove_api_gateway?: boolean;
+	};
+
+	/** SNS topics beside meroku's own; edited in YAML only. */
+	extensions?: {
+		sns_topics?: Array<{
+			name: string;
+			webhooks?: Array<{ path: string }>;
+		}>;
 	};
 
 	// Scheduled Tasks

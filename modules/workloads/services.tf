@@ -11,7 +11,7 @@ locals {
   #   internal   no                no                  the VPC CIDR
   #   none       no                no                  nobody
   #
-  # API Gateway route: never while remove_api_gateway is on with the ALB
+  # API Gateway route: never while remove_api_gateway is on
   # (local.api_gateway_enabled in api_gateway.tf), whatever the value.
   #
   # "ALB rule + LB" is the listener rule and the service's load_balancer block.
@@ -618,9 +618,11 @@ resource "aws_lambda_invocation" "services_revision" {
   # local.ci_service_auto_deploy (lambda.tf) is the same map that becomes
   # AUTO_DEPLOY_MAP, so what gates this resource and what the Lambda reports are
   # one derivation rather than two readings of service.auto_deploy.
-  for_each = toset([for name, enabled in local.ci_service_auto_deploy : name if enabled])
+  #
+  # Without the function there is nothing to invoke.
+  for_each = toset([for name, enabled in local.ci_service_auto_deploy : name if enabled && local.deploy_function_enabled])
 
-  function_name = aws_lambda_function.lambda_deploy.function_name
+  function_name = aws_lambda_function.lambda_deploy[0].function_name
 
   # The revision, not the ARN: it is the number that changes exactly when the
   # rendered content did, so an apply that re-renders identical content invokes

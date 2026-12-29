@@ -8,6 +8,7 @@ import {
 	NEON_DEFAULT_CREATE_PG_VERSION,
 	NEON_DEFAULT_OWNER_ROLE,
 } from "./neonValidation";
+import { gatewayCreated } from "./optionalParts";
 
 export interface NodeStateConfig {
 	id: string;
@@ -76,7 +77,8 @@ export const nodeStateMapping: NodeStateConfig[] = [
 		id: "api-gateway",
 		name: "Amazon API Gateway",
 		type: "api-gateway",
-		enabled: (config) => !config.alb?.enabled, // Enabled when ALB is NOT enabled
+		// Off while the ALB serves the API, or when the gateway is left out.
+		enabled: (config) => !config.alb?.enabled && gatewayCreated(config),
 		description: "HTTP API with VPC Links",
 	},
 	{

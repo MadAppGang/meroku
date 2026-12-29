@@ -41,6 +41,10 @@ import type { ConfigWarning } from "../types/configWarnings";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
 import type { ChangeOnServer } from "../utils/environmentFile";
 import {
+	deployFunctionCreated,
+	EVENT_WITHOUT_DEPLOY_FUNCTION,
+} from "../utils/optionalParts";
+import {
 	type ConfigUpdate,
 	type ConfigUpdateResult,
 	type DeployedEvents,
@@ -121,6 +125,7 @@ import { TaskEventsTab } from "./TaskEventsTab";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
+import { StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 import { ValkeyNodeProperties } from "./ValkeyNodeProperties";
 import { VaultsProperties } from "./VaultsProperties";
@@ -665,7 +670,10 @@ export function Sidebar({
 							onConfigChange={onConfigChange}
 						/>
 					) : selectedNode.type === "api-gateway" && config ? (
-						<APIGatewayProperties config={config} />
+						<APIGatewayProperties
+							config={config}
+							onConfigChange={onConfigChange}
+						/>
 					) : selectedNode.type === "alb" && config && onConfigChange ? (
 						<ALBNodeProperties
 							config={config}
@@ -872,6 +880,12 @@ export function Sidebar({
 						<h3 className="font-medium text-white mb-4">
 							GitHub Actions Workflow Example
 						</h3>
+						{config?.ecr_strategy === "cross_account" &&
+							!deployFunctionCreated(config) && (
+								<StatusNote tone="warning">
+									<p>{EVENT_WITHOUT_DEPLOY_FUNCTION}</p>
+								</StatusNote>
+							)}
 						<div className="bg-gray-800 rounded-lg p-4">
 							<div className="flex items-center justify-between mb-3">
 								<span className="text-sm text-gray-400 font-mono">
@@ -1459,6 +1473,7 @@ jobs:
 						config={config}
 						serviceName="backend"
 						serviceType="backend"
+						onConfigChange={onConfigChange}
 					/>
 				)}
 

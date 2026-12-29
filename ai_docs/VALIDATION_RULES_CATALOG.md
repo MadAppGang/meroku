@@ -675,15 +675,25 @@ off; the module ignores them there.
 #### Cross-field: remove_api_gateway
 ```
 IF alb.remove_api_gateway == true THEN:
-  ✓ alb.enabled: MUST be true
   ✓ services[] (enabled ones): none may have network_access: full_open
   ✓ extensions.sns_topics[]: none may have webhooks
 
-Reason: with the ALB off, API Gateway is the only ingress; full_open always has an
-API Gateway route; SNS webhooks are delivered to the API Gateway URL.
+  IF alb.enabled is not true THEN also:
+    ✓ services[] (enabled ones): network_access MUST be internal or none
+      (absent means public)
+    ✓ domain.api_domain_prefix: MUST be empty when domain.enabled is true
+    ✓ amplify_apps[].custom_rules[]: none may have workload
+      (app/amplify_rewrites.go)
+    ⚠ warning api_no_public_address
 
-Fix offered in the message: turn the ALB on or remove the key; set the service to
-network_access: public; remove the webhooks or keep the gateway.
+Reason: full_open always has an API Gateway route, and SNS webhooks are delivered to
+the API Gateway URL. With the ALB off as well, meroku creates nothing that could serve
+a public service, the API domain or an Amplify workload rule.
+
+Fix offered in the message: with the ALB on, set a full_open service to
+network_access: public. With the ALB off, set the service to internal or none, remove
+api_domain_prefix, set target on the Amplify rule, turn the ALB on, or remove
+alb.remove_api_gateway. Remove the webhooks or keep the gateway.
 ```
 
 ---
@@ -757,6 +767,7 @@ See [CONFIG_WARNINGS.md](./CONFIG_WARNINGS.md).
 | Code | Section | Rule |
 |------|---------|------|
 | `region_drift` | env | `region` differs from the shell's `AWS_REGION` or profile region (CLI and TUI only) |
+| `api_no_public_address` | alb | `alb.remove_api_gateway: true` with the ALB off: meroku creates no public address for the API |
 | `vpc_cidr_overlap` | env | `vpc_cidr` overlaps a sibling environment's range |
 | `service_no_health_check` | services | `network_access: internal` or `none` with no `health_check_command` |
 | `policy_wildcard_action` | workload, services, tasks | `policy[].actions` contains `*` or `*:*` |
@@ -787,6 +798,32 @@ has one dead-letter target.
 A check that must stop generate is an error, not a warning. It goes in
 `validateConfigBeforePreprocess` (`app/deploy.go`) or returns an error from a validator inside
 `preprocessEnvMap`; the web API then reports it as `configError`.
+
+---
+
+### 20. DEPLOY FUNCTION (`remove_deploy_function`)
+
+**Implemented** in `app/deploy_function.go` (`validateDeployFunctionConfigMap`), called from
+`preprocessEnvMap` after disabled items are filtered out, so it runs on every generate. All
+rules are errors and all problems are reported together. An absent key is not checked.
+See [DEPLOY_FUNCTION.md](./DEPLOY_FUNCTION.md).
+
+`remove_deploy_function` must be `true` or `false`.
+
+```
+IF remove_deploy_function == true THEN:
+  ✓ auto_deploy: must not be true
+  ✓ workload.backend_auto_deploy: must not be true
+  ✓ services[].auto_deploy (enabled ones): must not be true
+  ✓ scheduled_tasks[].auto_deploy (enabled ones): must not be true
+  ✓ workload.slack_webhook: MUST be empty (the message never shows the value)
+  ✓ ecr_image_events: must not be true
+
+Reason: only the deploy function reads these settings.
+
+Fix offered in the message: set the setting to false or remove it, or remove
+remove_deploy_function.
+```
 
 ---
 

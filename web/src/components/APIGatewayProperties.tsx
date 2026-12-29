@@ -13,14 +13,23 @@ import {
 	Shield,
 	Zap,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { infrastructureApi } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import {
+	gatewayCreated,
+	hasPublicAddress,
+	NO_PUBLIC_ADDRESS,
+	removeGatewayProblems,
+} from "../utils/optionalParts";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { Label } from "./ui/label";
+import { NoteDetail, StatusNote } from "./ui/status-note";
+import { Switch } from "./ui/switch";
 
 interface APIGatewayPropertiesProps {
 	config: YamlInfrastructureConfig;
+	onConfigChange?: (config: Partial<YamlInfrastructureConfig>) => void;
 }
 
 interface APIGatewayInfo {
@@ -32,7 +41,12 @@ interface APIGatewayInfo {
 	error?: string;
 }
 
-export function APIGatewayProperties({ config }: APIGatewayPropertiesProps) {
+export function APIGatewayProperties({
+	config,
+	onConfigChange,
+}: APIGatewayPropertiesProps) {
+	const uid = useId();
+	const created = gatewayCreated(config);
 	const apiName = `${config.project}-${config.env}`;
 	const logGroup = `/aws/api_gateway/${apiName}`;
 	const [apiGatewayInfo, setApiGatewayInfo] = useState<APIGatewayInfo | null>(
@@ -42,6 +56,8 @@ export function APIGatewayProperties({ config }: APIGatewayPropertiesProps) {
 	const [copiedEndpoint, setCopiedEndpoint] = useState(false);
 
 	useEffect(() => {
+		if (!created) return;
+
 		const fetchAPIGatewayInfo = async () => {
 			try {
 				const data = await infrastructureApi.getAPIGatewayInfo(config.env);
@@ -54,7 +70,22 @@ export function APIGatewayProperties({ config }: APIGatewayPropertiesProps) {
 		};
 
 		fetchAPIGatewayInfo();
-	}, [config.env]);
+	}, [config.env, created]);
+
+	const handleCreateChange = (checked: boolean) => {
+		if (!checked) {
+			onConfigChange?.({ alb: { remove_api_gateway: true } });
+			return;
+		}
+		// Drops the whole block when this was its only setting.
+		const { remove_api_gateway: _omit, ...rest } = config.alb ?? {};
+		onConfigChange?.({
+			alb:
+				Object.keys(rest).length > 0
+					? { remove_api_gateway: undefined }
+					: undefined,
+		});
+	};
 
 	const copyToClipboard = async (text: string) => {
 		await navigator.clipboard.writeText(text);
@@ -62,8 +93,54 @@ export function APIGatewayProperties({ config }: APIGatewayPropertiesProps) {
 		setTimeout(() => setCopiedEndpoint(false), 2000);
 	};
 
+	const createSwitch = (
+		<Card size="compact">
+			<div className="flex items-center justify-between gap-4">
+				<div className="space-y-1">
+					<Label htmlFor={`${uid}-create`}>Create API Gateway</Label>
+					<NoteDetail>
+						Gives your API a public address. Turn it off only if you bring your
+						own gateway or use the load balancer.
+					</NoteDetail>
+				</div>
+				<Switch
+					id={`${uid}-create`}
+					checked={created}
+					onCheckedChange={handleCreateChange}
+					disabled={!onConfigChange}
+				/>
+			</div>
+			{!created &&
+				removeGatewayProblems(config).map((problem) => (
+					<StatusNote key={problem} tone="error">
+						<p role="alert">{problem}</p>
+					</StatusNote>
+				))}
+			{!created &&
+				(hasPublicAddress(config) ? (
+					<StatusNote>
+						<p>
+							meroku creates no API Gateway. The load balancer serves the API.
+						</p>
+					</StatusNote>
+				) : (
+					<StatusNote tone="warning">
+						<p>meroku creates no API Gateway. {NO_PUBLIC_ADDRESS}</p>
+						<NoteDetail>
+							The backend can still be reached inside the network through Cloud
+							Map, so a gateway of your own can send requests to it.
+						</NoteDetail>
+					</StatusNote>
+				))}
+		</Card>
+	);
+
+	if (!created) return createSwitch;
+
 	return (
 		<div className="space-y-4">
+			{createSwitch}
+
 			{/* Summary Card */}
 			<Card className="bg-gradient-to-br from-gray-800 to-gray-850 border-gray-700 shadow-lg">
 				<CardContent className="pt-6">

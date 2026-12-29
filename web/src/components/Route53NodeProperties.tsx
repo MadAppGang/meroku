@@ -4,6 +4,10 @@ import type {
 	AdditionalDomain,
 	YamlInfrastructureConfig,
 } from "../types/yamlConfig";
+import {
+	apiDomainGatewayProblem,
+	gatewayCreated,
+} from "../utils/optionalParts";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -24,6 +28,7 @@ import {
 	SelectValue,
 } from "./ui/select";
 import { Separator } from "./ui/separator";
+import { StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 
 interface Route53NodePropertiesProps {
@@ -86,6 +91,10 @@ export function Route53NodeProperties({
 			},
 		});
 	};
+
+	const apiDomainProblem = gatewayCreated(config)
+		? null
+		: apiDomainGatewayProblem(config);
 
 	const handleAddPrefixChange = (checked: boolean) => {
 		onConfigChange({
@@ -296,6 +305,12 @@ export function Route53NodeProperties({
 									onCheckedChange={handleCreateApiDomainChange}
 								/>
 							</div>
+
+							{apiDomainProblem && (
+								<StatusNote tone="error">
+									<p role="alert">{apiDomainProblem}</p>
+								</StatusNote>
+							)}
 
 							{/* API Domain Prefix Input - shown when enabled */}
 							{config.domain?.api_domain_prefix &&

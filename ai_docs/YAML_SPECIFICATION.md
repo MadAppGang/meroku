@@ -22,6 +22,11 @@ region: <string>               # Required: AWS region (e.g., "us-east-1", "eu-ce
 state_bucket: <string>         # Required: S3 bucket for Terraform state storage
 state_file: <string>           # Required: Terraform state file name (default: "state.tfstate")
 
+# Deploys
+auto_deploy: <boolean>         # Optional: may a new image or configuration redeploy a workload on its own (default false)
+remove_deploy_function: <boolean> # Optional: do not create the deploy function (default false). An apply then rolls
+                               # nothing out; the project's own pipeline must. See DEPLOY_FUNCTION.md
+
 # ===================================
 # ECR CONFIGURATION
 # ===================================
@@ -233,7 +238,8 @@ alb:
   enabled: <boolean>                         # Enable Application Load Balancer
   ssl_policy: <string>                       # Optional. HTTPS listener TLS policy (default "ELBSecurityPolicy-2016-08")
   deregistration_delay: <integer>            # Optional. Target group draining seconds, 0-3600 (default 300)
-  remove_api_gateway: <boolean>              # Optional. With enabled: true, do not create API Gateway (default false). See ALB_SETTINGS.md
+  remove_api_gateway: <boolean>              # Optional. Do not create API Gateway (default false). With enabled: false the API then has no
+                                             # public address from meroku. See ALB_SETTINGS.md
 
 # ===================================
 # SCHEDULED TASKS (CRON JOBS)

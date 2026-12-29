@@ -45,7 +45,7 @@ output "service_ecr_url_map" {
 # ============================================================================
 
 output "api_gateway_endpoint" {
-  description = "API Gateway default endpoint URL with stage, or \"\" when the gateway is not created (remove_api_gateway with the ALB on)"
+  description = "API Gateway default endpoint URL with stage, or \"\" when the gateway is not created (remove_api_gateway)"
   value       = length(aws_apigatewayv2_api.api_gateway) > 0 ? "${aws_apigatewayv2_api.api_gateway[0].api_endpoint}/${aws_apigatewayv2_stage.backend[0].name}" : ""
 }
 

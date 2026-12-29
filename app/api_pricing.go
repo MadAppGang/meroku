@@ -316,19 +316,7 @@ func getPricing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. API Gateway or ALB pricing (based on configuration)
-	if env.ALB.Enabled {
-		// ALB is enabled, so only show ALB pricing
-		albNodePricing := calculateALBPricing(ctx, pricingClient, region)
-		if albNodePricing != nil {
-			response.Nodes["alb"] = *albNodePricing
-		}
-	} else {
-		// ALB is not enabled, so only show API Gateway pricing
-		apiGatewayPricing := calculateAPIGatewayPricing(ctx, pricingClient, region)
-		if apiGatewayPricing != nil {
-			response.Nodes["api_gateway"] = *apiGatewayPricing
-		}
-	}
+	addIngressNode(ctx, &response, pricingClient, env, region)
 
 	// 5. Cognito pricing if enabled
 	if env.Cognito.Enabled {
@@ -830,6 +818,23 @@ func calculateRDSPricing(ctx context.Context, client *pricing.Client, region str
 	}
 
 	return nodePricing
+}
+
+// addIngressNode adds the node of what serves the API: the ALB, else API
+// Gateway, else nothing when alb.remove_api_gateway is on.
+func addIngressNode(ctx context.Context, response *PricingResponse, client *pricing.Client, env Env, region string) {
+	if env.ALB.Enabled {
+		if node := calculateALBPricing(ctx, client, region); node != nil {
+			response.Nodes["alb"] = *node
+		}
+		return
+	}
+	if env.ALB.RemoveAPIGateway {
+		return
+	}
+	if node := calculateAPIGatewayPricing(ctx, client, region); node != nil {
+		response.Nodes["api_gateway"] = *node
+	}
 }
 
 func calculateALBPricing(ctx context.Context, client *pricing.Client, region string) *NodePricing {

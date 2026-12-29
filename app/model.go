@@ -17,13 +17,17 @@ type Env struct {
 	IsProd        bool   `yaml:"is_prod"`
 	// AutoDeploy is the environment-wide answer to "may a new image or config
 	// redeploy a target on its own?". A target's own auto_deploy overrides it.
-	AutoDeploy     *bool  `yaml:"auto_deploy,omitempty"`
-	Region         string `yaml:"region"`
-	AccountID      string `yaml:"account_id"`
-	AWSProfile     string `yaml:"aws_profile"`
-	StateBucket    string `yaml:"state_bucket"`
-	StateFile      string `yaml:"state_file"`
-	StateLockTable string `yaml:"state_lock_table,omitempty"` // DynamoDB table for state locking (Schema v16)
+	AutoDeploy *bool `yaml:"auto_deploy,omitempty"`
+	// RemoveDeployFunction leaves out the CI Lambda with its role, logs, event
+	// rules and build. The function is what rolls a new task definition out, so
+	// without it an apply deploys nothing to a running service.
+	RemoveDeployFunction bool   `yaml:"remove_deploy_function,omitempty"`
+	Region               string `yaml:"region"`
+	AccountID            string `yaml:"account_id"`
+	AWSProfile           string `yaml:"aws_profile"`
+	StateBucket          string `yaml:"state_bucket"`
+	StateFile            string `yaml:"state_file"`
+	StateLockTable       string `yaml:"state_lock_table,omitempty"` // DynamoDB table for state locking (Schema v16)
 	// VPC Configuration
 	UseDefaultVPC bool   `yaml:"use_default_vpc"`
 	VPCCIDR       string `yaml:"vpc_cidr,omitempty"` // Optional, VPC module has default
@@ -902,8 +906,9 @@ type ALB struct {
 	// DeregistrationDelay is the target groups' draining time in seconds. A
 	// pointer, because 0 is valid and must survive a load and save.
 	DeregistrationDelay *int `yaml:"deregistration_delay,omitempty"`
-	// RemoveAPIGateway drops the API Gateway API, stage, access-log group and
-	// backend VPC Link while the ALB is on.
+	// RemoveAPIGateway drops the API Gateway with everything that belongs to it:
+	// API, stage, access-log group, VPC Links, integrations, routes and domain
+	// name. With the ALB off as well, meroku gives the API no public address.
 	RemoveAPIGateway bool `yaml:"remove_api_gateway,omitempty"`
 }
 

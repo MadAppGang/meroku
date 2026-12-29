@@ -926,12 +926,16 @@ func configureCrossAccountECR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	deployTarget := "Deploy target environment first, so it can accept image events"
+	if connected.Target.RemoveDeployFunction {
+		deployTarget = "Deploy target environment"
+	}
 	response := ConfigureCrossAccountECRResponse{
 		Success:       true,
 		ModifiedFiles: connected.Written,
 		NextSteps: []string{
 			fmt.Sprintf("1. Generate Terraform configuration: make infra-gen-%s", req.TargetEnv),
-			fmt.Sprintf("2. Deploy target environment first, so it can accept image events: make infra-apply env=%s", req.TargetEnv),
+			fmt.Sprintf("2. %s: make infra-apply env=%s", deployTarget, req.TargetEnv),
 			fmt.Sprintf("3. Generate Terraform configuration: make infra-gen-%s", req.SourceEnv),
 			fmt.Sprintf("4. Deploy source environment: make infra-apply env=%s", req.SourceEnv),
 			"5. Verify cross-account access is working",
@@ -1077,19 +1081,23 @@ func useECROf(source Env, data map[string]interface{}) []yamledit.Edit {
 	} else if _, exists := data["ecr_account_region"]; exists {
 		edits = append(edits, yamledit.Edit{Op: yamledit.Remove, Path: yamledit.Keys("ecr_account_region")})
 	}
-	set("ecr_image_events", true)
+	// Only the deploy function reads the events, and generate refuses the pair.
+	if data["remove_deploy_function"] != true {
+		set("ecr_image_events", true)
+	}
 	return edits
 }
 
 // trustECRTarget returns the edits that let target pull images from the
-// registry of source, whose YAML holds data, and receive its image events.
+// registry of source, whose YAML holds data, and receive its image events
+// unless target has no deploy function to read them.
 func trustECRTarget(source Env, data map[string]interface{}, target Env) []yamledit.Edit {
 	list := yamledit.Keys("ecr_trusted_accounts")
 	for i, trusted := range source.ECRTrustedAccounts {
 		if trusted.AccountID != target.AccountID || trusted.Env != target.Env {
 			continue
 		}
-		if trusted.ForwardImageEvents {
+		if trusted.ForwardImageEvents || target.RemoveDeployFunction {
 			return nil
 		}
 		path := list.Append(yamledit.Index(i), yamledit.Key("forward_image_events"))
@@ -1097,10 +1105,12 @@ func trustECRTarget(source Env, data map[string]interface{}, target Env) []yamle
 	}
 
 	entry := map[string]interface{}{
-		"account_id":           target.AccountID,
-		"env":                  target.Env,
-		"region":               target.Region,
-		"forward_image_events": true,
+		"account_id": target.AccountID,
+		"env":        target.Env,
+		"region":     target.Region,
+	}
+	if !target.RemoveDeployFunction {
+		entry["forward_image_events"] = true
 	}
 	if entries, _ := data["ecr_trusted_accounts"].([]interface{}); len(entries) > 0 {
 		return []yamledit.Edit{{Op: yamledit.Insert, Path: list.Append(yamledit.Index(len(entries))), Value: entry}}

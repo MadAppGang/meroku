@@ -21,6 +21,9 @@ import (
 //	alb.enabled: false, domain + api prefix   https://<api domain>
 //	alb.enabled: false, otherwise             the execute-api endpoint with its stage
 //
+// With the ALB off and alb.remove_api_gateway on there is no base URL, and a
+// workload rule is refused.
+//
 // The ALB's alias record and certificate always exist under the API domain, and
 // its own ELB hostname never matches the certificate, so ALB mode needs a
 // domain. In API Gateway mode the API domain has a DNS record only when
@@ -74,6 +77,7 @@ func prepareAmplifyRewriteRules(envMap map[string]interface{}) error {
 	viaDomain, apiHost := amplifyAPIBase(envMap)
 	albEnabled := amplifyALBEnabled(envMap)
 	domainEnabled := amplifyDomainEnabled(envMap)
+	noIngress := apiHasNoIngress(envMap)
 
 	used := map[string]bool{}
 
@@ -174,6 +178,9 @@ func prepareAmplifyRewriteRules(envMap map[string]interface{}) error {
 			}
 			if albEnabled && !domainEnabled {
 				problems = append(problems, where+": a workload rule with alb.enabled needs domain.enabled, because the ALB has no hostname its certificate matches without a domain")
+			}
+			if noIngress {
+				problems = append(problems, where+": a workload rule proxies to the API's public address, and with alb.remove_api_gateway on and the ALB off meroku creates none. Set target to the URL of the project's own gateway, turn on alb.enabled, or remove alb.remove_api_gateway")
 			}
 			if viaDomain && apiHost != "" {
 				for _, other := range apps {

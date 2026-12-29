@@ -889,6 +889,9 @@ func preprocessEnvMap(envMap map[string]interface{}) error {
 	if err := validateALBSettingsConfigMap(envMap); err != nil {
 		return err
 	}
+	if err := validateDeployFunctionConfigMap(envMap); err != nil {
+		return err
+	}
 	if err := validateBackendHealthConfigMap(envMap); err != nil {
 		return err
 	}

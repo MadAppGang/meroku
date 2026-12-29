@@ -1,5 +1,6 @@
 import { AlertCircle, Globe, Mail, Server } from "lucide-react";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { gatewayCreated } from "../utils/optionalParts";
 import { DNSDelegationStatus } from "./DNSDelegationStatus";
 import {
 	Card,
@@ -38,7 +39,7 @@ export function Route53DNSRecords({ config }: Route53DNSRecordsProps) {
 
 	// Check which services are enabled
 	const isALBEnabled = config.alb?.enabled !== false; // ALB is enabled by default
-	const isAPIGatewayEnabled = true; // API Gateway is always enabled
+	const isAPIGatewayEnabled = gatewayCreated(config);
 	const isSESEnabled = config.ses?.enabled === true;
 	const sesDomain = config.ses?.domain_name || `mail.${domainName}`;
 

@@ -136,7 +136,7 @@ run "alb_off_defaults_keep_the_gateway" {
   # really runs: the Go toolchain check, mkdir .build/<env>, go build and
   # go run ./tools/mkzip. It makes no AWS call. A plan never runs provisioners.
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -178,10 +178,9 @@ run "alb_off_defaults_keep_the_gateway" {
 }
 
 # ---------------------------------------------------------------------------
-# enable_alb = false, remove_api_gateway = true: remove is ignored, because
-# the gateway is then the only ingress.
+# Removing the last public ingress also removes the API domain record.
 # ---------------------------------------------------------------------------
-run "alb_off_ignores_remove_api_gateway" {
+run "alb_off_with_remove_drops_gateway_and_api_record" {
   command = plan
 
   variables {
@@ -190,42 +189,47 @@ run "alb_off_ignores_remove_api_gateway" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
     condition = alltrue([
-      length(aws_apigatewayv2_api.api_gateway) == 1,
-      length(aws_apigatewayv2_vpc_link.backend) == 1,
-      length(aws_apigatewayv2_stage.backend) == 1,
-      length(aws_cloudwatch_log_group.api_gateway_logs) == 1,
-      length(aws_apigatewayv2_integration.backend) == 1,
-      length(aws_apigatewayv2_route.backend) == 1,
+      length(aws_apigatewayv2_api.api_gateway) == 0,
+      length(aws_apigatewayv2_stage.backend) == 0,
+      length(aws_cloudwatch_log_group.api_gateway_logs) == 0,
+      length(aws_apigatewayv2_vpc_link.backend) == 0,
+      length(aws_apigatewayv2_integration.backend) == 0,
+      length(aws_apigatewayv2_route.backend) == 0,
+      length(aws_apigatewayv2_domain_name.backend) == 0,
+      length(aws_apigatewayv2_api_mapping.backend) == 0,
+      length(aws_route53_record.backend) == 0,
+      length(aws_apigatewayv2_vpc_link.services) == 0,
+      length(aws_apigatewayv2_integration.services) == 0,
+      length(aws_apigatewayv2_route.services) == 0,
     ])
-    error_message = "remove_api_gateway must be ignored while the ALB is off: all six gateway resources must still exist."
+    error_message = "With no ALB and the gateway removed, all Gateway resources and the API domain record must be absent."
   }
 
-  # Known ids: the resources keep the addresses run 1 applied, none is a create.
+  assert {
+    condition     = output.api_gateway_id == "" && output.api_gateway_endpoint == ""
+    error_message = "Removing the gateway must leave both gateway outputs as empty strings."
+  }
+
   assert {
     condition = alltrue([
-      aws_apigatewayv2_api.api_gateway[0].id != "",
-      aws_apigatewayv2_vpc_link.backend[0].id != "",
-      aws_apigatewayv2_stage.backend[0].id != "",
-      aws_cloudwatch_log_group.api_gateway_logs[0].id != "",
-      aws_apigatewayv2_integration.backend[0].id != "",
-      aws_apigatewayv2_route.backend[0].id != "",
+      length(aws_service_discovery_service.backend) == 1,
+      output.backend_cloud_map_arn != "",
+      output.backend_cloud_map_arn == aws_service_discovery_service.backend[0].arn,
+      one(aws_ecs_service.backend.service_registries).registry_arn == output.backend_cloud_map_arn,
+      output.backend_workload.security_group_id != "",
+      output.backend_workload.security_group_id == aws_security_group.backend.id,
     ])
-    error_message = "The six gateway resources must keep their applied addresses (known ids), not be planned as creates."
+    error_message = "The backend must retain its Cloud Map registration and security group, and expose both through its outputs."
   }
 
   assert {
-    condition     = sort(keys(aws_apigatewayv2_route.services)) == tolist(["legacy", "web"])
-    error_message = "With the ALB off the public and full_open services must keep their API Gateway routes. Got ${jsonencode(sort(keys(aws_apigatewayv2_route.services)))}."
-  }
-
-  assert {
-    condition     = output.api_gateway_endpoint != "" && output.api_gateway_id != ""
-    error_message = "With the ALB off the gateway outputs must not be empty."
+    condition     = aws_ecs_service.backend.id != "" && length(aws_lambda_function.lambda_deploy) == 1
+    error_message = "Removing only the gateway must leave the existing backend service and the deploy function."
   }
 }
 
@@ -241,7 +245,7 @@ run "alb_on_with_defaults" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -318,7 +322,7 @@ run "alb_on_with_tuned_values" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -353,7 +357,7 @@ run "grace_period_is_ignored_while_the_alb_is_off" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -374,7 +378,7 @@ run "alb_on_with_remove_drops_only_the_gateway" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -444,7 +448,7 @@ run "alb_on_applied" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -469,7 +473,7 @@ run "alb_off_again_updates_the_record_in_place" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   assert {
@@ -504,7 +508,7 @@ run "deregistration_delay_out_of_range_is_refused" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   expect_failures = [var.alb_deregistration_delay]
@@ -518,7 +522,7 @@ run "ssl_policy_must_be_a_policy_name" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   expect_failures = [var.alb_ssl_policy]
@@ -532,7 +536,7 @@ run "negative_grace_period_is_refused" {
   }
 
   override_resource {
-    target = null_resource.build_ci_lambda
+    target = null_resource.build_ci_lambda[0]
   }
 
   expect_failures = [var.backend_health_check_grace_period]

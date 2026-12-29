@@ -486,14 +486,18 @@ func computeWarnings(envMap map[string]interface{}) []ConfigWarning {
 		// EC2 service reached through API Gateway resolves via Cloud Map SRV
 		// records, because under bridge the host port is assigned dynamically.
 		if p.networkMode == computeNetworkBridge && !albEnabled {
+			gateway := "API Gateway"
+			if apiHasNoIngress(envMap) {
+				gateway = "the project's own gateway"
+			}
 			out = append(out, computePoolWarning(p, warnCodeComputePoolBridgeSRV,
 				fmt.Sprintf("Compute pool '%s' is bridge-mode behind Cloud Map SRV", p.name),
 				fmt.Sprintf(
 					"%s uses network_mode: bridge and this environment has no ALB, so %s is reached through "+
-						"API Gateway over Cloud Map SRV records rather than A records — the dynamic host port "+
+						"%s over Cloud Map SRV records rather than A records — the dynamic host port "+
 						"makes SRV the only option. It is supported; it is called out because no Fargate "+
 						"environment exercises it.",
-					p.key(), strings.Join(users, ", "))))
+					p.key(), strings.Join(users, ", "), gateway)))
 		}
 	}
 	return out

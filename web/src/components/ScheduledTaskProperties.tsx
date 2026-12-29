@@ -5,6 +5,7 @@ import { useFargateOptions } from "../hooks/use-fargate-options";
 import { useDeepMemo } from "../hooks/useDeepMemo";
 import type { ComponentNode } from "../types";
 import type { ECRConfig, YamlInfrastructureConfig } from "../types/yamlConfig";
+import { autoDeployNote } from "../utils/optionalParts";
 import { parseContainerCommand } from "../utils/taskSettings";
 import { ECRConfigEditor } from "./ECRConfigEditor";
 import { ScheduledTaskEnvironmentVariables } from "./ScheduledTaskEnvironmentVariables";
@@ -27,6 +28,7 @@ import {
 	SelectValue,
 } from "./ui/select";
 import { Separator } from "./ui/separator";
+import { StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 
 interface ScheduledTaskPropertiesProps {
@@ -214,6 +216,9 @@ export function ScheduledTaskProperties({
 			container_command: [],
 		};
 
+	const autoDeploy = task.auto_deploy ?? config.auto_deploy ?? false;
+	const deployNote = autoDeployNote(config, autoDeploy);
+
 	return (
 		<>
 			<Card className="w-full">
@@ -267,7 +272,8 @@ export function ScheduledTaskProperties({
 						</div>
 						<Switch
 							id={`${uid}-auto-deploy`}
-							checked={task.auto_deploy ?? config.auto_deploy ?? false}
+							checked={autoDeploy}
+							disabled={!autoDeploy && deployNote !== null}
 							onCheckedChange={(checked) =>
 								handleTaskChange({ auto_deploy: checked })
 							}
@@ -275,7 +281,13 @@ export function ScheduledTaskProperties({
 						/>
 					</div>
 
-					{!(task.auto_deploy ?? config.auto_deploy ?? false) && (
+					{deployNote && (
+						<StatusNote tone={deployNote.tone}>
+							<p>{deployNote.text}</p>
+						</StatusNote>
+					)}
+
+					{!autoDeploy && !deployNote && (
 						<Alert className="border-blue-600 bg-blue-900/20">
 							<AlertDescription className="text-xs text-gray-300">
 								Automatic deploys are <strong>off</strong> for this task. A push
@@ -288,7 +300,8 @@ export function ScheduledTaskProperties({
 						</Alert>
 					)}
 
-					{(task.auto_deploy ?? config.auto_deploy ?? false) &&
+					{autoDeploy &&
+						!deployNote &&
 						config.ecr_strategy === "cross_account" &&
 						!config.ecr_image_events && (
 							<Alert className="border-yellow-600 bg-yellow-900/20">

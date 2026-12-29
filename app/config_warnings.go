@@ -96,6 +96,7 @@ const (
 	warnCodeXRayIndexingUnused           = "xray_indexing_unused"
 	warnCodeAppSyncIAMBundledSchema      = "appsync_iam_bundled_schema"
 	warnCodePostgresStorageNotEncrypted  = "postgres_storage_not_encrypted"
+	warnCodeAPINoPublicAddress           = "api_no_public_address"
 )
 
 // Codes of the warnings that only the answer to a typed change has.
