@@ -92,6 +92,8 @@ func printMerokuUsage() {
 	fmt.Println("                   Show, install or raise the Terraform version an")
 	fmt.Println("                   environment's state needs (meroku terraform help)")
 	fmt.Println("  monitor [env]    Open the infrastructure monitor dashboard")
+	fmt.Println("  mcp [--project-dir <path>]")
+	fmt.Println("                   Serve this project to AI agents over MCP (stdin and stdout)")
 	fmt.Println("  help             Show this message")
 	fmt.Println("")
 	fmt.Println("Flags:")
@@ -126,6 +128,12 @@ func main() {
 	// asks or opens a window may come before it.
 	if flag.Arg(0) == runCommand {
 		os.Exit(handleRunCommand(flag.Args()[1:]))
+	}
+
+	// The MCP server owns stdin and stdout, so it comes before anything that
+	// could read or write them.
+	if flag.Arg(0) == mcpCommand {
+		os.Exit(handleMCPCommand(flag.Args()[1:]))
 	}
 
 	// Resolve light/dark theme before anything renders and before any Bubble

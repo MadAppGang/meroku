@@ -94,6 +94,14 @@ jobs:
       - name: Test
         run: go test -race ./... -count=1 -timeout 30m
 
+      # The release has Windows binaries, and the tests do not run there. This
+      # compiles the Windows files and every test for Windows.
+      - name: Windows (compile only)
+        if: matrix.module == 'app'
+        run: |
+          GOOS=windows go vet ./...
+          GOOS=windows go test -c -o "$(mktemp -d)" ./...
+
   terraform:
     name: Terraform (modules/workloads)
     runs-on: ubuntu-latest
