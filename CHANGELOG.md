@@ -1,5 +1,20 @@
 # Changelog
 
+## v6.18.1
+
+### Added
+- `plan_show` names the variables, secrets and settings that change in a task definition's
+  containers. The values stay masked.
+
+### Changed
+- `meroku generate` and the settings tools refuse `PG_DATABASE_PASSWORD` in
+  `workload.backend_env_variables` when Postgres is on. meroku gives the backend a secret with
+  that name, and ECS refuses both. The apply stopped halfway before.
+
+### Fixed
+- The backend gets `PG_DATABASE_PASSWORD` in the deploy that creates the database. Until now the
+  secret was missing from its task definition until the next deploy, and the app could not log in.
+
 ## v6.18.0
 
 ### Added
