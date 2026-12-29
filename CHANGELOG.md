@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.19.0
 
 ### Added
 - `remove_deploy_function: true` leaves out the deploy function with its role, logs, event
