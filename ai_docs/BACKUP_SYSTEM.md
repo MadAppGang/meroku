@@ -12,7 +12,7 @@ When meroku runs in your project infrastructure folder (e.g., `~/projects/myapp-
 
 ```
 Before (old behavior):
-sava-p-infra/
+myapp-infra/
 ├── dev.yaml
 ├── dev.yaml.backup_20251022_155657  ← Cluttered!
 ├── dev.yaml.backup_20251022_155701  ← Cluttered!
@@ -21,7 +21,7 @@ sava-p-infra/
 └── ...
 
 After (new behavior):
-sava-p-infra/
+myapp-infra/
 ├── dev.yaml
 ├── prod.yaml
 ├── .gitignore (contains backup/)
