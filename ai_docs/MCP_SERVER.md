@@ -325,6 +325,32 @@ To see the old and new value of each attribute, call `plan_show` with the `plan_
 }
 ```
 
+The value of `container_definitions` is masked as a whole. Beside it, `containers` says why a task definition is
+replaced: the containers that are added, removed or changed, the names of their environment variables and secrets, and
+in `fields` the names of the other settings that changed. It has no values and no `valueFrom`:
+
+```json
+{
+  "name": "container_definitions",
+  "before": "[REDACTED]",
+  "after": "[REDACTED]",
+  "containers": [
+    {
+      "name": "shop_service_dev",
+      "action": "changed",
+      "environment": {"added": ["LOG_LEVEL"], "changed": ["PG_DATABASE_HOST"]},
+      "secrets": {"added": ["PG_DATABASE_PASSWORD"]},
+      "fields": ["image"]
+    }
+  ]
+}
+```
+
+Containers, variables and secrets are compared by name, so `containers` is empty when only their order differs. A list
+over 20,000 characters is cut, and `containers_total` counts all. When there is nothing to compare,
+`containers_not_compared` is there instead: `after_unknown` when only the apply knows the new value, `not_readable`
+when a side is not a JSON list of containers with a name each.
+
 Without `confirm: true`, `deploy` and `destroy` start nothing and answer:
 
 ```json
@@ -662,6 +688,7 @@ And the tests:
 | `yamledit/`, `filelock/` | Edits that change only their place, also random ones with a fixed seed; a lock that ends with its process |
 | `config_schema_test.go` | Every setting has a description, every secret one a rule, and the tool definitions stay below their size limit |
 | `run_mask_test.go` | Secret values in every place and spelling |
+| `plan_containers_test.go` | What `plan_show` says about a task definition's containers, and that no value of theirs reaches the answer, `summary.json` or the log |
 | `browser_yaml_test.go`, `api_env_files_test.go` | Saves of the web editor, and that reading, saving and listing stay in the project |
 | `web_env_routes_test.go` | That no route of the web server reads an environment outside the project, and that a new route is listed as taking an environment or not |
 | `env_unchanged_test.go` | Opening, planning and cancelling write no environment file |

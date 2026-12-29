@@ -24,6 +24,9 @@ const (
 	// client cuts the text of an error at about 11,000 characters.
 	confirmListChars = 8_000
 
+	// containerListChars is the size of the list of changed containers.
+	containerListChars = 20_000
+
 	codeConfirmationRequired = "confirmation_required"
 	codeUnknownAddress       = "unknown_address"
 )
@@ -61,6 +64,12 @@ type planAttributeValues struct {
 	Before       interface{} `json:"before,omitempty"`
 	After        interface{} `json:"after,omitempty"`
 	AfterUnknown bool        `json:"after_unknown,omitempty"`
+	// Containers are the containers that change, for container_definitions. The
+	// list is there, and empty, when none does. ContainersTotal counts them when
+	// the list is cut. ContainersNotCompared says why there is no list.
+	Containers            []planContainerChange `json:"containers,omitzero"`
+	ContainersTotal       int                   `json:"containers_total,omitempty"`
+	ContainersNotCompared string                `json:"containers_not_compared,omitempty"`
 }
 
 // checkPlanBeforeRun refuses a plan that is out of date before a worker is
@@ -98,7 +107,8 @@ func runTools() ([]mcpTool, error) {
 			Name:  "plan_show",
 			Title: "Show plan details",
 			Description: "Shows more of a finished plan: the next 200 changes from offset, or with address, the value of each changed attribute before and after. " +
-				"Secrets and environment variables are masked. Works after the plan was deployed too.",
+				"Secrets and environment variables are masked. For container_definitions, containers has what changes in each container: " +
+				"names of variables, secrets and settings, never values; containers_not_compared says why it is missing. Works after the plan was deployed too.",
 			Input: schemaFields{
 				planID,
 				{Name: "address", Schema: &schemaNode{Type: "string", Description: "Address of one changed resource, as the plan shows it."}},

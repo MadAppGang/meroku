@@ -262,10 +262,17 @@ func valuesOfPlan(plan TerraformPlanVisual, details []planChangeDetail) []planRe
 		change := byAddress[d.Address].Change
 		v := planResourceValues{Address: d.Address, Attributes: []planAttributeValues{}}
 		for _, name := range change.Changed {
-			v.Attributes = append(v.Attributes, planAttributeValues{
+			a := planAttributeValues{
 				Name: name, Before: withRedactedMarker(change.Before[name]), After: withRedactedMarker(change.After[name]),
 				AfterUnknown: hasTrue(change.AfterUnknown[name]),
-			})
+			}
+			if c := change.Containers; c != nil && name == containerDefinitionsAttribute {
+				a.Containers, a.ContainersNotCompared = thatFit(c.Changes, containerListChars), c.NotCompared
+				if len(a.Containers) < len(c.Changes) {
+					a.ContainersTotal = len(c.Changes)
+				}
+			}
+			v.Attributes = append(v.Attributes, a)
 		}
 		out = append(out, v)
 	}
