@@ -914,10 +914,12 @@ variable "ssm_dependencies" {
   description = <<-EOT
     Service name ("backend" for the backend) => token ("<parameter name>@<version>")
     of an SSM parameter another module writes under that service's path, such
-    as modules/neon_ssm's database_url. That service's by-path read waits on
-    its token, so a new or changed value reaches its task definition in the
-    apply that writes it, and no other service's. Empty (the default) adds
-    nothing to the plan.
+    as modules/neon_ssm's database_url or modules/postgres's
+    pg_database_password. Several parameters of one service share its token,
+    joined in any way that keeps it unknown while one of them is. That
+    service's by-path read waits on its token, so a new or changed value
+    reaches its task definition in the apply that writes it, and no other
+    service's. Empty (the default) adds nothing to the plan.
   EOT
   type        = map(string)
   default     = {}

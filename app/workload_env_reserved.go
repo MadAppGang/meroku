@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/aymerick/raymond"
 )
 
 // Container variables meroku's capability modules set on a workload.
@@ -13,6 +15,10 @@ import (
 // name in `environment` twice, and the container would see whichever ECS keeps; so
 // generate refuses it and names the YAML field. A name is reserved for a workload
 // only when meroku sets it for that workload.
+//
+// PG_DATABASE_PASSWORD is reserved for the backend of an environment with
+// `postgres`: modules/postgres writes it as a parameter under the backend's SSM
+// path, and ECS refuses a name that is both a variable and a secret.
 //
 // AWS_S3_BUCKET is reserved for the backend, which has always had it from
 // modules/workloads/env.tf (local.backend_env) rather than from extra_env; a YAML
@@ -47,10 +53,17 @@ func everyWorkload(workloadEnvContext) bool { return true }
 
 func isBackend(ctx workloadEnvContext) bool { return ctx.name == backendWorkloadName }
 
+// getsPostgresPassword is read as env/main.hbs reads postgres.enabled.
+func getsPostgresPassword(ctx workloadEnvContext) bool {
+	postgres, _ := yamlSubMap(ctx.envMap, "postgres")
+	return isBackend(ctx) && raymond.IsTrue(postgres["enabled"])
+}
+
 // reservedWorkloadEnvTable lists every name meroku sets through extra_env, and the
-// backend's AWS_S3_BUCKET.
+// backend's AWS_S3_BUCKET and PG_DATABASE_PASSWORD.
 var reservedWorkloadEnvTable = []reservedWorkloadEnv{
 	{name: backendBucketEnvName, setBy: "the backend bucket", appliesTo: isBackend},
+	{name: "PG_DATABASE_PASSWORD", setBy: "postgres.enabled", appliesTo: getsPostgresPassword},
 	{name: "DATA_BUCKET_NAME", setBy: "the data bucket", appliesTo: everyWorkload},
 	{name: "DATA_BUCKET_PATH", setBy: "the data bucket", appliesTo: everyWorkload},
 	{name: "DATA_BUCKET_SHARED_", prefix: true, setBy: "the data bucket's shared folders", appliesTo: everyWorkload},

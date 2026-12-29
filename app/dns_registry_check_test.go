@@ -50,6 +50,26 @@ func TestPropagationTrustsTheParentOverStaleCaches(t *testing.T) {
 	}
 }
 
+// listenOnOnePort opens a port for UDP and TCP. A port that is free for one can
+// be taken for the other, so it tries more than one.
+func listenOnOnePort(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	var err error
+	for range 20 {
+		var tcp net.Listener
+		if tcp, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			continue
+		}
+		var udp net.PacketConn
+		if udp, err = net.ListenPacket("udp", tcp.Addr().String()); err == nil {
+			return udp, tcp
+		}
+		_ = tcp.Close()
+	}
+	t.Fatal(err)
+	return nil, nil
+}
+
 // Only an answer with authority proves that there is no delegation.
 func TestDelegationAtAParentWithoutIt(t *testing.T) {
 	for name, test := range map[string]struct {
@@ -70,14 +90,7 @@ func TestDelegationAtAParentWithoutIt(t *testing.T) {
 			m.Authoritative = test.authoritative
 			_ = w.WriteMsg(m)
 		})
-		udp, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		tcp, err := net.Listen("tcp", udp.LocalAddr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
+		udp, tcp := listenOnOnePort(t)
 		for _, server := range []*dns.Server{{PacketConn: udp, Handler: handler}, {Listener: tcp, Handler: handler}} {
 			started := make(chan struct{})
 			server.NotifyStartedFunc = func() { close(started) }

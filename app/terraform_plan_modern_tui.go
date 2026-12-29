@@ -69,6 +69,8 @@ type ResourceChange struct {
 		Importing map[string]interface{} `json:"importing,omitempty"`
 		// Changed are the names of the changed attributes, set by readPlan.
 		Changed []string `json:"-"`
+		// Containers say what changes in container_definitions, set by readPlan.
+		Containers *planContainers `json:"-"`
 	} `json:"change"`
 }
 
