@@ -77,6 +77,37 @@ func TestSecretsOfAPlan(t *testing.T) {
 	}
 }
 
+// A secret is saved when each place that the plan marks as sensitive and does
+// not know has a value.
+func TestNewSecretsInAState(t *testing.T) {
+	r := &runHandle{mask: newTextMask(nil)}
+	secrets, err := r.maskPlan([]byte(`{"resource_changes":[{"address":"example_key.main","change":{"actions":["create"],"after":{},
+		"after_unknown":{"id":true,"token":true,"login":[{"password":true,"user":true}],"all":true},
+		"after_sensitive":{"token":true,"login":[{"password":true}],"all":[{"key":true}]}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := secrets["example_key.main"]
+	if !secret.Created || len(secret.Paths) != 3 {
+		t.Fatalf("%+v", secrets)
+	}
+	for name, test := range map[string]struct {
+		instance string
+		want     bool
+	}{
+		"all":              {`{"attributes":{"token":"a","login":[{"password":"b","user":""}],"all":[{"key":"c"}]}}`, true},
+		"an empty one":     {`{"attributes":{"id":"1","token":"","login":[{"password":"b"}],"all":[{"key":"c"}]}}`, false},
+		"null in a block":  {`{"attributes":{"token":"a","login":[{"password":null}],"all":[{"key":"c"}]}}`, false},
+		"no block":         {`{"attributes":{"token":"a","login":[],"all":[{"key":"c"}]}}`, false},
+		"one that is gone": {`{"deposed":"00000000","attributes":{"token":"a","login":[{"password":"b"}],"all":[{"key":"c"}]}}`, false},
+		"no instance":      {"", false},
+	} {
+		if got := secret.savedIn(json.RawMessage(test.instance)); got != test.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
 // A message can quote the token of a header without the word before it, and a
 // proxy the user and password of Basic.
 func TestCredentialsOfHeaders(t *testing.T) {

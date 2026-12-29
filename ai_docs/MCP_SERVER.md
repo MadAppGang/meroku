@@ -376,11 +376,12 @@ as the YAML did here:
 
 The YAML is checked for the last time right before the first change, and nothing of meroku can save it until Terraform
 has started. A setting saved after that belongs to the next plan. If Terraform does not start, or AWS refuses to create
-the first part of the state backend, nothing was changed and the plan can be used again.
+the first part of the state backend, nothing was changed and the plan can be used again. An answer that this part exists
+already or is being made is no such refusal: it can come from a repeated request, so the plan stays used.
 
 A file to upload must be there when the plan is made, unless the plan itself builds it. A missing one makes `plan`
 fail with `validation_failed`, and `details` names the resource and the attribute. A file that was replaced while the
-plan ran makes it `plan_stale`, unless the plan itself writes it. When only the apply knows the path, the plan has the
+plan ran makes it `plan_stale`, unless something in the plan names this path as its own. When only the apply knows the path, the plan has the
 warning `not_checked` with the name of the resource, because meroku cannot check that file. Where Terraform marks the
 path as sensitive, answers name the attribute instead of the path. A path that starts with `~/` is in your home
 directory, as for the AWS provider.

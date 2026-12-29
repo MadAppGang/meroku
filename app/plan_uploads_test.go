@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -117,6 +118,11 @@ func TestUploadsThatThePlanWrites(t *testing.T) {
 		"a resource that builds it": {`{"resource_changes":[` + noHash +
 			`,{"address":"local_file.a","mode":"managed","type":"local_file","name":"a","change":{"actions":["create"],"after":{"filename":"hook.zip"}}}]}`, false},
 		"nothing": {`{"resource_changes":[` + noHash + "]}", true},
+		"a provisioner of something else": {`{"resource_changes":[` + noHash +
+			`,{"address":"null_resource.a","mode":"managed","type":"null_resource","name":"a","change":{"actions":["create"],"after":{}}}],
+			"configuration":{"root_module":{"resources":[{"mode":"managed","type":"null_resource","name":"a","provisioners":[{"type":"local-exec"}]}]}}}`, true},
+		"a program that runs late": {`{"resource_changes":[` + noHash +
+			`,{"address":"data.external.a","mode":"data","type":"external","name":"a","change":{"actions":["read"],"after":{}}}]}`, true},
 	} {
 		dir := t.TempDir()
 		since := time.Now().Add(-time.Minute)
@@ -131,6 +137,56 @@ func TestUploadsThatThePlanWrites(t *testing.T) {
 		replaced, err := in.addUploads(dir, uploads, planInputs{}, since)
 		if err != nil || (len(replaced) > 0) != test.replaced {
 			t.Errorf("%s: replaced %v, %v", name, replaced, err)
+		}
+	}
+}
+
+// Two paths can lead to one file. The upload is recorded under its own, so that
+// another target of the link is noticed.
+func TestUploadThroughALink(t *testing.T) {
+	const upload = `{"address":"aws_s3_object.hook","mode":"managed","type":"aws_s3_object","name":"hook","change":{"actions":["create"],"after":{"source":"publish/hook.zip"}}}`
+	for name, plan := range map[string]string{
+		"an archive": `{"resource_changes":[` + upload + `],"prior_state":{"values":{"root_module":{"resources":[
+			{"mode":"data","type":"archive_file","values":{"output_path":"build/hook.zip","output_base64sha256":"` + lambdaHashOf("built") + `"}}]}}}}`,
+		"a resource": `{"resource_changes":[` + upload + `,{"address":"local_file.a","mode":"managed","type":"local_file","name":"a","change":{"actions":["create"],"after":{"filename":"build/hook.zip"}}}]}`,
+	} {
+		dir := t.TempDir()
+		for _, sub := range []string{"build", "other"} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sub, "hook.zip"), []byte(map[string]string{"build": "built", "other": "another"}[sub]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(dir, "publish")
+		if err := os.Symlink("build", link); err != nil {
+			t.Skip(err)
+		}
+		uploads, err := uploadsOfPlan(dir, []byte(plan))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		record := func() planInputs {
+			in := planInputs{Archives: fileSums{}}
+			replaced, err := in.addUploads(dir, uploads, planInputs{}, time.Now().Add(-time.Minute))
+			if err != nil || len(replaced) > 0 {
+				t.Errorf("%s: replaced %v, %v", name, replaced, err)
+			}
+			return in
+		}
+		first := record()
+		if first.Archives["publish/hook.zip"] == "" {
+			t.Errorf("%s: recorded as %v", name, first.Archives)
+		}
+		if name != "a resource" {
+			continue // the archive has another hash then
+		}
+		if err := errors.Join(os.Remove(link), os.Symlink("other", link)); err != nil {
+			t.Fatal(err)
+		}
+		if again := record(); again.Archives["publish/hook.zip"] == first.Archives["publish/hook.zip"] {
+			t.Errorf("%s: another target is not noticed", name)
 		}
 	}
 }
@@ -165,9 +221,9 @@ func TestUploadFromTheHomeDirectory(t *testing.T) {
 	p.write("home/build/hook.bin", "another")
 	p.refused(p.deploy(plan), plan, codePlanStale)
 
-	builds := plannedUploadChange{Type: "null_resource"}
+	builds := plannedUploadChange{Type: "local_file"}
 	builds.Change.Actions, builds.Change.After = []string{"create"}, map[string]interface{}{"filename": "~/build/hook.bin"}
-	if !builds.canBuild("/example/env/dev", filepath.Join(home, "build", "hook.bin"), nil) {
+	if !builds.names("/example/env/dev", filepath.Join(home, "build", "hook.bin")) {
 		t.Error("a resource that writes the file is not found")
 	}
 }

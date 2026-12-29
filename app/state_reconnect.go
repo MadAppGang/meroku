@@ -991,7 +991,21 @@ type terraformStateFile struct {
 // terraformStateAddresses are the addresses of every instance in a state, as
 // terraform state list prints them. No state has none.
 func terraformStateAddresses(data []byte) (map[string]bool, error) {
-	out := map[string]bool{}
+	instances, err := terraformStateInstances(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(instances))
+	for address := range instances {
+		out[address] = true
+	}
+	return out, nil
+}
+
+// terraformStateInstances are the instances of a state as it writes them, by
+// address. One that waits for its deletion is there only without another.
+func terraformStateInstances(data []byte) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
 	if len(data) == 0 {
 		return out, nil
 	}
@@ -1010,15 +1024,18 @@ func terraformStateAddresses(data []byte) (map[string]bool, error) {
 		for _, raw := range r.Instances {
 			var inst struct {
 				IndexKey json.RawMessage `json:"index_key"`
+				Deposed  string          `json:"deposed"`
 			}
 			if err := json.Unmarshal(raw, &inst); err != nil {
 				return nil, fmt.Errorf("remote state is not valid Terraform state JSON: %w", err)
 			}
+			at := address
 			if key := string(inst.IndexKey); key != "" && key != "null" {
-				out[address+"["+key+"]"] = true
-				continue
+				at += "[" + key + "]"
 			}
-			out[address] = true
+			if out[at] == nil || inst.Deposed == "" {
+				out[at] = raw
+			}
 		}
 	}
 	return out, nil

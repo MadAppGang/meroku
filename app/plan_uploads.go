@@ -62,6 +62,8 @@ type planUpload struct {
 	Sent bool
 	// Built: something in the plan can build the file before it is sent.
 	Built bool
+	// Named: something in the plan writes a file with this very path.
+	Named bool
 	// Archived: a data source has written the file while the plan was made.
 	Archived bool
 	// Hash is the hash of the content that the plan has, or nil.
@@ -99,7 +101,7 @@ func (m plannedModule) archivesOf(dir string, out map[string][]byte) {
 			continue
 		}
 		sum, _ := r.Values["output_base64sha256"].(string)
-		out[uploadPath(dir, path)] = contentHash(sum, []int{sha256.Size})
+		out[realPath(uploadPath(dir, path))] = contentHash(sum, []int{sha256.Size})
 	}
 	for _, child := range m.ChildModules {
 		child.archivesOf(dir, out)
@@ -126,6 +128,14 @@ func uploadPath(dir, path string) string {
 		return filepath.Clean(path)
 	}
 	return filepath.Join(dir, path)
+}
+
+// realPath is path without links, or path itself when that cannot be found out.
+func realPath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return path
 }
 
 type configuredModule struct {
@@ -192,13 +202,14 @@ func uploadsOfPlan(dir string, data []byte) ([]planUpload, error) {
 			continue
 		}
 		u.Path = uploadPath(dir, u.Path)
-		if sum, ok := archives[u.Path]; ok {
+		real := realPath(u.Path)
+		if sum, ok := archives[real]; ok {
 			u.Archived, u.Hash = true, sum
 		}
 		for _, other := range doc.ResourceChanges {
-			if _, uploads := uploadKinds[other.Type]; !uploads && other.canBuild(dir, u.Path, provisioned) {
-				u.Built = true
-				break
+			if _, uploads := uploadKinds[other.Type]; !uploads {
+				u.Named = u.Named || other.names(dir, real)
+				u.Built = u.Built || u.Named || other.canBuild(provisioned)
 			}
 		}
 		out = append(out, u)
@@ -247,30 +258,46 @@ func (rc plannedUploadChange) changes(attribute string) bool {
 // name the file that they write.
 var builtPathAttributes = []string{"filename", "output_path", "output_file", "path", "destination"}
 
-// canBuild reports a pending change that can write the file at path: it names
-// the path, does not know yet which file it writes, or runs commands.
-func (rc plannedUploadChange) canBuild(dir, path string, provisioned map[string]bool) bool {
+// pending reports a change that the apply makes, or a data source that it reads.
+func (rc plannedUploadChange) pending() bool {
+	switch classifyActions(rc.Change.Actions) {
+	case planCreate, planReplace, planUpdate:
+		return true
+	}
+	return rc.Mode == "data" && len(rc.Change.Actions) == 1 && rc.Change.Actions[0] == "read"
+}
+
+// canBuild reports a pending change that can write any file: it runs commands,
+// or does not know yet which file it writes.
+func (rc plannedUploadChange) canBuild(provisioned map[string]bool) bool {
+	if !rc.pending() {
+		return false
+	}
 	switch classifyActions(rc.Change.Actions) {
 	case planCreate, planReplace:
 		if provisioned[reInstanceKey.ReplaceAllString(rc.Address, "")] {
 			return true
 		}
-	case planUpdate:
-	default:
-		if !(rc.Mode == "data" && len(rc.Change.Actions) == 1 && rc.Change.Actions[0] == "read") {
-			return false
-		}
-		if rc.Type == "external" {
-			return true
-		}
+	}
+	if rc.Mode == "data" && rc.Type == "external" {
+		return true
 	}
 	for _, name := range builtPathAttributes {
 		if rc.Change.AfterUnknown[name] == true {
 			return true
 		}
 	}
+	return false
+}
+
+// names reports a pending change with the path of a file, which is given
+// without links.
+func (rc plannedUploadChange) names(dir, path string) bool {
+	if !rc.pending() {
+		return false
+	}
 	for _, v := range rc.Change.After {
-		if text, ok := v.(string); ok && text != "" && uploadPath(dir, text) == path {
+		if text, ok := v.(string); ok && text != "" && realPath(uploadPath(dir, text)) == path {
 			return true
 		}
 	}
@@ -345,7 +372,7 @@ func (in *planInputs) addUpload(key, path string) (fileDigests, error) {
 // addUploads adds the files that the plan uploads. before is what was there when
 // Terraform started to plan, at since. replaced are the files that somebody
 // changed after that: the plan has no hash of them, or the one of another
-// content. What the plan itself writes is not replaced.
+// content. A file that something in the plan names as its own is not replaced.
 //
 // A hash that never was the one of the content looks the same, because a module
 // may use the attribute for a checksum of its own. So a file that did not
@@ -371,7 +398,7 @@ func (in *planInputs) addUploads(root string, uploads []planUpload, before planI
 			}
 			continue
 		}
-		if u.Hash == nil && (u.Built || u.Archived) || u.Hash != nil && string(digests[len(u.Hash)]) == string(u.Hash) {
+		if u.Hash == nil && (u.Named || u.Archived) || u.Hash != nil && string(digests[len(u.Hash)]) == string(u.Hash) {
 			continue
 		}
 		if was := before.sumAt(key); was != "" {

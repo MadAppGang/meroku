@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -965,11 +966,21 @@ func createStateBackend(ctx context.Context, p *preparedEnv, s stage, claim func
 }
 
 // refusedByAWS reports an error in which AWS itself says that it did not do
-// what it was asked. After any other error the request can have been done.
+// what it was asked. After any other error the request can have been done. So
+// it can when the object exists or is being made: the SDK repeats a request
+// whose answer was lost.
 func refusedByAWS(err error) bool {
 	var answer smithy.APIError
 	var response *awshttp.ResponseError
-	return errors.As(err, &answer) && errors.As(err, &response) && response.HTTPStatusCode()/100 == 4
+	if !errors.As(err, &answer) || !errors.As(err, &response) {
+		return false
+	}
+	switch answer.ErrorCode() {
+	case "ResourceInUseException", "TableAlreadyExistsException", "BucketAlreadyOwnedByYou", "BucketAlreadyExists", "OperationAborted":
+		return false
+	}
+	status := response.HTTPStatusCode()
+	return status/100 == 4 && status != http.StatusConflict
 }
 
 // terraformRunError is a Terraform command that failed, with what it said.

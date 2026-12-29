@@ -583,8 +583,8 @@ type planApply struct {
 	// quiet are the changes that Terraform makes without reporting them.
 	quiet []appliedResource
 	// newSecrets are the resources that get sensitive values which nobody knows
-	// before the apply. True is one that the plan creates.
-	newSecrets map[string]bool
+	// before the apply, by address.
+	newSecrets map[string]newSecret
 	// unsaved are those of newSecrets whose new values the state does not have.
 	unsaved map[string]bool
 
@@ -725,12 +725,9 @@ type leftOut struct {
 }
 
 // anyOf reports whether an error of run is left out. What Terraform wrote to
-// stderr is an error about no resource.
+// stderr is an error about no resource, also beside the errors that it reported.
 func (l leftOut) anyOf(run tfRun) bool {
-	if len(run.Errors) == 0 {
-		return l.hides("") && strings.TrimSpace(run.Stderr) != ""
-	}
-	return slices.ContainsFunc(run.Errors, func(d DiagnosticInfo) bool { return l.hides(d.Address) })
+	return l.hides("") && strings.TrimSpace(run.Stderr) != "" || slices.ContainsFunc(run.Errors, func(d DiagnosticInfo) bool { return l.hides(d.Address) })
 }
 
 // text is what Terraform said about a failure, without what is left out.
@@ -816,16 +813,17 @@ func (a *planApply) learnSecrets(ctx context.Context, run tfRun) (state []byte) 
 		if err != nil {
 			return
 		}
-		inState, err := terraformStateAddresses(data)
+		instances, err := terraformStateInstances(data)
 		if err != nil {
 			return
 		}
 		state = data
 		a.r.mask.add(secrets)
-		for address, created := range a.newSecrets {
+		for address, secret := range a.newSecrets {
 			// The state had an object that is only changed before, with its old
-			// values.
-			if inState[address] && (created || last && a.changed[address]) {
+			// values. One that could not be created can be there without them.
+			if secret.Created && secret.savedIn(instances[address]) ||
+				!secret.Created && last && a.changed[address] && instances[address] != nil {
 				delete(a.unsaved, address)
 			}
 		}
@@ -1309,10 +1307,67 @@ func (t *terraformSecrets) module(m planModuleValues) {
 	}
 }
 
+// newSecret is a resource with sensitive values that only the apply makes.
+type newSecret struct {
+	// Created: the plan creates the resource.
+	Created bool
+	// Paths are the places of the values. A step is a name or an index.
+	Paths [][]interface{}
+}
+
+// savedIn reports that instance, one of a state, has every one of the values.
+func (s newSecret) savedIn(instance json.RawMessage) bool {
+	var i struct {
+		Attributes interface{} `json:"attributes"`
+		Deposed    string      `json:"deposed"`
+	}
+	if json.Unmarshal(instance, &i) != nil || i.Deposed != "" {
+		return false
+	}
+	return !slices.ContainsFunc(s.Paths, func(path []interface{}) bool { return !hasValue(valueAt(i.Attributes, path)) })
+}
+
+func valueAt(v interface{}, path []interface{}) interface{} {
+	for _, step := range path {
+		switch key := step.(type) {
+		case string:
+			fields, _ := v.(map[string]interface{})
+			v = fields[key]
+		case int:
+			list, _ := v.([]interface{})
+			if key >= len(list) {
+				return nil
+			}
+			v = list[key]
+		}
+	}
+	return v
+}
+
+// hasValue reports a value without anything empty in it.
+func hasValue(v interface{}) bool {
+	switch v := v.(type) {
+	case nil:
+		return false
+	case string:
+		return v != ""
+	case map[string]interface{}:
+		for _, child := range v {
+			if !hasValue(child) {
+				return false
+			}
+		}
+		return len(v) > 0
+	case []interface{}:
+		return len(v) > 0 && !slices.ContainsFunc(v, func(child interface{}) bool { return !hasValue(child) })
+	}
+	return true
+}
+
 // maskPlan makes the run mask the secrets in the output of terraform show
 // -json. newSecrets are the resources that get sensitive values which only the
-// apply makes, true for one that the plan creates.
-func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]bool, err error) {
+// apply makes.
+func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]newSecret, err error) {
 	type change struct {
 		Address string `json:"address"`
 		Change  struct {
@@ -1349,7 +1404,7 @@ func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]bool, err error
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, errors.New("Terraform's description of the plan is not valid JSON")
 	}
-	newSecrets = map[string]bool{}
+	newSecrets = map[string]newSecret{}
 	var t terraformSecrets
 	for name, v := range doc.Variables {
 		if doc.Configuration.RootModule.Variables[name].Sensitive {
@@ -1361,8 +1416,10 @@ func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]bool, err error
 	for _, c := range slices.Concat(doc.ResourceChanges, doc.ResourceDrift) {
 		t.resource(c.Change.Before, c.Change.BeforeSensitive)
 		t.resource(c.Change.After, c.Change.AfterSensitive)
-		if action := classifyActions(c.Change.Actions); action != planNone && bothTrue(c.Change.AfterUnknown, c.Change.AfterSensitive) {
-			newSecrets[c.Address] = action == planCreate
+		if action := classifyActions(c.Change.Actions); action != planNone {
+			if paths := bothTrue(c.Change.AfterUnknown, c.Change.AfterSensitive, nil); len(paths) > 0 {
+				newSecrets[c.Address] = newSecret{Created: action == planCreate, Paths: paths}
+			}
 		}
 	}
 	for name, raw := range doc.OutputChanges {
@@ -1377,29 +1434,38 @@ func (r *runHandle) maskPlan(data []byte) (newSecrets map[string]bool, err error
 	return newSecrets, nil
 }
 
-// bothTrue reports a place that two masks of the same value both mark.
-func bothTrue(a, b interface{}) bool {
+// bothTrue are the places below at that two masks of the same value both mark.
+func bothTrue(a, b interface{}, at []interface{}) [][]interface{} {
 	if x, ok := a.(bool); ok {
-		return x && hasTrue(b)
+		if y, ok := b.(bool); !x || ok && !y {
+			return nil
+		} else if ok {
+			return [][]interface{}{at}
+		}
+		a, b = b, a
 	}
-	if y, ok := b.(bool); ok {
-		return y && hasTrue(a)
-	}
+	var out [][]interface{}
 	switch x := a.(type) {
 	case map[string]interface{}:
 		y, _ := b.(map[string]interface{})
 		for key, child := range x {
-			if bothTrue(child, y[key]) {
-				return true
+			other := y[key]
+			if b == true {
+				other = true
 			}
+			out = append(out, bothTrue(child, other, slices.Concat(at, []interface{}{key}))...)
 		}
 	case []interface{}:
 		y, _ := b.([]interface{})
-		for i := range min(len(x), len(y)) {
-			if bothTrue(x[i], y[i]) {
-				return true
+		for i, child := range x {
+			var other interface{}
+			if b == true {
+				other = true
+			} else if i < len(y) {
+				other = y[i]
 			}
+			out = append(out, bothTrue(child, other, slices.Concat(at, []interface{}{i}))...)
 		}
 	}
-	return false
+	return out
 }

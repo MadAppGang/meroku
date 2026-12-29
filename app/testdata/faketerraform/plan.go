@@ -720,6 +720,9 @@ func (a *app) applyStep(s *state, st step) (bool, error) {
 			event("error", "apply_errored", fmt.Sprintf("%s: %s errored after 0s", c.Address, completeWords[st.action]), map[string]any{"hook": hook})
 		}
 		a.diagnostic(summary, a.rule.FailDetail, c.Address)
+		if a.rule.FailSaves != nil {
+			return false, s.put(c.Address, c.ProviderName, a.rule.FailSaves)
+		}
 		return false, nil
 	}
 

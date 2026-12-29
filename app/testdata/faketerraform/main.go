@@ -100,6 +100,8 @@ type rule struct {
 	FailAt      string `json:"fail_at"`
 	FailSummary string `json:"fail_summary"`
 	FailDetail  string `json:"fail_detail"`
+	// FailSaves are the values that the failed resource leaves in the state.
+	FailSaves map[string]any `json:"fail_saves"`
 	// ErroredState makes an apply unable to save its state: it leaves
 	// errored.tfstate in the working directory.
 	ErroredState bool `json:"errored_state"`

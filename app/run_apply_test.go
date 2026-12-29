@@ -15,6 +15,10 @@ import (
 	"testing"
 	"time"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+
 	"madappgang.com/meroku/filelock"
 )
 
@@ -231,6 +235,7 @@ func TestFailedApplyThatSavesAPart(t *testing.T) {
 		withheld  bool
 		says      []string // in the message
 		logs      []string
+		keeps     string // in the output for a person
 	}{
 		{name: "the one with the secret fails", resources: []map[string]any{bucket, database("shop")},
 			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": "it has " + quoted, "fail_detail": quoted},
@@ -256,6 +261,15 @@ func TestFailedApplyThatSavesAPart(t *testing.T) {
 			rule: map[string]any{"stdout": []string{eventLine(t, map[string]any{"type": "diagnostic", "diagnostic": map[string]any{
 				"severity": "error", "summary": "no resource has " + jobsNewPassword}})}, "fail_at": "aws_ecs_service.api", "fail_summary": denied},
 			code: codeTerraformFailed, says: []string{denied, "no resource has " + redactedMarker}},
+		{name: "the failed one is in the state without the secret", resources: []map[string]any{bucket, database("shop")},
+			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": "it has " + quoted, "fail_saves": map[string]any{"id": "db-1", "password": ""}},
+			code: codeTerraformFailed, withheld: true, logs: []string{"aws_db_instance.main: (left out)"}},
+		{name: "the failed one is in the state with the secret", resources: []map[string]any{bucket, database("shop")},
+			rule: map[string]any{"fail_at": "aws_db_instance.main", "fail_summary": "it has " + quoted, "fail_saves": map[string]any{"id": "db-1", "password": quoted}},
+			code: codeTerraformFailed, says: []string{"it has " + redactedMarker}},
+		{name: "stderr beside an error", resources: []map[string]any{bucket, service, database("shop")},
+			rule: map[string]any{"stderr": []string{"the provider said " + quoted}, "fail_at": "aws_ecs_service.api", "fail_summary": denied},
+			code: codeTerraformFailed, withheld: true, says: []string{denied}, keeps: "the provider said " + quoted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := newJobsProject(t, map[string]any{"resources": test.before})
@@ -287,6 +301,9 @@ func TestFailedApplyThatSavesAPart(t *testing.T) {
 			path := filepath.Join(".meroku", "unmasked", st.ID+".log")
 			if kept := runFileExists(p.root, path); test.code == codeTerraformFailed && (kept != test.withheld || strings.Contains(st.Error.Message, filepath.ToSlash(path)) != test.withheld) {
 				t.Errorf("the output is kept: %t, want %t: %s", kept, test.withheld, st.Error.Message)
+			}
+			if data, _ := os.ReadFile(filepath.Join(p.root, path)); !strings.Contains(string(data), test.keeps) {
+				t.Errorf("the kept output does not have %q:\n%s", test.keeps, data)
 			}
 		})
 	}
@@ -441,6 +458,49 @@ func TestPlanIsGivenBackWhenAWSRefusesTheFirstCreation(t *testing.T) {
 			fmt.Fprint(w, "{}")
 		}
 		p.deployed(plan)
+	}
+}
+
+// The SDK repeats a request whose answer was lost, and is then told that the
+// table is there. So such an answer is no proof that nothing was made.
+func TestPlanStaysUsedWhenAWSHasTheTableAlready(t *testing.T) {
+	p, plan := lockTableProject(t)
+	requests := 0
+	p.aws.create = func(w http.ResponseWriter, table string) {
+		if requests++; requests == 1 {
+			p.aws.tables = append(p.aws.tables, table)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"__type":"com.amazonaws.dynamodb.v20120810#ResourceInUseException","message":"Table already exists"}`)
+	}
+	st := p.deploy(plan)
+	if st.Status != runFailed || requests != 2 || !p.used(plan) || strings.Contains(st.Error.Message, "Nothing was changed") {
+		t.Errorf("%s after %d requests, used %t: %+v", st.Status, requests, p.used(plan), st.Error)
+	}
+}
+
+func TestRefusedByAWS(t *testing.T) {
+	for _, test := range []struct {
+		code   string
+		status int
+		want   bool
+	}{
+		{"AccessDenied", 403, true},
+		{"ValidationException", 400, true},
+		{"InternalError", 500, false},
+		{"ResourceInUseException", 400, false},
+		{"BucketAlreadyOwnedByYou", 409, false},
+		{"BucketAlreadyExists", 409, false},
+		{"OperationAborted", 409, false},
+		{"SomethingInProgress", 409, false},
+	} {
+		err := fmt.Errorf("creating it: %w", &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: test.status}}, Err: &smithy.GenericAPIError{Code: test.code}}})
+		if got := refusedByAWS(err); got != test.want {
+			t.Errorf("%s: %t", test.code, got)
+		}
 	}
 }
 

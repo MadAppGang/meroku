@@ -334,7 +334,13 @@ func checkDNSPreflight(ctx context.Context, e Env) (dnsPreflightResult, error) {
 	// that depends on the answer being true rather than merely cached.
 	notInParent := "" // the reason, when the parent zone has no record at all
 	if profile, ok := cachedParentProfile(res.ParentDomain); ok && res.ParentDomain != "" {
-		if parentZoneID, _, zErr := findHostedZoneByName(ctx, profile, res.ParentDomain); zErr == nil && parentZoneID != "" {
+		// The apply writes to the root zone with this id, and an account can have
+		// another zone of the same name.
+		parentZoneID, zErr := e.Domain.RootZoneID, error(nil)
+		if !applyDelegates {
+			parentZoneID, _, zErr = findHostedZoneByName(ctx, profile, res.ParentDomain)
+		}
+		if zErr == nil && parentZoneID != "" {
 			if check, cErr := verifyDelegationInParentZone(ctx, profile, parentZoneID, res.ZoneName, zoneNS); cErr == nil && !(check.Present && check.Matches) {
 				res.Reason = describeDelegationCheck(check, res.ZoneName, res.ParentDomain)
 				if check.Present || !applyDelegates {

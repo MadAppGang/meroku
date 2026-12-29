@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -150,6 +151,44 @@ func TestPreflightOfAZoneThatIsNotDelegatedYet(t *testing.T) {
 				t.Errorf("the reason does not say what happens: %s", describeDNSPreflight(res))
 			}
 		})
+	}
+}
+
+// The root zone itself says that it has no delegation. Another zone of the same
+// name in that account does not.
+func TestPreflightReadsTheRootZoneOfTheApply(t *testing.T) {
+	existingZone(t)
+	public := publicNSLookup
+	t.Cleanup(func() { publicNSLookup = public })
+	for _, readable := range []bool{true, false} {
+		t.Chdir(t.TempDir())
+		localAWS(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "hostedzonesbyname"):
+				fmt.Fprint(w, `<ListHostedZonesByNameResponse><HostedZones><HostedZone><Id>/hostedzone/ZOTHER</Id><Name>example.com.</Name></HostedZone></HostedZones></ListHostedZonesByNameResponse>`)
+			case strings.Contains(r.URL.Path, "/ZROOT/") && !readable:
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `<ErrorResponse><Error><Code>AccessDenied</Code><Message>not allowed</Message></Error></ErrorResponse>`)
+			case strings.HasSuffix(r.URL.Path, "/ZROOT"), strings.HasSuffix(r.URL.Path, "/ZOTHER"):
+				fmt.Fprint(w, `<GetHostedZoneResponse><DelegationSet><NameServers><NameServer>ns-1.example.net</NameServer></NameServers></DelegationSet></GetHostedZoneResponse>`)
+			default:
+				fmt.Fprint(w, `<ListResourceRecordSetsResponse><ResourceRecordSets></ResourceRecordSets><IsTruncated>false</IsTruncated></ListResourceRecordSetsResponse>`)
+			}
+		})
+		if err := saveDNSConfig(&DNSConfig{ParentZones: []ParentZoneRef{{Domain: "example.com", Profile: "example"}}}); err != nil {
+			t.Fatal(err)
+		}
+		readsState(t, stateWithDelegatedZone(zoneA.ID), nil)
+		fails := func(string) ([]string, error) { return nil, errors.New("no answer") }
+		delegationLookup, publicNSLookup = fails, fails
+		want := dnsPlanBlocked
+		if readable {
+			want = dnsPlanApplyCreates
+		}
+		e := Env{Env: "dev", AWSProfile: "example", Domain: domainOf(t, ", root_zone_id: ZROOT, root_account_id: \"000000000000\"")}
+		if res, err := checkDNSPreflight(t.Context(), e); err != nil || res.Plan != want {
+			t.Errorf("the root zone can be read: %t: %+v, %v", readable, res, err)
+		}
 	}
 }
 
