@@ -5,6 +5,9 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
 )
 
 // containerDefinitionsAttribute is the attribute of a task definition with its
@@ -65,6 +68,8 @@ func containersOf(rc ResourceChange) *planContainers {
 	if !okBefore || !okAfter {
 		return &planContainers{NotCompared: containersNotReadable}
 	}
+	fillPortMappings(before, rc.Change.Before["network_mode"])
+	fillPortMappings(after, rc.Change.After["network_mode"])
 	return &planContainers{Changes: compareContainers(before, after)}
 }
 
@@ -94,6 +99,31 @@ func readContainers(v interface{}) (map[string]map[string]interface{}, bool) {
 		out[name] = c
 	}
 	return out, true
+}
+
+// fillPortMappings writes the defaults of ECS into the port mappings, which the
+// state has and a configuration can leave out. In the bridge mode a host port
+// that is missing or 0 is a free port of the instance.
+func fillPortMappings(containers map[string]map[string]interface{}, networkMode interface{}) {
+	for _, c := range containers {
+		list, _ := c["portMappings"].([]interface{})
+		for _, entry := range list {
+			m, ok := entry.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if m["protocol"] == nil {
+				m["protocol"] = "tcp"
+			}
+			if m["containerPort"] == nil || m["hostPort"] != nil && m["hostPort"] != 0.0 {
+				continue
+			}
+			m["hostPort"] = 0.0
+			if networkMode == "awsvpc" || networkMode == "host" {
+				m["hostPort"] = m["containerPort"]
+			}
+		}
+	}
 }
 
 func compareContainers(before, after map[string]map[string]interface{}) []planContainerChange {
@@ -195,7 +225,19 @@ func entriesByName(v interface{}) map[string][]interface{} {
 	return out
 }
 
-// containers masks the names in c, in place.
+// containerSettings are the names of the settings of a container in ECS.
+var containerSettings = func() map[string]bool {
+	out := map[string]bool{}
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[types.ContainerDefinition]()) {
+		if f.IsExported() {
+			out[strings.ToLower(f.Name[:1])+f.Name[1:]] = true
+		}
+	}
+	return out
+}()
+
+// containers masks the names in c, in place. The name of a setting of ECS says
+// nothing about a secret that is the same word.
 func (m *textMask) containers(c *planContainers) {
 	if c == nil {
 		return
@@ -208,7 +250,11 @@ func (m *textMask) containers(c *planContainers) {
 	for i := range c.Changes {
 		change := &c.Changes[i]
 		change.Name = m.wholeValue(change.Name)
-		names(change.Fields)
+		for j, field := range change.Fields {
+			if !containerSettings[field] {
+				change.Fields[j] = m.wholeValue(field)
+			}
+		}
 		for _, n := range []*planNameChanges{change.Environment, change.Secrets} {
 			if n != nil {
 				names(n.Added)

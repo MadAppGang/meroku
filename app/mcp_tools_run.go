@@ -66,7 +66,8 @@ type planAttributeValues struct {
 	AfterUnknown bool        `json:"after_unknown,omitempty"`
 	// Containers are the containers that change, for container_definitions. The
 	// list is there, and empty, when none does. ContainersTotal counts them when
-	// the list is cut. ContainersNotCompared says why there is no list.
+	// the list is cut, also when not even the first one fits and the list is
+	// empty. ContainersNotCompared says why there is no list.
 	Containers            []planContainerChange `json:"containers,omitzero"`
 	ContainersTotal       int                   `json:"containers_total,omitempty"`
 	ContainersNotCompared string                `json:"containers_not_compared,omitempty"`
@@ -108,7 +109,7 @@ func runTools() ([]mcpTool, error) {
 			Title: "Show plan details",
 			Description: "Shows more of a finished plan: the next 200 changes from offset, or with address, the value of each changed attribute before and after. " +
 				"Secrets and environment variables are masked. For container_definitions, containers has what changes in each container: " +
-				"names of variables, secrets and settings, never values; containers_not_compared says why it is missing. Works after the plan was deployed too.",
+				"names of variables, secrets and settings, never values; containers_total is there when the list was cut, containers_not_compared when there is none. Works after the plan was deployed too.",
 			Input: schemaFields{
 				planID,
 				{Name: "address", Schema: &schemaNode{Type: "string", Description: "Address of one changed resource, as the plan shows it."}},

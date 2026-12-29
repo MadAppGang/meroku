@@ -203,6 +203,83 @@ func TestPlanShowSaysWhyContainersAreNotCompared(t *testing.T) {
 	}
 }
 
+func TestDefaultsOfPortMappingsAreNoChange(t *testing.T) {
+	mappings := func(list string) string { return `[{"name":"api","portMappings":[` + list + `]}]` }
+	const full = `{"containerPort":80,"hostPort":80,"protocol":"tcp"}`
+	for _, tt := range []struct {
+		name, mode, before, after string
+		changed                   bool
+	}{
+		{"none written", "awsvpc", full, `{"containerPort":80}`, false},
+		{"no protocol", "awsvpc", full, `{"containerPort":80,"hostPort":80}`, false},
+		{"no host port", "awsvpc", full, `{"containerPort":80,"protocol":"tcp"}`, false},
+		{"defaults only on the new side", "awsvpc", `{"containerPort":80,"hostPort":0,"protocol":null}`, full, false},
+		{"a free host port", "bridge", `{"containerPort":80,"hostPort":0,"protocol":"tcp"}`, `{"containerPort":80}`, false},
+		{"a fixed host port", "bridge", full, `{"containerPort":80,"hostPort":0,"protocol":"tcp"}`, true},
+		{"another protocol", "awsvpc", full, `{"containerPort":80,"protocol":"udp"}`, true},
+		{"another port", "awsvpc", full, `{"containerPort":81}`, true},
+		{"one more port", "awsvpc", full, full + `,{"containerPort":81}`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var rc ResourceChange
+			rc.Change.Before = map[string]interface{}{"network_mode": tt.mode, "container_definitions": mappings(tt.before)}
+			rc.Change.After = map[string]interface{}{"network_mode": tt.mode, "container_definitions": mappings(tt.after)}
+			c := containersOf(rc)
+			want := "[]"
+			if tt.changed {
+				want = `[{"name":"api","action":"changed","fields":["portMappings"]}]`
+			}
+			got, err := json.Marshal(c.Changes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// The name of a setting is shown also when a secret is the same word. Every
+// other name is masked.
+func TestNamesOfSettingsAreNotSecrets(t *testing.T) {
+	mask := newTextMask([]secretValue{{Name: "A", Value: "memory"}, {Name: "B", Value: "cpu"}, {Name: "C", Value: "healthCheck"}, {Name: "D", Value: "planted-field"}})
+	same := func() *planNameChanges {
+		return &planNameChanges{Added: []string{"memory"}, Removed: []string{"cpu"}, Changed: []string{"healthCheck"}}
+	}
+	c := &planContainers{Changes: []planContainerChange{{Name: "memory", Action: containerChanged, Environment: same(), Secrets: same(),
+		Fields: []string{"cpu", "healthCheck", "memory", "planted-field", "unknownToECS"}}}}
+	mask.containers(c)
+	got, err := json.Marshal(c.Changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const names = `{"added":["[REDACTED]"],"removed":["[REDACTED]"],"changed":["[REDACTED]"]}`
+	want := `[{"name":"[REDACTED]","action":"changed","environment":` + names + `,"secrets":` + names +
+		`,"fields":["cpu","healthCheck","memory","[REDACTED]","unknownToECS"]}]`
+	if string(got) != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A container that alone is over the limit is counted, so the empty list does
+// not say that nothing changes.
+func TestContainerOverTheLimitIsCounted(t *testing.T) {
+	var rc ResourceChange
+	rc.Address = taskAddress
+	rc.Change.After = map[string]interface{}{"container_definitions": `[{"name":"` + strings.Repeat("a", containerListChars) + `"}]`}
+	rc.Change.Changed = []string{"container_definitions"}
+	rc.Change.Containers = containersOf(rc)
+	values := valuesOfPlan(TerraformPlanVisual{ResourceChanges: []ResourceChange{rc}}, []planChangeDetail{{Address: taskAddress}})
+	text, err := json.Marshal(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(text), `"containers":[],"containers_total":1`) {
+		t.Errorf("answer: %.300s", text)
+	}
+}
+
 func TestLongListOfContainersIsCut(t *testing.T) {
 	var rc ResourceChange
 	rc.Address = taskAddress

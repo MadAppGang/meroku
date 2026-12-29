@@ -346,8 +346,10 @@ in `fields` the names of the other settings that changed. It has no values and n
 }
 ```
 
-Containers, variables and secrets are compared by name, so `containers` is empty when only their order differs. A list
-over 20,000 characters is cut, and `containers_total` counts all. When there is nothing to compare,
+Containers, variables and secrets are compared by name, and a default that ECS fills in, such as the protocol of a port
+mapping, is no change. So `containers` is empty, without `containers_total`, when only the order or such defaults
+differ. A list over 20,000 characters is cut, and `containers_total` counts all: `containers` that is empty beside
+`containers_total` means that not even the first container fits. When there is nothing to compare,
 `containers_not_compared` is there instead: `after_unknown` when only the apply knows the new value, `not_readable`
 when a side is not a JSON list of containers with a name each.
 
