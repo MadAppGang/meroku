@@ -242,12 +242,38 @@ func valuesOfPlan(plan TerraformPlanVisual, details []planChangeDetail) []planRe
 		v := planResourceValues{Address: d.Address, Attributes: []planAttributeValues{}}
 		for _, name := range change.Changed {
 			v.Attributes = append(v.Attributes, planAttributeValues{
-				Name: name, Before: change.Before[name], After: change.After[name], AfterUnknown: hasTrue(change.AfterUnknown[name]),
+				Name: name, Before: withRedactedMarker(change.Before[name]), After: withRedactedMarker(change.After[name]),
+				AfterUnknown: hasTrue(change.AfterUnknown[name]),
 			})
 		}
 		out = append(out, v)
 	}
 	return out
+}
+
+// withRedactedMarker is v with the marker of the plan screen replaced by the one
+// that a settings change refuses, so that no agent can save a masked value as
+// a setting.
+func withRedactedMarker(v interface{}) interface{} {
+	switch v := v.(type) {
+	case string:
+		if v == planSensitiveMarker {
+			return redactedMarker
+		}
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for key, value := range v {
+			out[key] = withRedactedMarker(value)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, value := range v {
+			out[i] = withRedactedMarker(value)
+		}
+		return out
+	}
+	return v
 }
 
 // addWarnings adds what generate would warn about, and the checks that could
