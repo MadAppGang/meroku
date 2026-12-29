@@ -97,3 +97,104 @@ test("Turning the load balancer off without an API Gateway says the API loses it
 		.toBe(false);
 	await expect(lost).toBeVisible();
 });
+
+test("Workflow examples roll out the newest version without the deploy function", async ({
+	page,
+	context,
+	app,
+	envYaml,
+}) => {
+	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+
+	const examples = [
+		{
+			node: "Backend service",
+			tab: "CI/CD",
+			copy: "Copy Workflow",
+			line: "            --task-definition myapp_service_dev \\\n",
+		},
+		{
+			node: "GitHub Actions",
+			tab: "Example",
+			copy: "Copy",
+			line: '            --task-definition "$ECS_SERVICE" \\\n',
+		},
+	];
+	const workflow = page.locator("pre").filter({ hasText: "runs-on:" });
+
+	const read = async (patch: Record<string, unknown>) => {
+		seedWithoutDependencies(envYaml, patch);
+		await app.open();
+		const texts: string[] = [];
+		for (const { node, tab, copy } of examples) {
+			await openPanel(page, app, node, tab);
+			await expect(workflow).toHaveCount(1);
+			const shown = (await workflow.textContent()) ?? "";
+			await page.getByRole("button", { name: copy, exact: true }).click();
+			await expect
+				.poll(() => page.evaluate<string>("navigator.clipboard.readText()"))
+				.toBe(shown);
+			texts.push(shown);
+		}
+		return texts;
+	};
+
+	const withFunction = await read({});
+	const without = await read({ remove_deploy_function: true });
+	for (const [i, { line }] of examples.entries()) {
+		expect(withFunction[i]).toContain("--force-new-deployment");
+		expect(withFunction[i]).not.toContain("--task-definition");
+		expect(without[i]).toContain(`${line}            --force-new-deployment`);
+		expect(without[i]).toContain("aws ecs wait services-stable");
+		expect(without[i].replace(line, "")).toBe(withFunction[i]);
+	}
+
+	// With images from another account the example only sends an event.
+	const crossAccount = {
+		ecr_strategy: "cross_account",
+		ecr_account_id: "000000000000",
+		ecr_account_region: "us-east-1",
+	};
+	for (const text of await read({
+		...crossAccount,
+		remove_deploy_function: false,
+	})) {
+		expect(text).toContain("aws events put-events");
+	}
+	seedWithoutDependencies(envYaml, {
+		...crossAccount,
+		remove_deploy_function: true,
+	});
+	await app.open();
+	for (const { node, tab, copy } of examples) {
+		await openPanel(page, app, node, tab);
+		await expect(page.getByText(/No workflow example is shown/)).toBeVisible();
+		await expect(
+			page.getByText(
+				"aws ecs update-service --cluster myapp_cluster_dev --service myapp_service_dev --task-definition myapp_service_dev",
+			),
+		).toBeVisible();
+		await expect(workflow).toHaveCount(0);
+		await expect(
+			page.getByRole("button", { name: copy, exact: true }),
+		).toHaveCount(0);
+	}
+});
+
+test("The DNS tab lists no API record when nothing serves the API", async ({
+	page,
+	app,
+	envYaml,
+}) => {
+	seedWithoutDependencies(envYaml, { alb: { remove_api_gateway: true } });
+	await app.open();
+	await openPanel(page, app, "Amazon Route 53", "DNS");
+	await expect(page.getByText("Hosted Zone Details")).toBeVisible();
+	await expect(
+		page.getByText(/API Gateway and the load balancer are both off/),
+	).toBeVisible();
+	await expect(page.getByText("Application Load Balancer (ALB)")).toHaveCount(
+		0,
+	);
+	await expect(page.getByText("API Gateway endpoint")).toHaveCount(0);
+});

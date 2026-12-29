@@ -4,6 +4,7 @@ import type { AccountInfo } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
 import {
 	apiDomainGatewayProblem,
+	apiDomainTexts,
 	autoDeployNote,
 	hasPublicAddress,
 	NO_PUBLIC_ADDRESS,
@@ -72,6 +73,7 @@ export function BackendServiceProperties({
 		config.workload?.backend_auto_deploy ?? config.auto_deploy ?? false;
 	const deployNote = autoDeployNote(config, autoDeploy);
 	const apiDomainProblem = apiDomainGatewayProblem(config);
+	const apiDomain = apiDomainTexts(config);
 
 	const circuitBreaker = config.workload?.backend_circuit_breaker;
 	const rollbackEnabled =
@@ -339,12 +341,9 @@ export function BackendServiceProperties({
 				<div className="flex items-center justify-between">
 					<div className="flex-1">
 						<Label htmlFor={`${uid}-create-api-domain-backend`}>
-							API Gateway Custom Domain
+							{apiDomain.label}
 						</Label>
-						<p className="text-xs text-gray-500 mt-1">
-							Create API Gateway custom domain and Route53 A record for backend
-							API
-						</p>
+						<p className="text-xs text-gray-500 mt-1">{apiDomain.detail}</p>
 					</div>
 					<Switch
 						id={`${uid}-create-api-domain-backend`}
@@ -382,7 +381,7 @@ export function BackendServiceProperties({
 							<p className="text-xs text-gray-500">
 								{config.domain?.domain_name ? (
 									<>
-										Subdomain prefix for API Gateway (creates{" "}
+										{apiDomain.prefixFor} (creates{" "}
 										<code className="text-blue-300">
 											{config.domain.api_domain_prefix || "api"}.
 											{(config.domain.add_env_domain_prefix ?? true)
@@ -393,7 +392,7 @@ export function BackendServiceProperties({
 										)
 									</>
 								) : (
-									"Subdomain prefix for API Gateway (configure domain in Route53 settings)"
+									`${apiDomain.prefixFor} (configure domain in Route53 settings)`
 								)}
 							</p>
 						</div>
@@ -410,12 +409,10 @@ export function BackendServiceProperties({
 							<Info className="w-4 h-4 text-green-400 mt-0.5 flex-shrink-0" />
 							<div className="flex-1">
 								<p className="text-xs text-gray-300">
-									<strong className="text-green-400">
-										API Gateway custom domain will be created
-									</strong>
+									<strong className="text-green-400">{apiDomain.on}</strong>
 								</p>
 								<p className="text-xs text-gray-500 mt-1">
-									Route53 A record will point to API Gateway for backend access
+									{apiDomain.onDetail}
 								</p>
 							</div>
 						</div>
@@ -426,12 +423,10 @@ export function BackendServiceProperties({
 							<Info className="w-4 h-4 text-yellow-400 mt-0.5 flex-shrink-0" />
 							<div className="flex-1">
 								<p className="text-xs text-gray-300">
-									<strong className="text-yellow-400">
-										API Gateway custom domain disabled
-									</strong>
+									<strong className="text-yellow-400">{apiDomain.off}</strong>
 								</p>
 								<p className="text-xs text-gray-500 mt-1">
-									Backend will use default AWS API Gateway domain
+									{apiDomain.offDetail}
 								</p>
 							</div>
 						</div>

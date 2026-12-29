@@ -25,7 +25,8 @@ state_file: <string>           # Required: Terraform state file name (default: "
 # Deploys
 auto_deploy: <boolean>         # Optional: may a new image or configuration redeploy a workload on its own (default false)
 remove_deploy_function: <boolean> # Optional: do not create the deploy function (default false). An apply then rolls
-                               # nothing out; the project's own pipeline must. See DEPLOY_FUNCTION.md
+                               # nothing out to a service that already runs; the project's own pipeline must.
+                               # See DEPLOY_FUNCTION.md
 
 # ===================================
 # ECR CONFIGURATION

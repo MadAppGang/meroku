@@ -4,8 +4,9 @@
 
 ### Added
 - `remove_deploy_function: true` leaves out the deploy function with its role, logs, event
-  rules and Go build. **An apply then rolls nothing out**; the project's own pipeline has to,
-  for example with `aws ecs update-service`. `meroku generate` refuses it together with
+  rules and Go build. **An apply then rolls nothing out to a service that already runs**; the
+  project's own pipeline has to, for example with `aws ecs update-service`. A service the apply
+  creates does start. `meroku generate` refuses it together with
   `auto_deploy: true`, `workload.slack_webhook` or `ecr_image_events: true`. Turning it on
   deletes the function and its logs. See `ai_docs/DEPLOY_FUNCTION.md`.
 - The configuration warning `api_no_public_address`, for an environment with neither an API

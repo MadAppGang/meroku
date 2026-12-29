@@ -5,6 +5,8 @@ import {
 	deployFunctionCreated,
 	EVENT_WITHOUT_DEPLOY_FUNCTION,
 	removeDeployFunctionProblems,
+	rolloutCommand,
+	taskDefinitionLine,
 } from "../utils/optionalParts";
 import { Card } from "./ui/card";
 import { Label } from "./ui/label";
@@ -188,7 +190,7 @@ jobs:
           echo "Deploying ${serviceName} with image: ${customImageUri}"
           aws ecs update-service \\
             --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\
+            --service ${ecsServiceName} \\${taskDefinitionLine(config, ecsServiceName)}
             --force-new-deployment \\
             --region ${region}
 
@@ -321,7 +323,7 @@ jobs:
           echo "Deploying ${serviceName} to ECS..."
           aws ecs update-service \\
             --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\
+            --service ${ecsServiceName} \\${taskDefinitionLine(config, ecsServiceName)}
             --force-new-deployment \\
             --region ${region}
 
@@ -386,10 +388,7 @@ jobs:
 						</p>
 						<NoteDetail>
 							To roll out the newest version, run{" "}
-							<NoteCode>
-								aws ecs update-service --cluster {project}_cluster_{env}{" "}
-								--service {ecsServiceName} --task-definition {ecsServiceName}
-							</NoteCode>
+							<NoteCode>{rolloutCommand(config, ecsServiceName)}</NoteCode>
 						</NoteDetail>
 					</StatusNote>
 				)}
@@ -431,39 +430,41 @@ jobs:
 			</div>
 
 			{/* Workflow File */}
-			<div>
-				<div className="flex items-center justify-between mb-3">
-					<h3 className="text-sm font-semibold text-slate-200">
-						Workflow File
-					</h3>
-					<button
-						type="button"
-						onClick={handleCopy}
-						className="flex items-center gap-2 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded-lg text-sm text-slate-200 transition-colors"
-					>
-						{copied ? (
-							<>
-								<Check className="w-4 h-4 text-green-400" />
-								Copied!
-							</>
-						) : (
-							<>
-								<Copy className="w-4 h-4" />
-								Copy Workflow
-							</>
-						)}
-					</button>
-				</div>
-
-				<div className="bg-slate-900 border border-slate-700 rounded-lg p-4 overflow-x-auto">
-					<div className="text-xs text-slate-500 mb-2 font-mono">
-						.github/workflows/{serviceName}-{env}.yml
+			{(functionCreated || !isCrossAccountECR) && (
+				<div>
+					<div className="flex items-center justify-between mb-3">
+						<h3 className="text-sm font-semibold text-slate-200">
+							Workflow File
+						</h3>
+						<button
+							type="button"
+							onClick={handleCopy}
+							className="flex items-center gap-2 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded-lg text-sm text-slate-200 transition-colors"
+						>
+							{copied ? (
+								<>
+									<Check className="w-4 h-4 text-green-400" />
+									Copied!
+								</>
+							) : (
+								<>
+									<Copy className="w-4 h-4" />
+									Copy Workflow
+								</>
+							)}
+						</button>
 					</div>
-					<pre className="text-sm text-slate-300 font-mono whitespace-pre">
-						{workflow}
-					</pre>
+
+					<div className="bg-slate-900 border border-slate-700 rounded-lg p-4 overflow-x-auto">
+						<div className="text-xs text-slate-500 mb-2 font-mono">
+							.github/workflows/{serviceName}-{env}.yml
+						</div>
+						<pre className="text-sm text-slate-300 font-mono whitespace-pre">
+							{workflow}
+						</pre>
+					</div>
 				</div>
-			</div>
+			)}
 
 			{/* Additional Resources */}
 			{isCrossAccountECR && functionCreated && (

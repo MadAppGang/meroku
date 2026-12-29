@@ -1,9 +1,12 @@
 # Removing the deploy function
 
-**With `remove_deploy_function: true` an apply rolls nothing out.** ECS services ignore a
-new task definition in Terraform. The deploy function is what rolls it out. Without the
-function an apply registers the new revision, and the running service keeps the old one,
-with its old image, variables and secrets. The project's own pipeline has to roll it out.
+**With `remove_deploy_function: true` an apply rolls nothing out to a service that already
+runs.** ECS services ignore a new task definition in Terraform. The deploy function is what
+rolls it out. Without the function an apply registers the new revision, and the running
+service keeps the old one, with its old image, variables and secrets. The project's own
+pipeline has to roll it out.
+
+A service that the apply creates does start, with its configured number of tasks.
 
 ```yaml
 remove_deploy_function: true   # default false
@@ -33,6 +36,9 @@ Forwarding this registry's image pushes to other environments
 
 Selecting another environment's registry in the web UI leaves out `ecr_image_events` here and
 `forward_image_events` there while this key is on, because nothing would read the events.
+Only new flags are left out. A `forward_image_events: true` that is already in the other
+environment's YAML stays: remove it there by hand, unless another environment in the same
+account and region still needs it.
 
 ## What generate refuses
 

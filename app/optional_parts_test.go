@@ -89,6 +89,7 @@ domain: {enabled: true, domain_name: example.com, api_domain_prefix: api}
 		{"SNS webhook with ALB", "true", "extensions: {sns_topics: [{name: invoices, webhooks: [{path: /hook}]}]}\n", []string{"invoices"}},
 		{"SNS webhook without ALB", "false", "extensions: {sns_topics: [{name: invoices, webhooks: [{path: /hook}]}]}\n", []string{"invoices"}},
 		{"API prefix without ALB", "false", "domain: {enabled: true, domain_name: example.com, api_domain_prefix: api}\n", []string{"api_domain_prefix"}},
+		{"quoted ALB switch", "'false'", "domain: {enabled: false}\n", []string{"alb.enabled", "without quotes"}},
 		{"all conflicts are reported", "false", conflicts, []string{"legacy-ui", "public-ui", "default-ui", "invoices", "api_domain_prefix"}},
 	} {
 		t.Run(""+tc.name, func(t *testing.T) {

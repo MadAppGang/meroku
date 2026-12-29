@@ -200,7 +200,7 @@ var environmentRules = map[string]fieldRule{
 
 	"is_prod":                text("Marks the production environment, which holds the root domain and accepts production deploys from CI."),
 	"auto_deploy":            text("Lets a new image or configuration redeploy a workload on its own. Default false; a workload's own auto_deploy wins."),
-	"remove_deploy_function": text("Leaves out the deploy function. An apply then rolls nothing out; the project's own pipeline must. Refused while auto_deploy, slack_webhook or ecr_image_events is set."),
+	"remove_deploy_function": text("Leaves out the deploy function. An apply then rolls nothing out to a service that already runs; the project's own pipeline must. Refused while auto_deploy, slack_webhook or ecr_image_events is set."),
 	"aws_profile":            text("Name of the profile in the AWS configuration that meroku uses for this environment."),
 	"ecr_strategy":           oneOf("Where images live: local repositories in this account, or cross_account to pull from another one. Default local.", ecrStrategies),
 	"ecr_account_id":         {Description: "Account that holds the image repositories when ecr_strategy is cross_account. 12 digits in quotes.", Pattern: "^([0-9]{12})?$"},

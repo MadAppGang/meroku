@@ -43,6 +43,8 @@ import type { ChangeOnServer } from "../utils/environmentFile";
 import {
 	deployFunctionCreated,
 	EVENT_WITHOUT_DEPLOY_FUNCTION,
+	rolloutCommand,
+	taskDefinitionLine,
 } from "../utils/optionalParts";
 import {
 	type ConfigUpdate,
@@ -125,7 +127,7 @@ import { TaskEventsTab } from "./TaskEventsTab";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
-import { StatusNote } from "./ui/status-note";
+import { NoteCode, NoteDetail, StatusNote } from "./ui/status-note";
 import { Switch } from "./ui/switch";
 import { ValkeyNodeProperties } from "./ValkeyNodeProperties";
 import { VaultsProperties } from "./VaultsProperties";
@@ -191,6 +193,10 @@ export function Sidebar({
 				updateWorkloadEvents(current, workload, update),
 			);
 	};
+	// The cross-account workflow example only sends an event, and without the
+	// deploy function nothing receives it.
+	const eventReachesNothing =
+		config?.ecr_strategy === "cross_account" && !deployFunctionCreated(config);
 	const uid = useId();
 	const [activeTab, setActiveTab] = useState("settings");
 	const [showLeftScroll, setShowLeftScroll] = useState(false);
@@ -880,31 +886,39 @@ export function Sidebar({
 						<h3 className="font-medium text-white mb-4">
 							GitHub Actions Workflow Example
 						</h3>
-						{config?.ecr_strategy === "cross_account" &&
-							!deployFunctionCreated(config) && (
-								<StatusNote tone="warning">
-									<p>{EVENT_WITHOUT_DEPLOY_FUNCTION}</p>
-								</StatusNote>
-							)}
-						<div className="bg-gray-800 rounded-lg p-4">
-							<div className="flex items-center justify-between mb-3">
-								<span className="text-sm text-gray-400 font-mono">
-									.github/workflows/deploy.yml
-								</span>
-								<Button
-									size="sm"
-									variant="ghost"
-									className="text-xs"
-									onClick={() => {
-										const accountId =
-											accountInfo?.accountId ||
-											config?.account_id ||
-											"123456789012";
+						{config && eventReachesNothing ? (
+							<StatusNote tone="warning">
+								<p>{EVENT_WITHOUT_DEPLOY_FUNCTION}</p>
+								<NoteDetail>
+									To roll out the newest version, run{" "}
+									<NoteCode>
+										{rolloutCommand(
+											config,
+											`${config.project}_service_${config.env}`,
+										)}
+									</NoteCode>
+								</NoteDetail>
+							</StatusNote>
+						) : (
+							<div className="bg-gray-800 rounded-lg p-4">
+								<div className="flex items-center justify-between mb-3">
+									<span className="text-sm text-gray-400 font-mono">
+										.github/workflows/deploy.yml
+									</span>
+									<Button
+										size="sm"
+										variant="ghost"
+										className="text-xs"
+										onClick={() => {
+											const accountId =
+												accountInfo?.accountId ||
+												config?.account_id ||
+												"123456789012";
 
-										// Generate different workflow based on ECR strategy
-										const scriptContent =
-											config?.ecr_strategy === "cross_account"
-												? `name: Deploy to AWS (${config?.env || "dev"})
+											// Generate different workflow based on ECR strategy
+											const scriptContent =
+												config?.ecr_strategy === "cross_account"
+													? `name: Deploy to AWS (${config?.env || "dev"})
 
 on:
   workflow_dispatch: # Manual triggering enabled
@@ -931,7 +945,7 @@ jobs:
       - name: Trigger deployment via EventBridge
         run: |
           aws events put-events --entries 'Source=action.${config?.env || "dev"},DetailType=DEPLOY,Detail="{\\"service\\":\\"backend\\",\\"project\\":\\"${config?.project || "project"}\\"}",EventBusName=default'`
-												: `name: Deploy to AWS (${config?.env || "dev"})
+													: `name: Deploy to AWS (${config?.env || "dev"})
 
 on:
   push:
@@ -993,27 +1007,27 @@ jobs:
         run: |
           aws ecs update-service \\
             --cluster "$ECS_CLUSTER" \\
-            --service "$ECS_SERVICE" \\
+            --service "$ECS_SERVICE" \\${taskDefinitionLine(config, '"$ECS_SERVICE"')}
             --force-new-deployment \\
             --region "$AWS_REGION"
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"`;
 
-										navigator.clipboard.writeText(scriptContent);
-									}}
-								>
-									Copy
-								</Button>
-							</div>
-							<pre className="text-xs text-gray-300 overflow-x-auto">
-								{(() => {
-									const accountId =
-										accountInfo?.accountId ||
-										config?.account_id ||
-										"123456789012";
+											navigator.clipboard.writeText(scriptContent);
+										}}
+									>
+										Copy
+									</Button>
+								</div>
+								<pre className="text-xs text-gray-300 overflow-x-auto">
+									{(() => {
+										const accountId =
+											accountInfo?.accountId ||
+											config?.account_id ||
+											"123456789012";
 
-									// Generate different workflow based on ECR strategy
-									if (config?.ecr_strategy === "cross_account") {
-										return `name: Deploy to AWS (${config?.env || "dev"})
+										// Generate different workflow based on ECR strategy
+										if (config?.ecr_strategy === "cross_account") {
+											return `name: Deploy to AWS (${config?.env || "dev"})
 
 on:
   workflow_dispatch: # Manual triggering enabled
@@ -1040,9 +1054,9 @@ jobs:
       - name: Trigger deployment via EventBridge
         run: |
           aws events put-events --entries 'Source=action.${config?.env || "dev"},DetailType=DEPLOY,Detail="{\\"service\\":\\"backend\\",\\"project\\":\\"${config?.project || "project"}\\"}",EventBusName=default'`;
-									}
+										}
 
-									return `name: Deploy to AWS (${config?.env || "dev"})
+										return `name: Deploy to AWS (${config?.env || "dev"})
 
 on:
   push:
@@ -1104,13 +1118,14 @@ jobs:
         run: |
           aws ecs update-service \\
             --cluster "$ECS_CLUSTER" \\
-            --service "$ECS_SERVICE" \\
+            --service "$ECS_SERVICE" \\${taskDefinitionLine(config, '"$ECS_SERVICE"')}
             --force-new-deployment \\
             --region "$AWS_REGION"
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"`;
-								})()}
-							</pre>
-						</div>
+									})()}
+								</pre>
+							</div>
+						)}
 
 						{(() => {
 							const accountId =
@@ -1194,40 +1209,46 @@ jobs:
 									</ul>
 								</div>
 
-								<div className="bg-blue-900/20 border border-blue-700 rounded-lg p-3">
-									<h4 className="text-sm font-medium text-blue-400 mb-2">
-										Workflow Features
-									</h4>
-									<ul className="text-xs text-gray-400 space-y-1">
-										<li>
-											✓ <span className="text-blue-300">Manual deployment</span>{" "}
-											- Trigger via workflow_dispatch
-										</li>
-										<li>
-											✓{" "}
-											<span className="text-blue-300">
-												EventBridge integration
-											</span>{" "}
-											- Event-driven deployments
-										</li>
-										<li>
-											✓ <span className="text-blue-300">Cross-account ECR</span>{" "}
-											- Uses images from source account
-										</li>
-										<li>
-											✓{" "}
-											<span className="text-blue-300">OIDC authentication</span>{" "}
-											- Passwordless AWS access
-										</li>
-										<li>
-											✓{" "}
-											<span className="text-blue-300">
-												Lightweight deployment
-											</span>{" "}
-											- No build or push steps
-										</li>
-									</ul>
-								</div>
+								{!eventReachesNothing && (
+									<div className="bg-blue-900/20 border border-blue-700 rounded-lg p-3">
+										<h4 className="text-sm font-medium text-blue-400 mb-2">
+											Workflow Features
+										</h4>
+										<ul className="text-xs text-gray-400 space-y-1">
+											<li>
+												✓{" "}
+												<span className="text-blue-300">Manual deployment</span>{" "}
+												- Trigger via workflow_dispatch
+											</li>
+											<li>
+												✓{" "}
+												<span className="text-blue-300">
+													EventBridge integration
+												</span>{" "}
+												- Event-driven deployments
+											</li>
+											<li>
+												✓{" "}
+												<span className="text-blue-300">Cross-account ECR</span>{" "}
+												- Uses images from source account
+											</li>
+											<li>
+												✓{" "}
+												<span className="text-blue-300">
+													OIDC authentication
+												</span>{" "}
+												- Passwordless AWS access
+											</li>
+											<li>
+												✓{" "}
+												<span className="text-blue-300">
+													Lightweight deployment
+												</span>{" "}
+												- No build or push steps
+											</li>
+										</ul>
+									</div>
+								)}
 
 								<div className="bg-gray-800 rounded-lg p-3">
 									<h4 className="text-sm font-medium text-gray-300 mb-2">
@@ -1241,10 +1262,12 @@ jobs:
 										<li>
 											• Images are built and pushed in the source environment
 										</li>
-										<li>
-											• Deployment is triggered manually or via EventBridge
-											events
-										</li>
+										{!eventReachesNothing && (
+											<li>
+												• Deployment is triggered manually or via EventBridge
+												events
+											</li>
+										)}
 										<li>
 											• Ensure cross-account ECR trust policies are deployed in
 											source account

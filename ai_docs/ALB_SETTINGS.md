@@ -137,7 +137,8 @@ resource "aws_apigatewayv2_stage" "own" {
 | ALB off, `domain.enabled: true` and `domain.api_domain_prefix` is set | The prefix makes meroku create the API's address, and nothing answers there | Remove `api_domain_prefix`, or turn the ALB on |
 | ALB off, and an `amplify_apps[].custom_rules` entry has `workload` | The rule proxies to the API's public address | Set `target` to the URL of the project's own gateway, or turn the ALB on |
 
-A value that is not `true` or `false` is refused too.
+A value that is not `true` or `false` is refused too. With `remove_api_gateway: true` the same
+holds for `alb.enabled`, for example a quoted `"false"`.
 
 Disabled services (`enabled: false`) are not checked. The rules live in
 `app/alb_settings.go` (`validateALBSettingsConfigMap`) and, for the Amplify rules,
@@ -156,8 +157,14 @@ With the gateway removed:
 - so are the env outputs built from them, and `api_gateway_id` in the bridge passed to
   custom modules (`app/deploy.go`).
 
-Anything that used the execute-api URL or the API id must be moved to `api_domain`
-first: an external client, a custom module, or a webhook configured outside meroku.
+Anything that used the execute-api URL must be moved first: an external client, a custom
+module, or a webhook configured outside meroku.
+
+- **ALB on:** move it to `api_domain`, which the load balancer serves.
+- **ALB off:** meroku serves no name. Move it to the project's own gateway.
+
+In both cases, Terraform code that needs an API id has to use an API of the project's own. A
+domain name does not replace an id.
 
 ### It is destructive and not cleanly reversible
 
@@ -169,7 +176,11 @@ old URL does not come back.
 
 ## The api_domain record during the switch
 
-`api_domain` is served by one Route 53 record, `aws_route53_record.backend` in
+This section is about a switch between API Gateway and the load balancer, where one of
+them serves `api_domain` before and after. With the ALB on that needs `domain.enabled`,
+with API Gateway also `domain.api_domain_prefix`.
+
+`api_domain` is then served by one Route 53 record, `aws_route53_record.backend` in
 `modules/workloads/domain.tf`, in both ingress modes. Only its alias target differs:
 API Gateway's custom domain with the ALB off, the ALB with it on. Flipping
 `alb.enabled` is therefore one in-place UPSERT of that record, and the name keeps
@@ -183,6 +194,10 @@ During the switch from API Gateway to the ALB, Terraform may delete the API Gate
 custom domain before it updates the record. For those seconds the record still
 exists but points at a domain that no longer answers. This is a short window of
 errors, not a name that fails to resolve.
+
+With `remove_api_gateway: true`, turning the ALB off deletes the record instead, because
+nothing is left to serve the name. Move clients to the project's own gateway before that
+deploy.
 
 ## Address changes and `moved` blocks
 

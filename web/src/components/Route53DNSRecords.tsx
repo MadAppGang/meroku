@@ -1,6 +1,11 @@
 import { AlertCircle, Globe, Mail, Server } from "lucide-react";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
-import { gatewayCreated } from "../utils/optionalParts";
+import {
+	gatewayCreated,
+	hasPublicAddress,
+	loadBalancerCreated,
+	NO_PUBLIC_ADDRESS,
+} from "../utils/optionalParts";
 import { DNSDelegationStatus } from "./DNSDelegationStatus";
 import {
 	Card,
@@ -9,6 +14,7 @@ import {
 	CardHeader,
 	CardTitle,
 } from "./ui/card";
+import { StatusNote } from "./ui/status-note";
 
 interface Route53DNSRecordsProps {
 	config: YamlInfrastructureConfig;
@@ -38,7 +44,7 @@ export function Route53DNSRecords({ config }: Route53DNSRecordsProps) {
 		addPrefix && !config.is_prod ? `${config.env}.${domainName}` : domainName;
 
 	// Check which services are enabled
-	const isALBEnabled = config.alb?.enabled !== false; // ALB is enabled by default
+	const isALBEnabled = loadBalancerCreated(config);
 	const isAPIGatewayEnabled = gatewayCreated(config);
 	const isSESEnabled = config.ses?.enabled === true;
 	const sesDomain = config.ses?.domain_name || `mail.${domainName}`;
@@ -109,6 +115,11 @@ export function Route53DNSRecords({ config }: Route53DNSRecordsProps) {
 					</CardDescription>
 				</CardHeader>
 				<CardContent className="space-y-4">
+					{!hasPublicAddress(config) && (
+						<StatusNote tone="warning">
+							<p>{NO_PUBLIC_ADDRESS}</p>
+						</StatusNote>
+					)}
 					{dnsRecords.map((record) => {
 						const Icon = record.icon;
 						return (

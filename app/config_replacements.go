@@ -103,7 +103,7 @@ var replacementRules = []replacementRule{
 		Text: "The environment's own image repositories are deleted together with their images."},
 
 	{Path: "remove_deploy_function", When: Changed, Effect: Deletes, Default: "false", Loses: "the deploy function's logs", If: turnedOn,
-		Text: "The deploy function, its role and its event rules are deleted. From then on an apply registers a new version of a service but rolls nothing out; the project's own pipeline has to."},
+		Text: "The deploy function, its role and its event rules are deleted. From then on an apply registers a new version of a service but does not roll it out to one that already runs; the project's own pipeline has to."},
 	{Path: "alb.remove_api_gateway", When: Changed, Effect: Deletes, Default: "false", BlockOptional: true, CountsWhenOff: true, Loses: "the gateway's address and its access logs", If: turnedOn,
 		Text: "The API Gateway is deleted. When the setting is turned off again, the new gateway has another address."},
 	{Path: "alb.enabled", When: Removed, Effect: Deletes, Loses: "the API's public address",

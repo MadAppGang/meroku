@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
 import {
+	apiDomainTexts,
 	gatewayCreated,
 	hasPublicAddress,
+	loadBalancerCreated,
 	removeDeployFunctionProblems,
 	removeGatewayProblems,
+	taskDefinitionLine,
 } from "./optionalParts";
 
 function config(patch: Record<string, unknown>): YamlInfrastructureConfig {
@@ -202,3 +205,54 @@ for (const [name, patch, mentions] of [
 		}
 	});
 }
+
+for (const [name, patch, expected] of [
+	["no ALB section", {}, false],
+	["ALB key omitted", { alb: { remove_api_gateway: true } }, false],
+	["ALB off", { alb: { enabled: false } }, false],
+	["ALB on", { alb: { enabled: true } }, true],
+] as const) {
+	test(`${name}: reports whether the load balancer is created`, () => {
+		expect(loadBalancerCreated(config(patch))).toBe(expected);
+	});
+}
+
+test("the API address texts name the load balancer when it is the only way in", () => {
+	const texts = Object.values(
+		apiDomainTexts(
+			config({ alb: { enabled: true, remove_api_gateway: true } }),
+		),
+	).join("\n");
+	expect(texts).toMatch(/load balancer/i);
+	expect(texts).not.toMatch(/gateway/i);
+});
+
+for (const [name, patch] of [
+	["default", {}],
+	["ALB on, gateway kept", { alb: { enabled: true } }],
+	["both off", { alb: { remove_api_gateway: true } }],
+] as const) {
+	test(`${name}: the API address texts stay about API Gateway`, () => {
+		expect(apiDomainTexts(config(patch))).toEqual({
+			label: "API Gateway Custom Domain",
+			detail:
+				"Create API Gateway custom domain and Route53 A record for backend API",
+			prefixFor: "Subdomain prefix for API Gateway",
+			on: "API Gateway custom domain will be created",
+			onDetail: "Route53 A record will point to API Gateway for backend access",
+			off: "API Gateway custom domain disabled",
+			offDetail: "Backend will use default AWS API Gateway domain",
+		});
+	});
+}
+
+test("a workflow names the task definition only without the deploy function", () => {
+	const name = "example_service_dev";
+	expect(taskDefinitionLine(config({}), name)).toBe("");
+	expect(
+		taskDefinitionLine(config({ remove_deploy_function: false }), name),
+	).toBe("");
+	expect(
+		taskDefinitionLine(config({ remove_deploy_function: true }), name),
+	).toBe("\n            --task-definition example_service_dev \\");
+});

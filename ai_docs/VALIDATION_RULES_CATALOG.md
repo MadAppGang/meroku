@@ -675,6 +675,7 @@ off; the module ignores them there.
 #### Cross-field: remove_api_gateway
 ```
 IF alb.remove_api_gateway == true THEN:
+  ✓ alb.enabled: MUST be true or false when set (a quoted "false" is refused)
   ✓ services[] (enabled ones): none may have network_access: full_open
   ✓ extensions.sns_topics[]: none may have webhooks
 

@@ -378,10 +378,12 @@ With `remove_deploy_function: true` none of this exists: no function, role, log
 group, event rules or `aws_lambda_invocation`, and no build, so `terraform apply`
 does not need Go.
 
-**Nothing rolls out an ECS service then.** The services ignore `task_definition`
-in Terraform, so an apply registers a new task definition and the service keeps
-running the old one. Pushing an image or changing an SSM parameter does nothing
-either. The project's own pipeline has to deploy, for example:
+**Nothing rolls out a new version to a service that already runs then.** The
+services ignore `task_definition` in Terraform, so an apply registers a new task
+definition and the service keeps running the old one. Only a service that the
+apply creates starts with the task definition of that apply. Pushing an image or
+changing an SSM parameter does nothing either. The project's own pipeline has to
+deploy, for example:
 
 ```
 aws ecs update-service --cluster <project>_cluster_<env> \

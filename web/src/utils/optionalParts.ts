@@ -6,16 +6,49 @@ export const NO_PUBLIC_ADDRESS =
 	"The API has no public address from meroku, because API Gateway and the load balancer are both off.";
 
 export const EVENT_WITHOUT_DEPLOY_FUNCTION =
-	"The workflow example below sends an event that nothing receives while the deploy function is off, so it deploys nothing.";
+	"No workflow example is shown: with images from another account it only sends an event, and nothing receives that event while the deploy function is off.";
 
 /** Whether meroku creates the API Gateway. Only an explicit removal stops it. */
 export function gatewayCreated(config: YamlInfrastructureConfig): boolean {
 	return config.alb?.remove_api_gateway !== true;
 }
 
+/** Whether meroku creates the load balancer. An absent key means off. */
+export function loadBalancerCreated(config: YamlInfrastructureConfig): boolean {
+	return config.alb?.enabled === true;
+}
+
 /** Whether anything meroku creates answers the API from the internet. */
 export function hasPublicAddress(config: YamlInfrastructureConfig): boolean {
-	return config.alb?.enabled === true || gatewayCreated(config);
+	return loadBalancerCreated(config) || gatewayCreated(config);
+}
+
+/** What the backend panel says about the API's address. */
+export function apiDomainTexts(config: YamlInfrastructureConfig) {
+	if (loadBalancerCreated(config) && !gatewayCreated(config)) {
+		return {
+			label: "Load Balancer Domain Prefix",
+			detail:
+				"Serve the backend API from the load balancer on its own subdomain",
+			prefixFor: "Subdomain prefix for the load balancer",
+			on: "The load balancer will answer on the API subdomain",
+			onDetail:
+				"Route53 A record will point to the load balancer for backend access",
+			off: "No subdomain for the API",
+			offDetail:
+				"Backend will use the load balancer on the environment's own domain",
+		};
+	}
+	return {
+		label: "API Gateway Custom Domain",
+		detail:
+			"Create API Gateway custom domain and Route53 A record for backend API",
+		prefixFor: "Subdomain prefix for API Gateway",
+		on: "API Gateway custom domain will be created",
+		onDetail: "Route53 A record will point to API Gateway for backend access",
+		off: "API Gateway custom domain disabled",
+		offDetail: "Backend will use default AWS API Gateway domain",
+	};
 }
 
 /** Whether meroku creates the function that rolls out new versions. */
@@ -23,6 +56,27 @@ export function deployFunctionCreated(
 	config: YamlInfrastructureConfig,
 ): boolean {
 	return config.remove_deploy_function !== true;
+}
+
+/**
+ * The line a workflow's `aws ecs update-service` needs to roll out the newest
+ * registered version. Empty while the deploy function does that. A task
+ * definition has the same name as its service.
+ */
+export function taskDefinitionLine(
+	config: YamlInfrastructureConfig | undefined,
+	service: string,
+): string {
+	if (!config || deployFunctionCreated(config)) return "";
+	return `\n            --task-definition ${service} \\`;
+}
+
+/** The command that rolls out the newest registered version of a service. */
+export function rolloutCommand(
+	config: YamlInfrastructureConfig,
+	service: string,
+): string {
+	return `aws ecs update-service --cluster ${config.project}_cluster_${config.env} --service ${service} --task-definition ${service}`;
 }
 
 /** Why a service cannot do without API Gateway, or null when it can. */

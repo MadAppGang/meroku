@@ -63,9 +63,16 @@ func validateALBSettingsConfigMap(envMap map[string]interface{}) error {
 
 	if raw, present := alb["remove_api_gateway"]; present && raw != nil {
 		remove, isBool := raw.(bool)
+		enabled := alb["enabled"]
+		_, enabledIsBool := enabled.(bool)
 		if !isBool {
 			problems = append(problems, fmt.Sprintf(
 				"alb: remove_api_gateway is %v; it must be true or false", raw))
+		} else if remove && enabled != nil && !enabledIsBool {
+			// The template renders any non-empty string as on, "false" too, so
+			// whether the ALB takes over is not known.
+			problems = append(problems, fmt.Sprintf(
+				"alb.enabled is %q; with alb.remove_api_gateway on it must be true or false, without quotes", fmt.Sprint(enabled)))
 		} else if remove {
 			problems = append(problems, removeAPIGatewayProblems(envMap)...)
 			if apiHasNoIngress(envMap) {

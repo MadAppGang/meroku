@@ -344,7 +344,7 @@ variable "auto_deploy" {
 }
 
 variable "remove_deploy_function" {
-  description = "Do not create the CI/CD Lambda, its role, log group, event rules or build. An apply then registers new task definitions but does not roll them out."
+  description = "Do not create the CI/CD Lambda, its role, log group, event rules or build. An apply then registers new task definitions but does not roll them out to services that already run."
   type        = bool
   default     = false
   nullable    = false
