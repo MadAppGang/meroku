@@ -45,6 +45,22 @@ export interface ConfigSaveOptions {
 	mode?: "raw";
 }
 
+/** A comment of the YAML that went with what a save removed. */
+export interface LostComment {
+	path: string;
+	line?: number;
+	/** The comment. What may be a secret in it is masked. */
+	text: string;
+}
+
+export interface ConfigSaveResult {
+	/** The digest of the file after the save. */
+	digest: string;
+	/** The copy of the file as it was before, when the save made one. */
+	backup?: string;
+	lost_comments?: LostComment[];
+}
+
 export interface AccountInfo {
 	profile: string;
 	accountId: string;
@@ -1100,12 +1116,12 @@ export const infrastructureApi = {
 		return response.json();
 	},
 
-	/** Saves the text of an environment's YAML and returns its new digest. */
+	/** Saves the text of an environment's YAML. A refused save throws the server's message. */
 	async updateEnvironmentConfig(
 		name: string,
 		content: string,
 		{ digest, mode }: ConfigSaveOptions = {},
-	): Promise<string> {
+	): Promise<ConfigSaveResult> {
 		const response = await fetchWithTokenRetry(
 			`${API_BASE_URL}/api/environment/update?name=${encodeURIComponent(name)}`,
 			{
@@ -1117,15 +1133,17 @@ export const infrastructureApi = {
 			},
 		);
 		if (!response.ok) {
-			const error: ErrorResponse = await response.json();
+			// Not every refusal is JSON: a proxy or the access check answers text.
+			const error: Partial<ErrorResponse> = await response
+				.json()
+				.catch(() => ({}));
 			const message = error.error || "Failed to update environment config";
 			if (response.status === 409 && error.code === "config_changed") {
 				throw new ConfigChangedError(message);
 			}
 			throw new Error(message);
 		}
-		const saved: { digest: string } = await response.json();
-		return saved.digest;
+		return response.json();
 	},
 
 	async getAccountInfo(): Promise<AccountInfo> {

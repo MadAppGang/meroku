@@ -12,6 +12,11 @@ import { AddServiceDialog } from "./components/AddServiceDialog";
 import { CustomTerraformManager } from "./components/CustomTerraformManager";
 import { DeploymentCanvas } from "./components/DeploymentCanvas";
 import { EnvironmentSelector } from "./components/EnvironmentSelector";
+import {
+	clearSaveRefused,
+	noticeLostNotes,
+	noticeSaveRefused,
+} from "./components/SaveNotices";
 import { Sidebar } from "./components/Sidebar";
 import { StatusLine } from "./components/StatusLine";
 import { Toaster } from "./components/ui/sonner";
@@ -228,8 +233,13 @@ export default function App() {
 					noRefs: true,
 					sortKeys: false,
 				});
-				await infrastructureApi.updateEnvironmentConfig(file, yamlContent);
+				const saved = await infrastructureApi.updateEnvironmentConfig(
+					file,
+					yamlContent,
+				);
 				console.log("Configuration saved successfully");
+				clearSaveRefused(file);
+				noticeLostNotes(saved);
 				setSaveStatus("success");
 
 				// Refresh pricing and warnings after configuration update
@@ -240,6 +250,7 @@ export default function App() {
 				setTimeout(() => setSaveStatus("idle"), 2000);
 			} catch (error) {
 				console.error("Failed to save configuration:", error);
+				noticeSaveRefused(file, error);
 				setSaveStatus("error");
 				// Reset status after 3 seconds
 				setTimeout(() => setSaveStatus("idle"), 3000);

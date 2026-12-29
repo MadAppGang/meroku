@@ -15,6 +15,7 @@ import {
 import { useState } from "react";
 import { infrastructureApi } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { databaseName } from "../utils/databaseName";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -34,7 +35,7 @@ export function PostgresConnectionInfo({
 	config,
 }: PostgresConnectionInfoProps) {
 	const postgresConfig = config.postgres || { enabled: false };
-	const actualDbName = postgresConfig.dbname || config.project;
+	const actualDbName = databaseName(config);
 	const actualUsername = postgresConfig.username || "postgres";
 
 	const [passwordVisible, setPasswordVisible] = useState(false);

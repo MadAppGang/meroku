@@ -2,6 +2,7 @@ import { Check, Edit2, Lock, Plus, Settings, Trash2, X } from "lucide-react";
 import { useId, useState } from "react";
 import type { AccountInfo } from "../api/infrastructure";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { databaseName } from "../utils/databaseName";
 import { reservedBackendEnvError } from "../utils/reservedEnv";
 import { Button } from "./ui/button";
 import {
@@ -75,7 +76,7 @@ export function BackendEnvironmentVariables({
 		},
 		{
 			name: "PG_DATABASE_NAME",
-			value: config.postgres?.dbname || config.project,
+			value: databaseName(config),
 			description: "Database Name",
 		},
 		{

@@ -13,6 +13,7 @@ import { useId, useState } from "react";
 import type { AccountInfo } from "../api/infrastructure";
 import type { ComponentNode } from "../types";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
+import { databaseName } from "../utils/databaseName";
 import { reservedWorkloadEnvError } from "../utils/reservedEnv";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
@@ -113,7 +114,7 @@ export function ServiceEnvironmentVariables({
 		{
 			name: "PG_DATABASE_NAME",
 			value: config.postgres?.enabled
-				? config.postgres?.dbname || "database"
+				? databaseName(config)
 				: "Not available (PostgreSQL disabled)",
 			description: "PostgreSQL database name",
 			enabled: config.postgres?.enabled,

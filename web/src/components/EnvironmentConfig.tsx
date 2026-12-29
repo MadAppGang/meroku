@@ -100,11 +100,12 @@ export function EnvironmentConfig({
 			const text = loaded.crlf
 				? configContent.replace(/\r?\n/g, "\r\n")
 				: configContent;
-			loaded.digest = await infrastructureApi.updateEnvironmentConfig(
+			const saved = await infrastructureApi.updateEnvironmentConfig(
 				selectedEnv,
 				text,
 				{ digest: loaded.digest, mode: "raw" },
 			);
+			loaded.digest = saved.digest;
 			setSuccessMessage("Configuration saved successfully!");
 			setTimeout(() => setSuccessMessage(null), 3000);
 		} catch (error) {

@@ -3,6 +3,7 @@ import type {
 	ComputeRuntime,
 	YamlInfrastructureConfig,
 } from "../types/yamlConfig";
+import { databaseName } from "./databaseName";
 import {
 	NEON_DEFAULT_CREATE_PG_VERSION,
 	NEON_DEFAULT_OWNER_ROLE,
@@ -176,7 +177,7 @@ export const nodeStateMapping: NodeStateConfig[] = [
 		type: "postgres",
 		enabled: (config) => config.postgres?.enabled === true,
 		properties: (config) => ({
-			dbname: config.postgres?.dbname || config.project,
+			dbname: databaseName(config),
 			username: config.postgres?.username || "postgres",
 			publicAccess: config.postgres?.public_access || false,
 			engineVersion: config.postgres?.engine_version || "16",
