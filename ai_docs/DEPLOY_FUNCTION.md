@@ -60,8 +60,52 @@ Services and tasks with `enabled: false` are not checked. A value of
 
 ## Rolling out from the pipeline
 
-Run this after an apply, and after pushing an image under the tag the task definition
-uses. It starts the newest revision of the backend of a project `myapp` in `dev`:
+The examples use the backend of a project `myapp` in `dev`. For a service named `api`, the
+service, its task definition and its container are all named `myapp_service_api_dev`.
+
+### A new image
+
+Put the image into a copy of the revision that runs now, and roll out exactly that copy. The
+workflow examples in the web UI do the same. `IMAGE` is the image with its tag:
+
+```bash
+RUNNING=$(aws ecs describe-services \
+  --cluster myapp_cluster_dev \
+  --services myapp_service_dev \
+  --region us-east-1 \
+  --query 'services[0].taskDefinition' --output text)
+# A copy of the revision that runs now, with the new image
+aws ecs describe-task-definition \
+  --task-definition "$RUNNING" \
+  --region us-east-1 \
+  --query taskDefinition --output json > running.json
+jq --arg name myapp_service_dev --arg image "$IMAGE" '
+  (.containerDefinitions[] | select(.name == $name)).image = $image
+  | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+' running.json > next.json
+NEXT=$(aws ecs register-task-definition \
+  --cli-input-json file://next.json \
+  --region us-east-1 \
+  --query taskDefinition.taskDefinitionArn --output text)
+aws ecs update-service \
+  --cluster myapp_cluster_dev \
+  --service myapp_service_dev \
+  --task-definition "$NEXT" \
+  --region us-east-1
+
+aws ecs wait services-stable --cluster myapp_cluster_dev --services myapp_service_dev
+```
+
+After a manual rollback this keeps the revision you rolled back to and changes only its image.
+Do not pass the bare name `myapp_service_dev` here: it means the newest revision, which can be
+the one you rolled back from.
+
+A copy does not have the settings of an apply that was not rolled out yet, and it has no tags.
+
+### After an apply
+
+Run this right after an apply that changed the task definition:
 
 ```bash
 aws ecs update-service \
@@ -69,15 +113,12 @@ aws ecs update-service \
   --service myapp_service_dev \
   --task-definition myapp_service_dev \
   --force-new-deployment
-
-aws ecs wait services-stable --cluster myapp_cluster_dev --services myapp_service_dev
 ```
 
-For a service named `api`, the service and the task definition are both
-`myapp_service_api_dev`. `--task-definition` without a revision number means the newest
-one; without that option the service keeps the revision it has. A pipeline that gives
-every image its own tag registers a revision with that tag first
-(`aws ecs register-task-definition`), then runs the same command.
+**It starts the newest revision, even one you rolled back from.** Right after such an apply the
+newest revision is the one the apply registered. After a later image push it is the copy from
+above, without the new settings. To choose a revision yourself, add its number:
+`myapp_service_dev:18`.
 
 The GitHub Actions role meroku creates (`workload.enable_github_oidc: true`) allows these
 calls.

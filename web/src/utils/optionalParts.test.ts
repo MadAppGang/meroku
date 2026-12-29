@@ -1,13 +1,17 @@
 import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { YamlInfrastructureConfig } from "../types/yamlConfig";
 import {
 	apiDomainTexts,
 	gatewayCreated,
 	hasPublicAddress,
+	imageRolloutCommands,
 	loadBalancerCreated,
 	removeDeployFunctionProblems,
 	removeGatewayProblems,
-	taskDefinitionLine,
 } from "./optionalParts";
 
 function config(patch: Record<string, unknown>): YamlInfrastructureConfig {
@@ -246,13 +250,96 @@ for (const [name, patch] of [
 	});
 }
 
-test("a workflow names the task definition only without the deploy function", () => {
-	const name = "example_service_dev";
-	expect(taskDefinitionLine(config({}), name)).toBe("");
-	expect(
-		taskDefinitionLine(config({ remove_deploy_function: false }), name),
-	).toBe("");
-	expect(
-		taskDefinitionLine(config({ remove_deploy_function: true }), name),
-	).toBe("\n            --task-definition example_service_dev \\");
+const rollout = {
+	cluster: "myapp_cluster_dev",
+	service: "myapp_service_dev",
+	region: "us-east-1",
+	image: "registry.example/myapp_backend:new",
+};
+
+for (const patch of [{}, { remove_deploy_function: false }]) {
+	test(`a workflow restarts the service with the deploy function: ${JSON.stringify(patch)}`, () => {
+		expect(
+			imageRolloutCommands(config(patch), rollout),
+		).toBe(`          aws ecs update-service \\
+            --cluster myapp_cluster_dev \\
+            --service myapp_service_dev \\
+            --force-new-deployment \\
+            --region us-east-1`);
+	});
+}
+
+/** A service rolled back to revision 17, while the faulty 18 is the newest. */
+const FAKE_AWS = `#!/bin/bash
+echo "$*" >> calls.log
+previous=""
+for argument in "$@"; do
+  [ "$previous" = "--task-definition" ] && definition=$argument
+  previous=$argument
+done
+case "$2" in
+describe-services) echo "arn:myapp_service_dev:17" ;;
+describe-task-definition)
+  case "$definition" in *:17) setting=good ;; *) setting=faulty ;; esac
+  cat <<JSON
+{"taskDefinitionArn": "$definition", "revision": 17, "status": "INACTIVE",
+ "requiresAttributes": [], "compatibilities": ["EC2"], "registeredAt": "x",
+ "registeredBy": "x", "deregisteredAt": "x", "family": "myapp_service_dev",
+ "cpu": "256", "containerDefinitions": [
+  {"name": "adot-collector", "image": "collector:1"},
+  {"name": "myapp_service_dev", "image": "registry.example/myapp_backend:old",
+   "environment": [{"name": "SETTING", "value": "$setting"}]}]}
+JSON
+  ;;
+register-task-definition) cp next.json registered.json; echo "arn:myapp_service_dev:19" ;;
+esac
+`;
+
+test("without the deploy function a new image keeps the settings the service was rolled back to", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rollout-"));
+	try {
+		writeFileSync(join(dir, "aws"), FAKE_AWS, { mode: 0o755 });
+		// GitHub runs a step's script the same way.
+		execFileSync(
+			"bash",
+			[
+				"-e",
+				"-c",
+				imageRolloutCommands(config({ remove_deploy_function: true }), rollout),
+			],
+			{ cwd: dir, env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } },
+		);
+		const calls = readFileSync(join(dir, "calls.log"), "utf8").trim();
+		expect(calls.split("\n").pop()).toBe(
+			"ecs update-service --cluster myapp_cluster_dev --service myapp_service_dev --task-definition arn:myapp_service_dev:19 --region us-east-1",
+		);
+		expect(
+			JSON.parse(readFileSync(join(dir, "registered.json"), "utf8")),
+		).toEqual({
+			family: "myapp_service_dev",
+			cpu: "256",
+			containerDefinitions: [
+				{ name: "adot-collector", image: "collector:1" },
+				{
+					name: "myapp_service_dev",
+					image: "registry.example/myapp_backend:new",
+					environment: [{ name: "SETTING", value: "good" }],
+				},
+			],
+		});
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("the guide shows the same commands as the workflow", () => {
+	const guide = readFileSync(
+		new URL("../../../ai_docs/DEPLOY_FUNCTION.md", import.meta.url),
+		"utf8",
+	);
+	const commands = imageRolloutCommands(
+		config({ remove_deploy_function: true }),
+		{ ...rollout, image: '"$IMAGE"' },
+	);
+	expect(guide).toContain(commands.replace(/^ {10}/gm, ""));
 });

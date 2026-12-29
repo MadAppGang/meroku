@@ -98,7 +98,7 @@ test("Turning the load balancer off without an API Gateway says the API loses it
 	await expect(lost).toBeVisible();
 });
 
-test("Workflow examples roll out the newest version without the deploy function", async ({
+test("Workflow examples roll out a copy of the running version without the deploy function", async ({
 	page,
 	context,
 	app,
@@ -111,13 +111,13 @@ test("Workflow examples roll out the newest version without the deploy function"
 			node: "Backend service",
 			tab: "CI/CD",
 			copy: "Copy Workflow",
-			line: "            --task-definition myapp_service_dev \\\n",
+			image: `"\${{ steps.login-ecr.outputs.registry }}/myapp_backend:\${{ github.sha }}"`,
 		},
 		{
 			node: "GitHub Actions",
 			tab: "Example",
 			copy: "Copy",
-			line: '            --task-definition "$ECS_SERVICE" \\\n',
+			image: `"$ECR_REGISTRY/$ECR_REPOSITORY:\${{ github.sha }}"`,
 		},
 	];
 	const workflow = page.locator("pre").filter({ hasText: "runs-on:" });
@@ -141,12 +141,16 @@ test("Workflow examples roll out the newest version without the deploy function"
 
 	const withFunction = await read({});
 	const without = await read({ remove_deploy_function: true });
-	for (const [i, { line }] of examples.entries()) {
+	for (const [i, { image }] of examples.entries()) {
 		expect(withFunction[i]).toContain("--force-new-deployment");
 		expect(withFunction[i]).not.toContain("--task-definition");
-		expect(without[i]).toContain(`${line}            --force-new-deployment`);
+		expect(without[i]).toContain(`--arg image ${image} '`);
+		expect(without[i]).toContain('--task-definition "$NEXT"');
 		expect(without[i]).toContain("aws ecs wait services-stable");
-		expect(without[i].replace(line, "")).toBe(withFunction[i]);
+		// Everything before the rollout is the same workflow.
+		expect(without[i].split("          RUNNING=")[0]).toBe(
+			withFunction[i].split("          aws ecs update-service")[0],
+		);
 	}
 
 	// With images from another account the example only sends an event.
@@ -169,6 +173,7 @@ test("Workflow examples roll out the newest version without the deploy function"
 	for (const { node, tab, copy } of examples) {
 		await openPanel(page, app, node, tab);
 		await expect(page.getByText(/No workflow example is shown/)).toBeVisible();
+		await expect(page.getByText(/even one you rolled back from/)).toBeVisible();
 		await expect(
 			page.getByText(
 				"aws ecs update-service --cluster myapp_cluster_dev --service myapp_service_dev --task-definition myapp_service_dev --force-new-deployment",

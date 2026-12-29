@@ -383,7 +383,7 @@ services ignore `task_definition` in Terraform, so an apply registers a new task
 definition and the service keeps running the old one. Only a service that the
 apply creates starts with the task definition of that apply. Pushing an image or
 changing an SSM parameter does nothing either. The project's own pipeline has to
-deploy, for example:
+deploy. Right after an apply:
 
 ```
 aws ecs update-service --cluster <project>_cluster_<env> \
@@ -391,7 +391,9 @@ aws ecs update-service --cluster <project>_cluster_<env> \
   --force-new-deployment
 ```
 
-A family name without a revision means its latest active one. Forwarding image
+A family name without a revision means its latest active one, even one the
+service was rolled back from. For a new image, roll out a copy of the running
+revision instead: `ai_docs/DEPLOY_FUNCTION.md` has the commands. Forwarding image
 pushes to other accounts (`modules/workloads/ecr_events.tf`) is separate and stays.
 
 ## Build

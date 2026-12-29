@@ -58,26 +58,77 @@ export function deployFunctionCreated(
 	return config.remove_deploy_function !== true;
 }
 
-/**
- * The line a workflow's `aws ecs update-service` needs to roll out the newest
- * registered version. Empty while the deploy function does that. A task
- * definition has the same name as its service.
- */
-export function taskDefinitionLine(
-	config: YamlInfrastructureConfig | undefined,
-	service: string,
-): string {
-	if (!config || deployFunctionCreated(config)) return "";
-	return `\n            --task-definition ${service} \\`;
+/** How a workflow names one ECS service and the image it just built. */
+export interface ImageRollout {
+	cluster: string;
+	service: string;
+	region: string;
+	image: string;
 }
 
-/** The command that rolls out the newest registered version of a service. */
+function workflowLines(script: string): string {
+	return script
+		.split("\n")
+		.map((line) => `          ${line}`)
+		.join("\n");
+}
+
+/**
+ * The shell lines of a workflow step that put a new image of a service live.
+ *
+ * Without the deploy function the image goes into a copy of the revision the
+ * service runs, and that copy is rolled out by its ARN. The family name alone
+ * means the newest revision, which can be one the service was rolled back from.
+ * The container has the same name as the service.
+ */
+export function imageRolloutCommands(
+	config: YamlInfrastructureConfig | undefined,
+	{ cluster, service, region, image }: ImageRollout,
+): string {
+	if (!config || deployFunctionCreated(config)) {
+		return workflowLines(`aws ecs update-service \\
+  --cluster ${cluster} \\
+  --service ${service} \\
+  --force-new-deployment \\
+  --region ${region}`);
+	}
+	return workflowLines(`RUNNING=$(aws ecs describe-services \\
+  --cluster ${cluster} \\
+  --services ${service} \\
+  --region ${region} \\
+  --query 'services[0].taskDefinition' --output text)
+# A copy of the revision that runs now, with the new image
+aws ecs describe-task-definition \\
+  --task-definition "$RUNNING" \\
+  --region ${region} \\
+  --query taskDefinition --output json > running.json
+jq --arg name ${service} --arg image ${image} '
+  (.containerDefinitions[] | select(.name == $name)).image = $image
+  | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+        .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+' running.json > next.json
+NEXT=$(aws ecs register-task-definition \\
+  --cli-input-json file://next.json \\
+  --region ${region} \\
+  --query taskDefinition.taskDefinitionArn --output text)
+aws ecs update-service \\
+  --cluster ${cluster} \\
+  --service ${service} \\
+  --task-definition "$NEXT" \\
+  --region ${region}`);
+}
+
+/** The command that rolls out the version the last infrastructure deploy registered. */
 export function rolloutCommand(
 	config: YamlInfrastructureConfig,
 	service: string,
 ): string {
 	return `aws ecs update-service --cluster ${config.project}_cluster_${config.env} --service ${service} --task-definition ${service} --force-new-deployment`;
 }
+
+/** What `rolloutCommand` does after a manual rollback. */
+export const NEWEST_VERSION_NOTE =
+	"It starts the newest version, even one you rolled back from.";
 
 /** Why a service cannot do without API Gateway, or null when it can. */
 export function serviceGatewayProblem(

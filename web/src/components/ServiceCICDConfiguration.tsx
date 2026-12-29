@@ -4,9 +4,10 @@ import type { YamlInfrastructureConfig } from "../types/yamlConfig";
 import {
 	deployFunctionCreated,
 	EVENT_WITHOUT_DEPLOY_FUNCTION,
+	imageRolloutCommands,
+	NEWEST_VERSION_NOTE,
 	removeDeployFunctionProblems,
 	rolloutCommand,
-	taskDefinitionLine,
 } from "../utils/optionalParts";
 import { Card } from "./ui/card";
 import { Label } from "./ui/label";
@@ -105,6 +106,14 @@ export default function ServiceCICDConfiguration({
 				? `${project}_task_${serviceName}`
 				: `${project}_service_${serviceName}`;
 
+	const rolloutOf = (image: string) =>
+		imageRolloutCommands(config, {
+			cluster: `${project}_cluster_${env}`,
+			service: ecsServiceName,
+			region,
+			image,
+		});
+
 	// Generate the GitHub Actions workflow based on ECR strategy
 	const generateWorkflow = () => {
 		if (isCrossAccountECR) {
@@ -188,11 +197,7 @@ jobs:
       - name: Deploy to ECS
         run: |
           echo "Deploying ${serviceName} with image: ${customImageUri}"
-          aws ecs update-service \\
-            --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\${taskDefinitionLine(config, ecsServiceName)}
-            --force-new-deployment \\
-            --region ${region}
+${rolloutOf(customImageUri)}
 
       - name: Wait for service stability
         run: |
@@ -321,11 +326,7 @@ jobs:
       - name: Deploy to ECS
         run: |
           echo "Deploying ${serviceName} to ECS..."
-          aws ecs update-service \\
-            --cluster ${project}_cluster_${env} \\
-            --service ${ecsServiceName} \\${taskDefinitionLine(config, ecsServiceName)}
-            --force-new-deployment \\
-            --region ${region}
+${rolloutOf(`"\${{ steps.login-ecr.outputs.registry }}/${ecrRepoName}:\${{ github.sha }}"`)}
 
       - name: Wait for service stability
         run: |
@@ -387,9 +388,16 @@ jobs:
 							pipeline has to do that.
 						</p>
 						<NoteDetail>
-							To roll out the newest version, run{" "}
-							<NoteCode>{rolloutCommand(config, ecsServiceName)}</NoteCode>
+							Right after such a deploy, run{" "}
+							<NoteCode>{rolloutCommand(config, ecsServiceName)}</NoteCode>{" "}
+							{NEWEST_VERSION_NOTE}
 						</NoteDetail>
+						{!isCrossAccountECR && (
+							<NoteDetail>
+								The workflow below only brings in a new image. It keeps the
+								settings of the version that runs now, also after a rollback.
+							</NoteDetail>
+						)}
 					</StatusNote>
 				)}
 

@@ -43,8 +43,9 @@ import type { ChangeOnServer } from "../utils/environmentFile";
 import {
 	deployFunctionCreated,
 	EVENT_WITHOUT_DEPLOY_FUNCTION,
+	imageRolloutCommands,
+	NEWEST_VERSION_NOTE,
 	rolloutCommand,
-	taskDefinitionLine,
 } from "../utils/optionalParts";
 import {
 	type ConfigUpdate,
@@ -133,6 +134,14 @@ import { ValkeyNodeProperties } from "./ValkeyNodeProperties";
 import { VaultsProperties } from "./VaultsProperties";
 import { WorkloadKmsKeys } from "./WorkloadKmsKeys";
 import { WorkloadVaults } from "./WorkloadVaults";
+
+/** The names the example workflow gives its service and image. */
+const EXAMPLE_ROLLOUT = {
+	cluster: '"$ECS_CLUSTER"',
+	service: '"$ECS_SERVICE"',
+	region: '"$AWS_REGION"',
+	image: `"$ECR_REGISTRY/$ECR_REPOSITORY:\${{ github.sha }}"`,
+};
 
 interface SidebarProps {
 	selectedNode: ComponentNode | null;
@@ -896,7 +905,8 @@ export function Sidebar({
 											config,
 											`${config.project}_service_${config.env}`,
 										)}
-									</NoteCode>
+									</NoteCode>{" "}
+									{NEWEST_VERSION_NOTE}
 								</NoteDetail>
 							</StatusNote>
 						) : (
@@ -1005,11 +1015,7 @@ jobs:
 
       - name: Deploy to ECS (force new deployment)
         run: |
-          aws ecs update-service \\
-            --cluster "$ECS_CLUSTER" \\
-            --service "$ECS_SERVICE" \\${taskDefinitionLine(config, '"$ECS_SERVICE"')}
-            --force-new-deployment \\
-            --region "$AWS_REGION"
+${imageRolloutCommands(config, EXAMPLE_ROLLOUT)}
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"`;
 
 											navigator.clipboard.writeText(scriptContent);
@@ -1116,11 +1122,7 @@ jobs:
 
       - name: Deploy to ECS (force new deployment)
         run: |
-          aws ecs update-service \\
-            --cluster "$ECS_CLUSTER" \\
-            --service "$ECS_SERVICE" \\${taskDefinitionLine(config, '"$ECS_SERVICE"')}
-            --force-new-deployment \\
-            --region "$AWS_REGION"
+${imageRolloutCommands(config, EXAMPLE_ROLLOUT)}
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"`;
 									})()}
 								</pre>

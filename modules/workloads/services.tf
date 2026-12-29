@@ -16,7 +16,7 @@ locals {
   #
   # "ALB rule + LB" is the listener rule and the service's load_balancer block.
   # The target group is NOT in this table: it exists for every service while
-  # enable_alb is on, whatever network_access says (MTL-359, see
+  # enable_alb is on, whatever network_access says (see
   # aws_lb_target_group.services below).
   #
   # The API Gateway column is the one that is easy to miss. The services' routes
@@ -156,7 +156,7 @@ locals {
 # local.service_bridge[k] is false and this renders today's set.
 #
 # Gated on var.enable_alb, not local.service_on_alb: the target group outlives
-# the service's time on the ALB (MTL-359). When moving a service to internal or
+# the service's time on the ALB. When moving a service to internal or
 # none deleted it in the same apply, Terraform deleted it BEFORE the
 # UpdateService that drops load_balancer, because the service's stored-state
 # dependency orders the update after the destroy. ECS then never stopped the
@@ -215,7 +215,7 @@ resource "aws_lb_target_group" "services" {
 # follows the registration with no further change, and ec2_capacity.tf's instance
 # security group opens 32768-65535 from the ALB for exactly this.
 #
-# Gated on var.enable_alb for the same reason as the "ip" group above (MTL-359).
+# Gated on var.enable_alb for the same reason as the "ip" group above.
 resource "aws_lb_target_group" "services_instance" {
   for_each = { for k, v in local.service_names : k => v if var.enable_alb && local.service_bridge[k] }
 
