@@ -30,18 +30,11 @@ test("Network Access saves Public and internal and explains both routes after re
 	});
 	const label = "Public and internal";
 	await expectChoice(combo, "Internal");
-	const native = await combo.evaluate(
-		(element) => element.tagName === "SELECT",
-	);
-	if (!native) await combo.click();
-	const options = (native ? combo : page).getByRole("option");
+	await combo.click();
+	const options = page.getByRole("option");
 	await expect(options).toHaveCount(5);
 	await expect(options.last()).toHaveText(label);
-	if (native) {
-		await combo.selectOption({ label });
-	} else {
-		await options.last().click();
-	}
+	await options.last().click();
 	await expect
 		.poll(() => workload(envYaml.read(), "services", "orders").network_access)
 		.toBe("public_internal");
