@@ -147,10 +147,13 @@ export function serviceGatewayProblem(
 	const albOn = config.alb?.enabled === true;
 	const access = service.network_access ?? "public";
 	if (access === "full_open") {
-		return `Service "${service.name}" has Network Access "Full open", which needs API Gateway. Set it to ${albOn ? "Public" : "Internal or None"}.`;
+		return `Service "${service.name}" has Network Access "Full open", which needs API Gateway. Set it to ${albOn ? "Public, or Public and internal" : "Internal or None"}.`;
 	}
 	if (access === "public" && !albOn) {
 		return `Service "${service.name}" has Network Access "Public", but nothing would make it public. Set it to Internal or None.`;
+	}
+	if (access === "public_internal" && !albOn) {
+		return `Service "${service.name}" has Network Access "Public and internal", but nothing would make it public. Set it to Internal, which keeps calls from your other services, or None.`;
 	}
 	return null;
 }

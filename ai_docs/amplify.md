@@ -157,8 +157,8 @@ A rule sets exactly one of:
 
 - `target`: a fixed path or URL. `status` is `200` (rewrite, the default), `301`,
   `302` or `404-200` (serve the target only when the source path does not exist).
-- `workload`: `backend` or a service with `network_access` `public` (the default)
-  or `full_open`. meroku fills in the workload's base URL. The status is always
+- `workload`: `backend` or a service with `network_access` `public` (the default),
+  `public_internal` or `full_open`. meroku fills in the workload's base URL. The status is always
   `200`: Amplify fetches the response from the workload and returns it on the
   app's own host, so the frontend calls `/api/...` with no CORS setup.
   `path` (optional) replaces the source path on the workload.
@@ -203,7 +203,7 @@ only concatenates `workload_urls[workload] + target_path`:
 - a rule sets both or neither of `target` and `workload`;
 - `status` is not `200`, `301`, `302` or `404-200`, or a workload rule's status is not `200`;
 - `<*>` appears more than once in `source`, or not at the end;
-- the workload is not `backend` or a `public`/`full_open` service;
+- the workload is not `backend` or a `public`/`public_internal`/`full_open` service;
 - `path` is set on a `target` rule, or does not start with `/`;
 - a workload rule's `source` is not a path (a regex such as `</^...$/>`) and no `path` is set;
 - a workload rule is used with `alb.enabled: true` and `domain.enabled: false`;
@@ -213,10 +213,11 @@ only concatenates `workload_urls[workload] + target_path`:
 - the resolved API host is the host of an Amplify app (`subdomain_prefix.<env domain>`
   or `custom_domain`), because the rewrite would send the app's requests back to itself;
 - a `backend` rule's target path is `/<s>`, starts with `/<s>/`, or is `/<s><*>`, where
-  `<s>` is a `public` or `full_open` service. Both ingresses route `/<s>/...` to that
+  `<s>` is a `public`, `public_internal` or `full_open` service. Both ingresses route `/<s>/...` to that
   service before the backend's catch-all (API Gateway `ANY /<s>/{proxy+}` over
-  `ANY /{proxy+}`, ALB listener rule `/<s>/*`), so the request reaches the service with
-  `/<s>` stripped, never the backend. `{source: "/api/<*>", workload: backend}` next to
+  `ANY /{proxy+}`, ALB listener rule `/<s>/*`), so the request reaches the service,
+  never the backend. API Gateway removes `/<s>` from the path; the ALB forwards the path
+  unchanged. `{source: "/api/<*>", workload: backend}` next to
   a public service `api` is the common case. Fix it by naming the service as the
   workload, or by setting `path` to one that does not start with `/<s>`
   (`{source: "/api/<*>", workload: backend, path: "/v1/<*>"}`). A service with

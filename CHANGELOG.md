@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `services[].network_access: public_internal`: the service is public through the project's front
+  door (the load balancer, or API Gateway when the load balancer is off) and other workloads in
+  the VPC reach it directly at its internal name and container port. The container port is never
+  open to the internet. **Everything in the VPC can connect directly, without passing the front
+  door**, so the service has to check its callers itself. Moving a service from `internal` updates
+  it in place; with the load balancer on it must answer `200` on `/health/live`. Services with
+  the other values do not change. See `ai_docs/SERVICE_NETWORK_ACCESS.md`.
+
+### Fixed
+- `ai_docs/amplify.md` said that the load balancer removes `/<service>` from the path. Only API
+  Gateway does; the load balancer forwards the path unchanged.
+
 ## v6.19.0
 
 ### Added

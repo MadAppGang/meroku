@@ -576,6 +576,8 @@ variable "services" {
     #               What every service got before v30; the migration pins
     #               existing services to it so their plans do not change.
     #   none      — no inbound connections at all (workers).
+    #   public_internal — what public gives plus what internal gives: the front
+    #               door, and the container port from inside the VPC.
     # Same load-bearing rule as runtime above: undeclared here, the field is
     # dropped by object conversion and every service silently gets "public".
     network_access = optional(string, "public")
@@ -606,9 +608,9 @@ variable "services" {
 
   validation {
     condition = alltrue([
-      for s in var.services : contains(["public", "internal", "full_open", "none"], s.network_access)
+      for s in var.services : contains(["public", "internal", "full_open", "none", "public_internal"], s.network_access)
     ])
-    error_message = "services[].network_access must be one of: public, internal, full_open, none."
+    error_message = "services[].network_access must be one of: public, internal, full_open, none, public_internal."
   }
 
   # The conditional form, not ||: both operands of || are evaluated, and

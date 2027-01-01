@@ -325,7 +325,7 @@ var serviceRules = map[string]fieldRule{
 	"env_files_s3[].key":    newEntry("Path of the file in the bucket, for example api.env."),
 	"runtime":               oneOf("Where the service runs. ec2 needs compute_pool. Default fargate.", computeRuntimes),
 	"compute_pool":          text("Name of the compute.pools entry the service runs on when runtime is ec2."),
-	"network_access":        oneOf("Who may connect: public through the API address, internal in the VPC, full_open from anywhere, or none.", NetworkAccessValues),
+	"network_access":        oneOf("Who may connect: public through the API address, internal in the VPC, full_open from anywhere, none, or public_internal both through the API address and in the VPC.", NetworkAccessValues),
 	"health_check_command":  text("Check that runs inside the container: a shell command, or a list such as [\"CMD\", \"/app/healthcheck\"]."),
 	"log_retention_days":    retentionRule("Days CloudWatch keeps the service's logs, instead of the environment's log_retention_days."),
 }

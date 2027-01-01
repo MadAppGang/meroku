@@ -7,14 +7,15 @@ import (
 
 // Network access values for services[].network_access (schema v30).
 //
-// The Terraform module (modules/workloads/variables.tf) validates the same four
+// The Terraform module (modules/workloads/variables.tf) validates the same
 // strings; NetworkAccessValues is the Go half, used by the generate-time check
-// and by the web UI's choices.
+// and by the MCP schema.
 const (
-	NetworkAccessPublic   = "public"    // only through the project's front door (ALB, else API Gateway). The default.
-	NetworkAccessInternal = "internal"  // only from inside the VPC
-	NetworkAccessFullOpen = "full_open" // front door AND the container port open to the internet (pre-v30)
-	NetworkAccessNone     = "none"      // no inbound connections
+	NetworkAccessPublic         = "public"          // only through the project's front door (ALB, else API Gateway). The default.
+	NetworkAccessInternal       = "internal"        // only from inside the VPC
+	NetworkAccessFullOpen       = "full_open"       // front door AND the container port open to the internet (pre-v30)
+	NetworkAccessNone           = "none"            // no inbound connections
+	NetworkAccessPublicInternal = "public_internal" // front door AND the container port open inside the VPC
 )
 
 var NetworkAccessValues = []string{
@@ -22,6 +23,7 @@ var NetworkAccessValues = []string{
 	NetworkAccessInternal,
 	NetworkAccessFullOpen,
 	NetworkAccessNone,
+	NetworkAccessPublicInternal,
 }
 
 // migrateToV30 pins every existing service to network_access: full_open.
