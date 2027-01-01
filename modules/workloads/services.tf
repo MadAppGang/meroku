@@ -4,12 +4,13 @@ locals {
   # network_access (schema v30) decides three things per service, and these
   # three locals are the only place each is decided:
   #
-  #   value      ALB rule + LB     API Gateway route   container port open to
-  #   ---------  ----------------  ------------------  -------------------------
-  #   full_open  if enable_alb     always              0.0.0.0/0 + ::/0 (pre-v30)
-  #   public     if enable_alb     if !enable_alb      ALB SG, or the VPC Link
-  #   internal   no                no                  the VPC CIDR
-  #   none       no                no                  nobody
+  #   value            ALB rule + LB     API Gateway route   container port open to
+  #   ---------------  ----------------  ------------------  ---------------------------
+  #   full_open        if enable_alb     always              0.0.0.0/0 + ::/0 (pre-v30)
+  #   public           if enable_alb     if !enable_alb      ALB SG, or the VPC Link
+  #   internal         no                no                  the VPC CIDR
+  #   public_internal  if enable_alb     if !enable_alb      what public and internal open
+  #   none             no                no                  nobody
   #
   # API Gateway route: never while remove_api_gateway is on
   # (local.api_gateway_enabled in api_gateway.tf), whatever the value.
@@ -32,11 +33,11 @@ locals {
   # Gates the listener rule and the load_balancer block only, never the target
   # group.
   service_on_alb = { for k, a in local.service_network_access :
-    k => var.enable_alb && contains(["public", "full_open"], a)
+    k => var.enable_alb && contains(["public", "public_internal", "full_open"], a)
   }
 
   service_on_api_gateway = { for k, a in local.service_network_access :
-    k => local.api_gateway_enabled && (a == "full_open" || (a == "public" && !var.enable_alb))
+    k => local.api_gateway_enabled && (a == "full_open" || (contains(["public", "public_internal"], a) && !var.enable_alb))
   }
 
   # The security-group ingress per mode, in attribute form, so every field must
@@ -53,18 +54,11 @@ locals {
     self             = false
   }
 
-  service_ingress_rules = { for k, v in local.service_names : k => {
-    full_open = [merge(local.service_ingress_rule_template, {
-      from_port        = v.container_port
-      to_port          = v.container_port
-      cidr_blocks      = ["0.0.0.0/0"]
-      ipv6_cidr_blocks = ["::/0"]
-    })]
-
-    # Behind the ALB: only the ALB's own security group. Behind API Gateway: the
-    # service's VPC Link carries THIS security group (api_gateway.tf), so
-    # `self` admits the VPC Link and nothing else.
-    public = var.enable_alb ? (var.alb_security_group_id == "" ? [] : [merge(local.service_ingress_rule_template, {
+  # Behind the ALB: only the ALB's own security group. Behind API Gateway: the
+  # service's VPC Link carries THIS security group (api_gateway.tf), so `self`
+  # admits the VPC Link and nothing else.
+  service_ingress_public = { for k, v in local.service_names : k =>
+    var.enable_alb ? (var.alb_security_group_id == "" ? [] : [merge(local.service_ingress_rule_template, {
       from_port       = v.container_port
       to_port         = v.container_port
       security_groups = [var.alb_security_group_id]
@@ -75,14 +69,33 @@ locals {
       self        = true
       description = "network_access=public: from the API Gateway VPC Link only"
     })]
+  }
 
-    # Anything inside the VPC: other services, the backend, a bastion.
-    internal = [merge(local.service_ingress_rule_template, {
+  # Anything inside the VPC: other services, the backend, a bastion.
+  service_ingress_internal = { for k, v in local.service_names : k =>
+    [merge(local.service_ingress_rule_template, {
       from_port   = v.container_port
       to_port     = v.container_port
       cidr_blocks = [data.aws_vpc.selected.cidr_block]
       description = "network_access=internal: from inside the VPC only"
     })]
+  }
+
+  service_ingress_rules = { for k, v in local.service_names : k => {
+    full_open = [merge(local.service_ingress_rule_template, {
+      from_port        = v.container_port
+      to_port          = v.container_port
+      cidr_blocks      = ["0.0.0.0/0"]
+      ipv6_cidr_blocks = ["::/0"]
+    })]
+
+    public   = local.service_ingress_public[k]
+    internal = local.service_ingress_internal[k]
+
+    # Both lists unchanged, descriptions included: a service that moves here from
+    # public or internal keeps the rule its callers already use and only gains
+    # the other one.
+    public_internal = concat(local.service_ingress_public[k], local.service_ingress_internal[k])
 
     # Replies to the task's own outbound connections still arrive: security
     # groups are stateful.
@@ -357,11 +370,12 @@ resource "aws_ecs_service" "services" {
     }
   }
 
-  # local.service_on_alb is var.enable_alb for public and full_open services, so
-  # every pre-v30 service renders the block exactly as before. Removing it from
-  # a live service (moving it to internal or none) is an in-place UpdateService
-  # under provider >= 5.x, not a replacement. The target group is kept (it
-  # follows var.enable_alb), so ECS can deregister and stop the old task.
+  # local.service_on_alb is var.enable_alb for public, public_internal and
+  # full_open services, so every pre-v30 service renders the block exactly as
+  # before. Removing it from a live service (moving it to internal or none) is
+  # an in-place UpdateService under provider >= 5.x, not a replacement. The
+  # target group is kept (it follows var.enable_alb), so ECS can deregister and
+  # stop the old task.
   dynamic "load_balancer" {
     for_each = local.service_on_alb[each.key] ? [1] : []
     content {

@@ -131,8 +131,9 @@ resource "aws_apigatewayv2_stage" "own" {
 
 | Situation | Why | Fix |
 |---|---|---|
-| A service has `network_access: full_open` | full_open always has an API Gateway route | ALB on: `network_access: public`, which serves it from the ALB. ALB off: `internal` or `none` |
+| A service has `network_access: full_open` | full_open always has an API Gateway route | ALB on: `network_access: public`, which serves it from the ALB, or `public_internal` if other services also call it directly. ALB off: `internal` or `none` |
 | ALB off, and a service has `network_access: public` or none set (public is the default) | Nothing serves it | `network_access: internal` or `none`, or turn the ALB on |
+| ALB off, and a service has `network_access: public_internal` | Nothing makes it public | `network_access: internal`, which keeps the calls from inside the VPC, or turn the ALB on |
 | An `extensions.sns_topics[]` entry has `webhooks` | The webhooks are delivered to the API Gateway URL | Remove the webhooks, or keep the gateway |
 | ALB off, `domain.enabled: true` and `domain.api_domain_prefix` is set | The prefix makes meroku create the API's address, and nothing answers there | Remove `api_domain_prefix`, or turn the ALB on |
 | ALB off, and an `amplify_apps[].custom_rules` entry has `workload` | The rule proxies to the API's public address | Set `target` to the URL of the project's own gateway, or turn the ALB on |
@@ -147,7 +148,9 @@ Disabled services (`enabled: false`) are not checked. The rules live in
 Every service that existed before schema v30 was pinned to `full_open` by the v30
 migration, so most older environments must first move their services to `public` (ALB on)
 or `internal` (ALB off). With `public`, that change narrows each service's security group from the internet to the ALB's
-security group. Apply it on its own, before turning on `remove_api_gateway`.
+security group. A service that other workloads call directly at its container port needs
+`public_internal` instead of `public`, which also admits the VPC's range. Apply the change on its
+own, before turning on `remove_api_gateway`.
 
 ### What becomes empty
 

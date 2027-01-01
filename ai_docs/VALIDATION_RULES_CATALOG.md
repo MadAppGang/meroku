@@ -692,7 +692,8 @@ the API Gateway URL. With the ALB off as well, meroku creates nothing that could
 a public service, the API domain or an Amplify workload rule.
 
 Fix offered in the message: with the ALB on, set a full_open service to
-network_access: public. With the ALB off, set the service to internal or none, remove
+network_access: public, or to public_internal if other services also call it directly.
+With the ALB off, set the service to internal or none, remove
 api_domain_prefix, set target on the Amplify rule, turn the ALB on, or remove
 alb.remove_api_gateway. Remove the webhooks or keep the gateway.
 ```

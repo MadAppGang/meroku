@@ -67,6 +67,12 @@ const NETWORK_ACCESS_OPTIONS: Array<{
 		label: "None",
 		description: "No inbound connections at all, for workers.",
 	},
+	{
+		value: "public_internal",
+		label: "Public and internal",
+		description:
+			"Reachable from the internet through the project's front door (the ALB, or API Gateway when the ALB is off), and directly by anything inside the private network, such as your other services. The container port is never open to the internet.",
+	},
 ];
 
 interface ServicePropertiesProps {

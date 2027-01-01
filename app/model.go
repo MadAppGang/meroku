@@ -1093,8 +1093,9 @@ type Service struct {
 	ComputePool string `yaml:"compute_pool,omitempty"`
 
 	// NetworkAccess (schema v30) is who may open a connection to the container
-	// port: public | internal | full_open | none (see migration_v30.go). Empty
-	// renders as public. Outbound traffic and the public IP never change.
+	// port: public | internal | full_open | none | public_internal (see
+	// migration_v30.go). Empty renders as public. Outbound traffic and the
+	// public IP never change.
 	NetworkAccess string `yaml:"network_access,omitempty"`
 	// HealthCheckCommand is the container health check: a shell command string,
 	// or a raw ECS list such as ["CMD", "/app/healthcheck"] for images with no

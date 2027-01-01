@@ -40,7 +40,8 @@ const STATUS_OPTIONS: Array<{ value: AmplifyRewriteStatus; label: string }> = [
 
 /**
  * The workloads a rule may proxy to: the backend and every service the API
- * Gateway or ALB routes (network_access public, the default, or full_open).
+ * Gateway or ALB routes (network_access public, the default, full_open or
+ * public_internal).
  */
 function routableWorkloads(config: YamlInfrastructureConfig): string[] {
 	const services = (config.services ?? [])
@@ -49,7 +50,8 @@ function routableWorkloads(config: YamlInfrastructureConfig): string[] {
 			(s) =>
 				!s.network_access ||
 				s.network_access === "public" ||
-				s.network_access === "full_open",
+				s.network_access === "full_open" ||
+				s.network_access === "public_internal",
 		)
 		.map((s) => s.name);
 	return [BACKEND, ...services];

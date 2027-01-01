@@ -137,11 +137,15 @@ func removeAPIGatewayProblems(envMap map[string]interface{}) []string {
 					name))
 			case access == NetworkAccessFullOpen:
 				problems = append(problems, fmt.Sprintf(
-					"service '%s': network_access: full_open always has an API Gateway route, so alb.remove_api_gateway cannot be on. Set network_access: public, which serves it from the ALB",
+					"service '%s': network_access: full_open always has an API Gateway route, so alb.remove_api_gateway cannot be on. Set network_access: public, which serves it from the ALB, or public_internal if other services also call it directly",
 					name))
 			case noIngress && (access == "" || access == NetworkAccessPublic):
 				problems = append(problems, fmt.Sprintf(
 					"service '%s': network_access is public, the default, but with alb.remove_api_gateway on and the ALB off nothing serves it. Set network_access: internal or none, turn on alb.enabled, or remove alb.remove_api_gateway",
+					name))
+			case noIngress && access == NetworkAccessPublicInternal:
+				problems = append(problems, fmt.Sprintf(
+					"service '%s': network_access is public_internal, but with alb.remove_api_gateway on and the ALB off nothing makes it public. Set network_access: internal, which keeps the calls from inside the VPC, turn on alb.enabled, or remove alb.remove_api_gateway",
 					name))
 			}
 		}

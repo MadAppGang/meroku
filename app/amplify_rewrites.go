@@ -156,12 +156,12 @@ func prepareAmplifyRewriteRules(envMap map[string]interface{}) error {
 					continue
 				case workloadReferenceUnknown:
 					problems = append(problems, fmt.Sprintf(
-						"%s: workload '%s' is not a workload; use backend or the name of a service with network_access public or full_open", where, workload))
+						"%s: workload '%s' is not a workload; use backend or the name of a service with network_access public, public_internal or full_open", where, workload))
 					continue
 				}
 				if _, ok := services[workload]; !ok {
 					problems = append(problems, fmt.Sprintf(
-						"%s: workload '%s' must be backend or a service with network_access public or full_open", where, workload))
+						"%s: workload '%s' must be backend or a service with network_access public, public_internal or full_open", where, workload))
 				}
 			}
 
@@ -301,10 +301,10 @@ func amplifyTargetPath(workload, source, path string) string {
 // reaches instead of the backend, or "" when there is none.
 //
 // The API Gateway routes ANY /<service>/{proxy+} and the ALB /<service>/* to
-// each public or full_open service, and both prefer that route to the
-// backend's catch-all. A path that is /<service>, starts with /<service>/, or
-// is /<service><*> (the wildcard can stand for /...) therefore never reaches
-// the backend.
+// each public, public_internal or full_open service, and both prefer that route
+// to the backend's catch-all. A path that is /<service>, starts with
+// /<service>/, or is /<service><*> (the wildcard can stand for /...) therefore
+// never reaches the backend.
 func amplifyShadowingService(targetPath string, services map[string]struct{}) string {
 	names := make([]string, 0, len(services))
 	for name := range services {
@@ -430,7 +430,7 @@ func amplifyALBEnabled(envMap map[string]interface{}) bool {
 
 // amplifyPublicServices is the set of services a workload rule may name: those
 // whose paths the API Gateway or ALB routes, network_access public (the
-// default) or full_open.
+// default), public_internal or full_open.
 func amplifyPublicServices(envMap map[string]interface{}) map[string]struct{} {
 	out := map[string]struct{}{}
 	list, _ := envMap["services"].([]interface{})
@@ -440,7 +440,7 @@ func amplifyPublicServices(envMap map[string]interface{}) map[string]struct{} {
 			continue
 		}
 		switch computeStringField(svc, "network_access") {
-		case "", NetworkAccessPublic, NetworkAccessFullOpen:
+		case "", NetworkAccessPublic, NetworkAccessPublicInternal, NetworkAccessFullOpen:
 			if name := computeStringField(svc, "name"); name != "" {
 				out[name] = struct{}{}
 			}

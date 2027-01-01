@@ -19,9 +19,9 @@ export function amplifyTargetPath(rule: AmplifyRewriteRule): string {
 /**
  * The routed service a backend target path reaches instead of the backend, or
  * null. Mirrors amplifyShadowingService in app/amplify_rewrites.go: the API
- * Gateway and the ALB send /<service>/... to a public or full_open service
- * before the backend's catch-all, so /<service>, /<service>/... and
- * /<service><*> never reach the backend.
+ * Gateway and the ALB send /<service>/... to a public, full_open or
+ * public_internal service before the backend's catch-all, so /<service>,
+ * /<service>/... and /<service><*> never reach the backend.
  */
 export function shadowingService(
 	targetPath: string,

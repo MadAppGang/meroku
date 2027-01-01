@@ -26,8 +26,14 @@ export type ComputeRuntime = "fargate" | "ec2";
  * - internal: only from inside the VPC
  * - full_open: front door AND the container port open to the internet
  * - none: no inbound connections
+ * - public_internal: the front door, and directly from inside the VPC
  */
-export type ServiceNetworkAccess = "public" | "internal" | "full_open" | "none";
+export type ServiceNetworkAccess =
+	| "public"
+	| "internal"
+	| "full_open"
+	| "none"
+	| "public_internal";
 
 /**
  * amplify_apps[].custom_rules entry. Exactly one of `target` and `workload` is

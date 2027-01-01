@@ -14,9 +14,11 @@ services:
     health_check_command: ["CMD", "bun", "--eval", "await fetch('http://127.0.0.1:8080/health/live').then(r => process.exit(r.ok ? 0 : 1))"]
   - name: worker
     network_access: none
+  - name: catalog
+    network_access: public_internal
 ```
 
-## The four values
+## The five values
 
 | Value | Reachable from | ALB listener rule, `load_balancer` | API Gateway route, integration, VPC Link | Security group ingress on the container port |
 |---|---|---|---|---|
@@ -24,6 +26,7 @@ services:
 | `internal` | inside the VPC only | no | no | the VPC CIDR |
 | `full_open` | front door, and the task's public IP directly | if `enable_alb` | always | `0.0.0.0/0` and `::/0` |
 | `none` | nobody | no | no | none |
+| `public_internal` | the project's front door, and inside the VPC directly | if `enable_alb` | if `enable_alb` is off | two rules: the one `public` has and the one `internal` has |
 
 The ALB target group is not in the table: it exists for every service while
 `enable_alb` is on, whatever the value. Only the listener rule and the
@@ -32,7 +35,9 @@ service on the ALB. A target group with no listener rule receives no traffic.
 See "Why the target group stays" below.
 
 The decisions are made in three locals in `modules/workloads/services.tf`:
-`service_on_alb`, `service_on_api_gateway` and `service_ingress_rules`.
+`service_on_alb`, `service_on_api_gateway` and `service_ingress_rules`. The
+`public` and `internal` rules are defined once, in `service_ingress_public` and
+`service_ingress_internal`, and `public_internal` is both lists joined.
 
 **What no value changes:** the egress rule (all outbound open) and
 `assign_public_ip`. With `egress_strategy: public_ip` there is no NAT gateway,
@@ -40,6 +45,100 @@ and the public IP is how a task pulls its image from ECR and reaches SSM,
 CloudWatch Logs and anything else outside the VPC. Security groups are stateful,
 so replies to the task's own outbound connections arrive without an ingress
 rule, including under `none`.
+
+## When to use `public_internal`
+
+Use it for a service that is called from the internet and is also called by other
+workloads in the VPC at its internal name and container port. The internet
+reaches it only through the front door: no rule of the service holds `0.0.0.0/0`
+or `::/0`, so the task's public IP does not answer on the container port.
+
+**The whole VPC range reaches the container port, not only your services.** The
+rule admits the VPC's primary CIDR, so anything with an address in it can connect:
+every ECS task, a bastion, a Lambda attached to the VPC. Those calls do not pass
+the ALB or API Gateway, so whatever only the front door enforces does not apply to
+them: TLS, access logs, a WAF or an authorizer that you added there. The service
+must check a caller's identity itself if that matters. A direct caller can also
+send any header that the front door normally sets, for example `X-Forwarded-For`
+or an identity header, so the service must not trust such a header by itself.
+
+With `use_default_vpc: true` the range is the one of the account's default VPC.
+Other environments and unrelated workloads placed in that VPC can connect too.
+
+Choose `public` instead when:
+
+- no other workload calls the service directly, or
+- the other workloads can call it through the API address, or
+- every request must pass the front door. Exception: on an EC2 pool in `bridge`
+  network mode, the pool's instance security group admits the VPC range whatever
+  the value, so `public` does not force requests through the front door there. For
+  that, run the service on Fargate or on a pool with `network_mode: awsvpc`.
+
+Choose `internal` when nothing on the internet calls the service.
+
+A `public_internal` service without a `health_check_command` gets no
+configuration warning, the same as a `public` one. With the ALB on, the target
+group checks it. With the ALB off, nothing checks it unless you set
+`health_check_command`.
+
+## Making an `internal` service public too
+
+Change `network_access: internal` to `public_internal`.
+
+### Before you apply
+
+- **With the ALB on, the service must answer `200` on `/health/live`** on its
+  container port. An `internal` service never needed that. The target group checks
+  the path every 30 seconds and marks the task unhealthy after 10 failures in a
+  row. ECS then stops that task and starts another one, and repeats this for as
+  long as the check fails.
+- **The path differs between the two front doors.** The ALB forwards the path
+  unchanged, so the service receives `/<service>/...`. API Gateway removes the
+  `/<service>` prefix. A direct call inside the VPC has whatever path the caller sends.
+  The front doors route only paths under `/<service>/` to the service. A request for
+  `/<service>` with nothing after it does not reach the service: the ALB sends it to the
+  backend, and API Gateway has no service route for it.
+- **There is no grace period for services.** The setting
+  `backend_health_check_grace_period` is for the backend only. A service that needs
+  longer than those 10 checks to start is stopped before it is ready.
+- **An existing Amplify rewrite can start to be refused.** The service now owns
+  `/<service>/...` on the front door. An `amplify_apps[].custom_rules` entry with
+  `workload: backend` whose target path is under `/<service>` would reach the
+  service and not the backend, so `meroku generate` refuses it. Name the service as
+  the workload, or set another `path`. See [Amplify](./amplify.md).
+- **`alb.remove_api_gateway: true` with the ALB off is refused**, because then
+  nothing makes the service public. See [ALB settings](./ALB_SETTINGS.md).
+
+### What the plan shows
+
+With the ALB on:
+
+- `aws_lb_listener_rule.services["<name>"]`: created, for `/<name>/*`.
+- `aws_ecs_service.services["<name>"]`: updated in place, `load_balancer` added.
+  This starts a rolling deployment.
+- `aws_security_group.services["<name>"]`: updated in place. It gains the rule for
+  the ALB's security group. The VPC rule is the same in both values, so it does not
+  change.
+- The target group and the internal DNS name: no change.
+
+With the ALB off:
+
+- `aws_apigatewayv2_vpc_link`, `_integration` and `_route` for the service:
+  created.
+- `aws_security_group.services["<name>"]`: updated in place. It gains the rule for
+  its own group, which the VPC Link carries.
+- `aws_ecs_service.services["<name>"]`: no change.
+
+Nothing in either list is replaced. If the plan says `must be replaced` for the
+service, do not apply it.
+
+ECS refuses a service whose target group is not attached to a load balancer yet,
+and the listener rule that attaches it is created in the same apply. The AWS
+provider (read at v6.47.0) retries that error for up to 4 minutes, so the module sets
+no order between the two.
+
+Changing back to `internal` plans the reverse: the listener rule or the API Gateway
+resources are destroyed, `load_balancer` is removed in place, and the VPC rule stays.
 
 ## Why `internal` removes the API Gateway route
 
@@ -122,8 +221,9 @@ configuration warning `service_no_health_check` (item kind `service`, the
 service's name). `meroku generate` prints it and continues. The web UI paints
 the service's node in the warning colour, with the text and a link to this
 section in the sidebar. A TUI deploy shows it on the warnings screen before
-anything runs, with "Cancel and fix" and "Proceed anyway". A `public` service,
-or one with any non-empty `health_check_command`, gets none. See
+anything runs, with "Cancel and fix" and "Proceed anyway". A `public`,
+`public_internal` or `full_open` service, or one with any non-empty
+`health_check_command`, gets none. See
 [Configuration warnings](./CONFIG_WARNINGS.md). When set, it renders as
 `healthCheck` with interval 30s, timeout 5s, 3 retries and a 60s start period.
 When empty, no `healthCheck` key is rendered and the task definition is
@@ -163,7 +263,7 @@ Moving a service from `full_open` to `internal`:
   `aws_lb_target_group.services_instance["<name>"]` (target type `instance`)
   instead, and it stays the same way.
 - `aws_ecs_service.services["<name>"]`: `load_balancer` removed. Under the
-  pinned provider (`>= 5.34, < 6`) this is an in-place `UpdateService`, which
+  pinned provider (`~> 6.47`) this is an in-place `UpdateService`, which
   triggers a rolling deployment. Check the plan says `update in-place` and not
   `must be replaced` before applying.
 - `aws_apigatewayv2_route`, `_integration` and `_vpc_link` for the service:
@@ -218,7 +318,11 @@ not been verified.
 
 - Services on an EC2 pool in `bridge` network mode have no task-level security
   group; their traffic is governed by the pool's instance security group. For
-  them, `network_access` only controls the ALB and API Gateway wiring.
+  them, `network_access` only controls the ALB and API Gateway wiring. The
+  instance group admits the whole VPC range on the dynamic host ports whatever the
+  value, so there `public` and `public_internal` give the same access.
+- The VPC rule of `internal` and `public_internal` holds the VPC's primary CIDR.
+  Callers in a secondary range of the VPC are not admitted.
 - The backend (`workload`) is not covered. It keeps its own security group
   (VPC CIDR plus the ALB).
 - There is no field for extra CIDRs (an office IP, a partner network). If that
